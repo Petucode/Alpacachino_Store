@@ -6,7 +6,7 @@
 services:
   # ── API FastAPI (Docker) ─────────────────────────────────────
   - type: web
-    name: alpacachino-api
+    name: alpacachino-store-api
     runtime: docker
     plan: free
     region: oregon
@@ -26,17 +26,17 @@ services:
       - key: REDIS_URL
         fromService:
           type: redis
-          name: alpacachino-redis
+          name: alpacachino-store-redis
           property: connectionString
       - key: CELERY_BROKER_URL
         fromService:
           type: redis
-          name: alpacachino-redis
+          name: alpacachino-store-redis
           property: connectionString
       - key: CELERY_RESULT_BACKEND
         fromService:
           type: redis
-          name: alpacachino-redis
+          name: alpacachino-store-redis
           property: connectionString
       - key: BACKEND_CORS_ORIGINS
         sync: false                      # https://alpacachino.com,https://www.alpacachino.com
@@ -90,7 +90,7 @@ services:
 
   # ── Redis (broker + backend de resultados) ───────────────────
   - type: redis
-    name: alpacachino-redis
+    name: alpacachino-store-redis
     plan: free
     region: oregon
     maxmemoryPolicy: noeviction

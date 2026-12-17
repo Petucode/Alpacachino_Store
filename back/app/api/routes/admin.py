@@ -1,19 +1,28 @@
 """Admin panel routes: dashboard, inventory adjustments, user management."""
 
+import io
+import json
+import re
+import zipfile
 from datetime import datetime, timezone
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from decimal import Decimal
+import httpx
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_admin
+from app.core.config import settings
+from app.core.text import slugify
 from app.db.session import get_db
 from app.models.user import User, UserRole
-from app.models.product import Product, Inventory
+from app.models.product import Product, Category, Inventory
 from app.models.order import Order, OrderStatus
 from app.models.inventory_movement import InventoryMovement, MovementReason
 from app.models.integration import PlatformIntegration, PlatformType
 from app.services import inventory as inv_service
+from app.services import social_media as sm
 from app.schemas.product import ProductOut
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -351,3 +360,451 @@ def delete_integration(
         db.delete(existing)
         db.commit()
     return {"platform": platform.value, "disconnected": True}
+
+
+def _get_integration_or_404(db: Session, platform: PlatformType) -> PlatformIntegration:
+    row = db.query(PlatformIntegration).filter(
+        PlatformIntegration.platform == platform,
+        PlatformIntegration.is_active == True,
+    ).first()
+    if not row:
+        raise HTTPException(404, f"La integración con {platform.value} no está configurada o no está activa.")
+    return row
+
+
+@router.post("/integrations/{platform}/test")
+def test_integration(
+    platform: PlatformType,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    row = _get_integration_or_404(db, platform)
+    try:
+        if platform == PlatformType.FACEBOOK:
+            token = row.credential_3
+            page_id = row.credential_4
+            if not token:
+                raise ValueError("Falta el Access Token de Facebook (campo 3).")
+            info = sm.fb_verify_token(token)
+            if page_id:
+                try:
+                    page = sm.fb_get_page_info(page_id, token)
+                    info["page_name"] = page.get("name")
+                    info["fan_count"] = page.get("fan_count")
+                    info["followers_count"] = page.get("followers_count")
+                except Exception:
+                    pass
+            return {"ok": True, "platform": "facebook", "detail": info}
+        elif platform == PlatformType.INSTAGRAM:
+            token = row.credential_1
+            account_id = row.credential_2
+            if not token or not account_id:
+                raise ValueError("Faltan el Access Token o el Account ID de Instagram.")
+            profile = sm.ig_get_account_info(account_id, token)
+            return {"ok": True, "platform": "instagram", "detail": profile}
+        else:
+            raise HTTPException(422, f"Prueba de conexión no implementada para {platform.value}.")
+    except Exception as exc:
+        return {"ok": False, "platform": platform.value, "error": str(exc)}
+
+
+@router.get("/integrations/facebook/stats")
+def facebook_stats(db: Session = Depends(get_db), _=Depends(require_admin)):
+    row = _get_integration_or_404(db, PlatformType.FACEBOOK)
+    if not row.credential_3 or not row.credential_4:
+        raise HTTPException(422, "Configuración incompleta: necesita Access Token y Page ID.")
+    try:
+        return {
+            "page": sm.fb_get_page_info(row.credential_4, row.credential_3),
+            "insights": sm.fb_get_page_insights(row.credential_4, row.credential_3),
+            "recent_posts": sm.fb_get_recent_posts(row.credential_4, row.credential_3, limit=5),
+        }
+    except ValueError as exc:
+        raise HTTPException(502, str(exc))
+
+
+class FacebookPostBody(BaseModel):
+    message: str
+    link: str | None = None
+    image_url: str | None = None
+
+
+@router.post("/integrations/facebook/post")
+def facebook_create_post(body: FacebookPostBody, db: Session = Depends(get_db), _=Depends(require_admin)):
+    row = _get_integration_or_404(db, PlatformType.FACEBOOK)
+    if not row.credential_3 or not row.credential_4:
+        raise HTTPException(422, "Configuración incompleta: necesita Access Token y Page ID.")
+    try:
+        result = sm.fb_create_post(
+            page_id=row.credential_4,
+            access_token=row.credential_3,
+            message=body.message,
+            link=body.link,
+            image_url=body.image_url,
+        )
+        return {"ok": True, "post_id": result.get("id"), "platform": "facebook"}
+    except ValueError as exc:
+        raise HTTPException(502, str(exc))
+
+
+@router.get("/integrations/instagram/stats")
+def instagram_stats(db: Session = Depends(get_db), _=Depends(require_admin)):
+    row = _get_integration_or_404(db, PlatformType.INSTAGRAM)
+    if not row.credential_1 or not row.credential_2:
+        raise HTTPException(422, "Configuración incompleta: necesita Access Token y Account ID.")
+    try:
+        profile = sm.ig_get_account_info(row.credential_2, row.credential_1)
+        try:
+            insights = sm.ig_get_insights(row.credential_2, row.credential_1)
+        except Exception:
+            insights = {}
+        media = sm.ig_get_recent_media(row.credential_2, row.credential_1, limit=6)
+        return {"profile": profile, "insights": insights, "recent_media": media}
+    except ValueError as exc:
+        raise HTTPException(502, str(exc))
+
+
+class InstagramPostBody(BaseModel):
+    image_url: str
+    caption: str
+
+
+@router.post("/integrations/instagram/post")
+def instagram_create_post(body: InstagramPostBody, db: Session = Depends(get_db), _=Depends(require_admin)):
+    row = _get_integration_or_404(db, PlatformType.INSTAGRAM)
+    if not row.credential_1 or not row.credential_2:
+        raise HTTPException(422, "Configuración incompleta: necesita Access Token y Account ID.")
+    try:
+        result = sm.ig_create_post(
+            ig_account_id=row.credential_2,
+            access_token=row.credential_1,
+            image_url=body.image_url,
+            caption=body.caption,
+        )
+        return {"ok": True, "media_id": result.get("id"), "platform": "instagram"}
+    except ValueError as exc:
+        raise HTTPException(502, str(exc))
+
+
+# ── Sincronización Masiva de Catálogo, Portadas WebP y Marketplace ───────────
+
+def _sb_headers() -> dict[str, str]:
+    key = settings.SUPABASE_SECRET_KEY
+    if key.startswith("sb_"):
+        return {"apikey": key}
+    return {"apikey": key, "Authorization": f"Bearer {key}"}
+
+
+def _upload_webp_to_supabase(raw_bytes: bytes, dest_key: str) -> str:
+    from PIL import Image, ImageOps
+
+    if not settings.SUPABASE_URL or not settings.SUPABASE_SECRET_KEY:
+        raise HTTPException(503, "Supabase Storage no está configurado en el servidor.")
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
+    if max(img.size) > 1200:
+        img.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="WEBP", quality=84)
+    bucket = settings.SUPABASE_STORAGE_BUCKET
+    url = f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/{bucket}/{dest_key}"
+    resp = httpx.post(
+        url,
+        content=buf.getvalue(),
+        headers={**_sb_headers(), "Content-Type": "image/webp", "x-upsert": "true"},
+        timeout=25,
+    )
+    if resp.status_code not in (200, 201):
+        raise HTTPException(502, f"Supabase Storage HTTP {resp.status_code}: {resp.text[:180]}")
+    return f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/public/{bucket}/{dest_key}"
+
+
+@router.get("/integrations/catalog-sync/summary")
+def catalog_sync_summary(
+    q: str | None = Query(None, max_length=80),
+    limit: int = Query(12, ge=1, le=50),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Resumen de sincronización de catálogo, portadas en Supabase y productos recientes."""
+    total_active = db.query(Product).filter(Product.is_active.is_(True)).count()
+    with_cover = db.query(Product).filter(Product.is_active.is_(True), Product.cover_url.is_not(None)).count()
+    alp_imported = db.query(Product).filter(Product.sku.like("ALP-%"), Product.is_active.is_(True)).count()
+
+    stmt = db.query(Product).filter(Product.is_active.is_(True))
+    if q:
+        like = f"%{q}%"
+        stmt = stmt.filter(or_(Product.title.ilike(like), Product.sku.ilike(like), Product.publisher.ilike(like)))
+    recent = stmt.order_by(Product.updated_at.desc(), Product.created_at.desc()).limit(limit).all()
+
+    return {
+        "total_active": total_active,
+        "with_cover": with_cover,
+        "without_cover": max(0, total_active - with_cover),
+        "new_batch_count": alp_imported,
+        "storage_configured": bool(settings.SUPABASE_URL and settings.SUPABASE_SECRET_KEY),
+        "recent_products": [
+            {
+                "id": str(p.id),
+                "sku": p.sku,
+                "title": p.title,
+                "publisher": p.publisher,
+                "author": p.author,
+                "price": int(p.price),
+                "cover_url": p.cover_url,
+                "stock": p.inventory.available() if p.inventory else 0,
+            }
+            for p in recent
+        ],
+    }
+
+
+@router.post("/integrations/catalog-sync/import-file")
+async def catalog_sync_import_file(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """
+    Importa/actualiza productos masivamente desde:
+      - Catalogo_Nuevas_Imagenes.xlsx (detecta hoja 'Importar_Tienda_Web' o 'Catalogo_Maestro_181')
+      - Publicaciones_FB_Marketplace.xlsx
+      - catalog_data.json / marketplace_posts.json
+      - Cualquier Excel/CSV con columnas sku, titulo, precio, stock
+    """
+    raw = await file.read()
+    fname = (file.filename or "").lower()
+    rows_norm: list[dict] = []
+
+    if fname.endswith(".json"):
+        payload = json.loads(raw.decode("utf-8"))
+        items = payload.get("items") or payload.get("posts") or (payload if isinstance(payload, list) else [])
+        for it in items:
+            if it.get("include_in_store") is False:
+                continue
+            sku = str(it.get("sku") or "").strip()
+            obra = (it.get("titulo_obra") or "").strip()
+            tomos = (it.get("tomos") or "").strip()
+            title = (f"{obra} — {tomos}" if (obra and tomos and tomos.lower() != "tomo unico") else (obra or it.get("fb_titulo") or it.get("titulo") or "")).strip()
+            price = int(it.get("precio_sugerido") or it.get("fb_precio") or it.get("precio") or 0)
+            rows_norm.append({
+                "sku": sku,
+                "titulo": title[:200],
+                "precio": price,
+                "stock": int(it.get("stock") or 1),
+                "autor": (it.get("autor") or "").strip() or None,
+                "editorial": (it.get("editorial") or "").strip() or None,
+                "categoria": (it.get("categoria_tienda") or it.get("tipo") or "Manga").strip(),
+                "descripcion": (it.get("descripcion") or it.get("fb_descripcion") or "").strip() or None,
+            })
+    elif fname.endswith((".xlsx", ".xls", ".csv")):
+        import pandas as pd
+
+        if fname.endswith(".csv"):
+            df = pd.read_csv(io.BytesIO(raw), dtype=str).fillna("")
+        else:
+            xls = pd.ExcelFile(io.BytesIO(raw))
+            sheet = "Importar_Tienda_Web" if "Importar_Tienda_Web" in xls.sheet_names else xls.sheet_names[0]
+            df = pd.read_excel(xls, sheet_name=sheet, dtype=str).fillna("")
+        df.columns = [str(c).strip().lower() for c in df.columns]
+
+        for _, r in df.iterrows():
+            sku = str(r.get("sku") or "").strip()
+            titulo = str(r.get("titulo") or r.get("título facebook marketplace") or r.get("título obra") or "").strip()
+            raw_p = str(r.get("precio") or r.get("precio (clp)") or r.get("precio sugerido (clp)") or "0")
+            digits = re.sub(r"[^\d]", "", raw_p)
+            precio = int(digits) if digits else 0
+            stock_s = re.sub(r"[^\d]", "", str(r.get("stock") or "1"))
+            stock = int(stock_s) if stock_s else 1
+            rows_norm.append({
+                "sku": sku,
+                "titulo": titulo[:200],
+                "precio": precio,
+                "stock": stock,
+                "autor": str(r.get("autor") or "").strip() or None,
+                "editorial": str(r.get("editorial") or "").strip() or None,
+                "categoria": str(r.get("categoria") or r.get("categoría") or r.get("tipo") or "Manga").strip(),
+                "descripcion": str(r.get("descripcion") or r.get("descripción completa (lista para copiar)") or "").strip() or None,
+            })
+    else:
+        raise HTTPException(400, "Formato no soportado. Sube un archivo .xlsx, .csv o .json.")
+
+    created = updated = skipped = 0
+    for item in rows_norm:
+        sku = item["sku"]
+        if not sku or not item["titulo"] or item["precio"] <= 0:
+            skipped += 1
+            continue
+
+        cat_name = item["categoria"] or "Manga"
+        if cat_name.lower().startswith("mangas"):
+            cat_name = "Manga"
+        elif cat_name.lower().startswith("manhwas"):
+            cat_name = "Manhwa"
+        cat_slug = slugify(cat_name)
+        category = db.scalar(select(Category).where(Category.slug == cat_slug))
+        if not category:
+            category = Category(name=cat_name, slug=cat_slug, is_active=True)
+            db.add(category)
+            db.flush()
+
+        product = db.scalar(select(Product).where(Product.sku == sku))
+        if product:
+            product.title = item["titulo"]
+            product.price = Decimal(item["precio"])
+            product.author = item["autor"] or product.author
+            product.publisher = item["editorial"] or product.publisher
+            product.description = item["descripcion"] or product.description
+            product.category_id = category.id
+            product.is_active = True
+            if product.inventory:
+                product.inventory.quantity = item["stock"]
+            updated += 1
+        else:
+            product = Product(
+                sku=sku,
+                title=item["titulo"],
+                author=item["autor"],
+                publisher=item["editorial"],
+                description=item["descripcion"],
+                price=Decimal(item["precio"]),
+                category_id=category.id,
+                is_active=True,
+            )
+            db.add(product)
+            db.flush()
+            db.add(Inventory(product_id=product.id, quantity=item["stock"], reserved=0))
+            created += 1
+
+    db.commit()
+    return {"ok": True, "created": created, "updated": updated, "skipped": skipped, "processed": len(rows_norm)}
+
+
+@router.post("/integrations/catalog-sync/upload-covers")
+async def catalog_sync_upload_covers(
+    files: list[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """
+    Sube un lote de portadas (.jpg/.png/.webp) o un archivo .zip con carpetas '<ID>_<Titulo>/foto_principal.jpg'
+    o archivos '<SKU>.jpg' (ej. ALP-0200.jpg o 200_Manga.jpg), convirtiéndolas a WebP en Supabase Storage
+    y enlazando cover_url automáticamente con cada producto.
+    """
+    entries: list[tuple[str, bytes]] = []
+    for uf in files:
+        raw = await uf.read()
+        fn = uf.filename or ""
+        if fn.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                for zi in zf.infolist():
+                    if not zi.is_dir() and zi.filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                        entries.append((zi.filename, zf.read(zi.filename)))
+        elif fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+            entries.append((fn, raw))
+
+    matched = unmatched = 0
+    for path_name, img_bytes in entries:
+        # Ignorar fotos secundarias de ráfaga (foto_2.jpg) para portada principal
+        base = path_name.replace("\\", "/").split("/")[-1].lower()
+        if base.startswith("foto_2"):
+            continue
+
+        product = None
+        cid_num = None
+
+        # Caso 1: SKU explícito en ruta o nombre (ej. ALP-0200.jpg)
+        m_sku = re.search(r"(ALP-\d{4}|MP-[A-Z0-9-]+)", path_name, flags=re.IGNORECASE)
+        if m_sku:
+            sku_cand = m_sku.group(1).upper()
+            product = db.scalar(select(Product).where(Product.sku == sku_cand))
+            if sku_cand.startswith("ALP-"):
+                cid_num = int(sku_cand.split("-")[1])
+
+        # Caso 2: Carpeta tipo '<ID>_<Nombre>/foto_principal.jpg' o '<ID>_...'
+        if not product:
+            m_id = re.search(r"(?:^|/)(\d{1,4})_", path_name.replace("\\", "/"))
+            if m_id:
+                cid_num = int(m_id.group(1))
+                sku_cand = f"ALP-{cid_num:04d}"
+                product = db.scalar(select(Product).where(Product.sku == sku_cand))
+
+        if not product:
+            unmatched += 1
+            continue
+
+        dest_key = (
+            f"carpetas/{cid_num}/foto_principal.webp"
+            if cid_num is not None
+            else f"{product.sku}.webp"
+        )
+        public_url = _upload_webp_to_supabase(img_bytes, dest_key)
+        product.cover_url = public_url
+        matched += 1
+
+    db.commit()
+    return {"ok": True, "matched": matched, "unmatched": unmatched, "total_files": len(entries)}
+
+
+class CrossPublishBody(BaseModel):
+    platforms: list[str] = ["facebook"]  # ["facebook", "instagram"]
+    site_url: str | None = "https://alpacachino.com"
+
+
+@router.post("/integrations/catalog-sync/publish-product/{product_id}")
+def publish_catalog_product_to_social(
+    product_id: str,
+    body: CrossPublishBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Publica un producto existente del catálogo oficial directo en Facebook Page y/o Instagram Business."""
+    import uuid as _uuid
+
+    try:
+        pid = _uuid.UUID(product_id)
+    except ValueError:
+        raise HTTPException(400, "ID de producto inválido")
+
+    product = db.get(Product, pid)
+    if not product:
+        raise HTTPException(404, "Producto no encontrado")
+
+    price_clp = f"${int(product.price):,}".replace(",", ".")
+    site_base = (body.site_url or settings.PUBLIC_SITE_URL or "https://alpacachino.com").rstrip("/")
+    prod_link = f"{site_base}/producto/{product.sku}"
+    caption = (
+        f"🦙 ¡Disponible en Alpacachino Store!\n\n"
+        f"📚 {product.title}\n"
+        f"{f'🏢 Editorial: {product.publisher}' + chr(10) if product.publisher else ''}"
+        f"💰 Valor: {price_clp} CLP\n"
+        f"✅ Entrega en metro a convenir (Santiago) y envíos a todo Chile.\n"
+        f"🛍️ Reserva directo en nuestra web: {prod_link}\n\n"
+        f"#manga #comics #alpacachinostore #animechile #mangachile"
+    )
+
+    results = {}
+    for plat in body.platforms:
+        if plat == "facebook":
+            row = _get_integration_or_404(db, PlatformType.FACEBOOK)
+            res = sm.fb_create_post(
+                page_id=row.credential_4,
+                access_token=row.credential_3,
+                message=caption,
+                link=prod_link,
+                image_url=product.cover_url,
+            )
+            results["facebook"] = {"ok": True, "post_id": res.get("id")}
+        elif plat == "instagram":
+            if not product.cover_url:
+                results["instagram"] = {"ok": False, "error": "El producto no tiene portada pública para Instagram."}
+                continue
+            row = _get_integration_or_404(db, PlatformType.INSTAGRAM)
+            res = sm.ig_create_post(
+                ig_account_id=row.credential_2,
+                access_token=row.credential_1,
+                image_url=product.cover_url,
+                caption=caption,
+            )
+            results["instagram"] = {"ok": True, "media_id": res.get("id")}
+
+    return {"ok": True, "sku": product.sku, "results": results}
