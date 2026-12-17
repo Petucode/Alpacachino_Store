@@ -9,7 +9,7 @@ from decimal import Decimal
 import httpx
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_admin
@@ -808,3 +808,78 @@ def publish_catalog_product_to_social(
             results["instagram"] = {"ok": True, "media_id": res.get("id")}
 
     return {"ok": True, "sku": product.sku, "results": results}
+
+
+# ── Puente de Control Remoto y Vista en Vivo del Bot Facebook Marketplace ────
+
+class RemoteBotCommandBody(BaseModel):
+    type: str  # SKIP_WAIT | PAUSE | RESUME | START_DAEMON | STOP_DAEMON | UPDATE_CONFIG
+    payload: dict | None = None
+
+
+@router.get("/integrations/marketplace-bot/state")
+def get_marketplace_bot_remote_state(
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Devuelve telemetría en vivo, logs y URL del frame WebP de Chrome enviados por el PC local."""
+    row = db.execute(
+        text("SELECT telemetry_json, live_frame_url, heartbeat_at FROM marketplace_bot_bridge WHERE id = 1")
+    ).first()
+    if not row:
+        return {"pc_online": False, "heartbeat_at": None, "live_frame_url": None, "telemetry": {}}
+
+    telemetry_raw, frame_url, hb = row
+    pc_online = False
+    hb_iso = None
+    if hb:
+        now_utc = datetime.now(timezone.utc)
+        hb_utc = hb if hb.tzinfo else hb.replace(tzinfo=timezone.utc)
+        pc_online = (now_utc - hb_utc).total_seconds() < 20.0
+        hb_iso = hb_utc.isoformat()
+
+    try:
+        telemetry = json.loads(telemetry_raw or "{}")
+    except Exception:
+        telemetry = {}
+
+    return {
+        "pc_online": pc_online,
+        "heartbeat_at": hb_iso,
+        "live_frame_url": frame_url or (telemetry.get("live") or {}).get("live_frame_url"),
+        "telemetry": telemetry,
+    }
+
+
+@router.post("/integrations/marketplace-bot/command")
+def send_marketplace_bot_remote_command(
+    body: RemoteBotCommandBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Encola un comando remoto en Supabase para que el PC local lo ejecute en < 2.5 segundos."""
+    allowed = {"SKIP_WAIT", "PAUSE", "RESUME", "START_DAEMON", "STOP_DAEMON", "UPDATE_CONFIG", "CAPTURE_FRAME"}
+    cmd_type = body.type.strip().upper()
+    if cmd_type not in allowed:
+        raise HTTPException(400, f"Comando no válido: {cmd_type}")
+
+    row = db.execute(
+        text("SELECT commands_queue_json FROM marketplace_bot_bridge WHERE id = 1")
+    ).first()
+    queue = []
+    if row and row[0]:
+        try:
+            queue = json.loads(row[0])
+        except Exception:
+            queue = []
+    queue.append({
+        "type": cmd_type,
+        "payload": body.payload or {},
+        "queued_at": datetime.now(timezone.utc).isoformat(),
+    })
+    db.execute(
+        text("UPDATE marketplace_bot_bridge SET commands_queue_json = :q WHERE id = 1"),
+        {"q": json.dumps(queue, ensure_ascii=False)},
+    )
+    db.commit()
+    return {"ok": True, "queued_command": cmd_type, "queue_size": len(queue)}
