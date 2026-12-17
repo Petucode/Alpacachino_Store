@@ -1656,6 +1656,26 @@ interface CatalogSyncSummary {
   recent_products: SyncProductItem[];
 }
 
+interface AutoIngestItem {
+  id: string;
+  sku: string;
+  title: string;
+  publisher: string | null;
+  price: number;
+  cover_url: string | null;
+}
+
+interface AutoIngestResult {
+  total_images: number;
+  products_count: number;
+  burst_grouped: number;
+  created: number;
+  updated: number;
+  excel_url: string | null;
+  pc_online: boolean;
+  items: AutoIngestItem[];
+}
+
 function buildMarketplaceSnippet(p: SyncProductItem): string {
   const sep = "‐---------------------------------";
   return [
@@ -1704,6 +1724,9 @@ function CatalogSyncHub({ onNotify }: { onNotify: (tono: "ok" | "error", texto: 
   const [importingFile, setImportingFile] = useState(false);
   const [uploadingCovers, setUploadingCovers] = useState(false);
   const [publishingKey, setPublishingKey] = useState<string | null>(null);
+  const [autoIngesting, setAutoIngesting] = useState(false);
+  const [autoStartBot, setAutoStartBot] = useState(true);
+  const [autoResult, setAutoResult] = useState<AutoIngestResult | null>(null);
 
   const { data: syncData, isLoading: loadingSync } = useQuery({
     queryKey: ["admin-catalog-sync-summary", searchQ],
@@ -1757,6 +1780,58 @@ function CatalogSyncHub({ onNotify }: { onNotify: (tono: "ok" | "error", texto: 
     } finally {
       setUploadingCovers(false);
       e.target.value = "";
+    }
+  };
+
+  const handleAutoIngest = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    setAutoIngesting(true);
+    setAutoResult(null);
+    try {
+      const fd = new FormData();
+      Array.from(files).forEach((f) => fd.append("files", f));
+      const res = await api.post(
+        `/admin/integrations/catalog-sync/auto-ingest-covers?auto_start_marketplace=${autoStartBot}`,
+        fd,
+        { timeout: 300000 }
+      );
+      const d = res.data as AutoIngestResult;
+      setAutoResult(d);
+      onNotify(
+        "ok",
+        `Listo: ${d.products_count} producto(s) creados/actualizados desde ${d.total_images} foto(s). Excel generado y ${
+          d.pc_online ? "carga masiva en Marketplace encolada en tu PC." : "PC de casa sin conexión: la carga se iniciará al reconectar."
+        }`
+      );
+      refrescarTodo();
+    } catch (err) {
+      onNotify("error", mensajeError(err, "No se pudo procesar el lote de portadas."));
+    } finally {
+      setAutoIngesting(false);
+      e.target.value = "";
+    }
+  };
+
+  const handleQuickEdit = async (it: AutoIngestItem) => {
+    const title = window.prompt("Título del producto:", it.title);
+    if (!title) return;
+    const priceStr = window.prompt("Precio CLP:", String(it.price));
+    const price = Number((priceStr ?? "").replace(/[^\d]/g, ""));
+    if (!price) return;
+    try {
+      await api.patch(`/admin/integrations/catalog-sync/quick-edit/${it.id}`, {
+        title,
+        publisher: it.publisher,
+        price,
+      });
+      setAutoResult((prev) =>
+        prev ? { ...prev, items: prev.items.map((x) => (x.id === it.id ? { ...x, title, price } : x)) } : prev
+      );
+      onNotify("ok", `«${title}» actualizado en tienda y cola de Marketplace.`);
+      refrescarTodo();
+    } catch (err) {
+      onNotify("error", mensajeError(err, "No se pudo editar el producto."));
     }
   };
 
@@ -1816,10 +1891,69 @@ function CatalogSyncHub({ onNotify }: { onNotify: (tono: "ok" | "error", texto: 
         )}
       </div>
 
+      {/* Flujo automático en 1 paso: solo portadas -> análisis + Excel + tienda + Marketplace */}
+      <div className="rounded-xl border-2 border-dashed border-morado/60 bg-morado-tenue/30 p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="max-w-2xl">
+            <p className="text-sm font-extrabold text-tinta">⚡ Subir solo portadas — todo lo demás es automático</p>
+            <p className="text-xs text-tinta-suave mt-0.5">
+              Arrastra fotos o un .zip. El sistema agrupa fotos repetidas, lee título/editorial/tomo, sugiere precio, genera el Excel,
+              crea los productos en la tienda y deja la carga masiva en Facebook Marketplace lista para partir. No necesitas subir planilla.
+            </p>
+          </div>
+          <label className="flex items-center gap-2 text-xs text-tinta cursor-pointer">
+            <input type="checkbox" checked={autoStartBot} onChange={(e) => setAutoStartBot(e.target.checked)} />
+            Iniciar carga en Marketplace al terminar
+          </label>
+        </div>
+        <label className="btn btn-primario !py-2 !px-5 text-xs inline-flex items-center gap-2 cursor-pointer">
+          {autoIngesting ? <SpinnerIcon className="h-3.5 w-3.5" /> : "🚀"}
+          {autoIngesting ? "Analizando portadas y generando Excel…" : "Seleccionar portadas / ZIP"}
+          <input
+            type="file"
+            accept=".zip,image/jpeg,image/png,image/webp"
+            multiple
+            className="hidden"
+            disabled={autoIngesting}
+            onChange={handleAutoIngest}
+          />
+        </label>
+
+        {autoResult && (
+          <div className="rounded-xl border border-humo bg-superficie p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-tinta">
+                {autoResult.products_count} producto(s) · {autoResult.created} nuevos · {autoResult.updated} actualizados ·{" "}
+                {autoResult.burst_grouped} foto(s) repetida(s) agrupadas
+              </span>
+              {autoResult.excel_url && (
+                <a href={autoResult.excel_url} className="text-morado-texto font-semibold hover:underline" target="_blank" rel="noopener noreferrer">
+                  📥 Descargar Excel generado
+                </a>
+              )}
+            </div>
+            <p className="text-[11px] text-tinta-suave">Revisa y corrige título o precio si algo no quedó bien (se actualiza en tienda y en la cola de Facebook).</p>
+            <div className="max-h-56 overflow-y-auto divide-y divide-humo text-xs">
+              {autoResult.items.map((it) => (
+                <div key={it.id} className="py-1.5 flex items-center justify-between gap-2">
+                  <span className="truncate text-tinta">
+                    <b>{it.sku}</b> · {it.title} · ${it.price.toLocaleString("es-CL")}
+                  </span>
+                  <button type="button" className="btn btn-secundario !py-0.5 !px-2 text-[11px]" onClick={() => void handleQuickEdit(it)}>
+                    ✏️ Editar
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-tinta-suave">Opciones manuales (opcional)</p>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <label className="rounded-xl border border-dashed border-morado/50 bg-nube/40 p-4 flex flex-col justify-between gap-2 cursor-pointer hover:bg-nube transition-colors">
           <div>
-            <p className="text-sm font-bold text-tinta">1. Subir Planilla de Catálogo / Marketplace</p>
+            <p className="text-sm font-bold text-tinta">Opcional · Subir Planilla de Catálogo / Marketplace</p>
             <p className="text-xs text-tinta-suave mt-0.5">
               Acepta <b>.xlsx</b>, <b>.csv</b> o <b>.json</b>. Crea o actualiza productos, categorías y stock sin duplicar SKUs.
             </p>
@@ -1841,7 +1975,7 @@ function CatalogSyncHub({ onNotify }: { onNotify: (tono: "ok" | "error", texto: 
 
         <label className="rounded-xl border border-dashed border-morado/50 bg-nube/40 p-4 flex flex-col justify-between gap-2 cursor-pointer hover:bg-nube transition-colors">
           <div>
-            <p className="text-sm font-bold text-tinta">2. Subir Lote de Portadas (.ZIP o Imágenes)</p>
+            <p className="text-sm font-bold text-tinta">Opcional · Solo vincular portadas a SKU existentes</p>
             <p className="text-xs text-tinta-suave mt-0.5">
               Convierte a WebP en Supabase Storage y vincula automáticamente por carpeta (<code className="font-mono">200_.../foto_principal.jpg</code>) o SKU (<code className="font-mono">ALP-0200.jpg</code>).
             </p>

@@ -858,28 +858,644 @@ def send_marketplace_bot_remote_command(
     _=Depends(require_admin),
 ):
     """Encola un comando remoto en Supabase para que el PC local lo ejecute en < 2.5 segundos."""
-    allowed = {"SKIP_WAIT", "PAUSE", "RESUME", "START_DAEMON", "STOP_DAEMON", "UPDATE_CONFIG", "CAPTURE_FRAME"}
+    allowed = {
+        "SKIP_WAIT", "PAUSE", "RESUME", "START_DAEMON", "STOP_DAEMON",
+        "UPDATE_CONFIG", "CAPTURE_FRAME", "INGEST_NEW_BATCH", "EDIT_POST",
+    }
     cmd_type = body.type.strip().upper()
     if cmd_type not in allowed:
         raise HTTPException(400, f"Comando no válido: {cmd_type}")
 
+    _enqueue_bridge_command(db, cmd_type, body.payload or {})
+    db.commit()
+    return {"ok": True, "queued_command": cmd_type}
+
+
+def _enqueue_bridge_command(db: Session, cmd_type: str, payload: dict) -> bool:
+    """Agrega un comando a la cola de marketplace_bot_bridge y devuelve True si el PC local está online."""
     row = db.execute(
-        text("SELECT commands_queue_json FROM marketplace_bot_bridge WHERE id = 1")
+        text("SELECT commands_queue_json, heartbeat_at FROM marketplace_bot_bridge WHERE id = 1")
     ).first()
-    queue = []
-    if row and row[0]:
-        try:
-            queue = json.loads(row[0])
-        except Exception:
-            queue = []
+    if not row:
+        return False
+    queue_raw, hb = row
+    pc_online = False
+    if hb:
+        hb_utc = hb if hb.tzinfo else hb.replace(tzinfo=timezone.utc)
+        pc_online = (datetime.now(timezone.utc) - hb_utc).total_seconds() < 20.0
+    try:
+        queue = json.loads(queue_raw or "[]")
+    except Exception:
+        queue = []
     queue.append({
         "type": cmd_type,
-        "payload": body.payload or {},
+        "payload": payload,
         "queued_at": datetime.now(timezone.utc).isoformat(),
     })
     db.execute(
         text("UPDATE marketplace_bot_bridge SET commands_queue_json = :q WHERE id = 1"),
         {"q": json.dumps(queue, ensure_ascii=False)},
     )
+    return pc_online
+
+
+# ── Pipeline Automático en 1 Solo Paso: Portadas -> Análisis + XLSX + Tienda + Carga Masiva ──
+
+_KNOWN_PUBS = [
+    ("distrito manga", "Distrito Manga"),
+    ("milky way", "Milky Way"),
+    ("ovni press", "Ovni Press"),
+    ("ovnipress", "Ovni Press"),
+    ("planeta", "Planeta Cómic"),
+    ("ivrea", "Ivrea"),
+    ("panini", "Panini"),
+    ("norma", "Norma"),
+    ("tomodomo", "Tomodomo"),
+    ("kemuri", "Kemuri"),
+    ("kamite", "Kamite"),
+    ("ecc", "ECC Ediciones"),
+    ("debolsillo", "Debolsillo"),
+    ("salamandra", "Salamandra"),
+    ("minotauro", "Minotauro"),
+    ("penguin", "Penguin Random House"),
+    ("nadir", "Nadir"),
+    ("puck", "Puck"),
+    ("vertigo", "Vertigo"),
+]
+
+
+def _compute_dhash_bytes(raw_bytes: bytes) -> int:
+    from PIL import Image, ImageOps
+
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    px = list(im.getdata())
+    bits = 0
+    for r in range(8):
+        off = r * 9
+        for c in range(8):
+            bits = (bits << 1) | (1 if px[off + c] > px[off + c + 1] else 0)
+    return bits
+
+
+def _build_fb_description_server(obra: str, editorial: str, tomos: str, cant_tomos: int, precio: int, tipo: str, sku: str) -> str:
+    sep = "‐---------------------------------"
+    site_url = (settings.PUBLIC_SITE_URL or "https://alpacachino-store.vercel.app").rstrip("/")
+    tomo_clean = re.sub(r"^(?:Tomos?|Vols?\.?|Volumen)\s+", "", tomos, flags=re.IGNORECASE).strip() or "1"
+    intro = (
+        "Tengo esta novela grafica/historieta/comic a la venta"
+        if tipo.lower() in ("cómic", "comic", "novela gráfica", "novela grafica", "libro", "libros e ilustrados")
+        else ("Tengo este lote a la venta" if cant_tomos >= 2 else "Tengo este manga a la venta")
+    )
+    info_line = f"{obra.replace(',', ' ')},{editorial.replace(',', ' ')},{tomo_clean},Buen estado,{precio}"
+    return "\n".join([
+        "[Santiago]",
+        intro,
+        f"Valor a {precio}",
+        "También acepto permutas, abajo dejo lista",
+        "Entrego en estación de metro a convenir",
+        "Hago envíos con previo deposito.",
+        "Todos los mangas van con bolsitas",
+        "Puedo hacer link de mercado pago! Asi puedes pagar en cuotas pedir envio etc (19% extra) :D",
+        "Info:",
+        sep,
+        info_line,
+        sep,
+        "REGALOS Y MAS!",
+        "Pagina de instagram:",
+        "Alpacachino_store",
+        "https://www.instagram.com/alpacachino_store?igsh=MXBiY2hodjl3bWRubA==",
+        sep,
+        "Tienda Web Oficial:",
+        f"{site_url}/producto/{sku}",
+        sep,
+        "Marketplace ",
+        "https://www.facebook.com/marketplace/profile/1146411844/?ref=permalink&mibextid=dXMIcH",
+        sep,
+        "WhatsApp community ",
+        "https://chat.whatsapp.com/FNyxEV3qlxrJ4jiUUHlmbn",
+        sep,
+        "Permuta:",
+        "https://docs.google.com/document/d/17ZQZh1RYpFP8quO-3CG_R3krA5nUmtX2btYYxa21vpw/edit?usp=drivesdk",
+        sep,
+        "Medios de Pago:",
+        "Efectivo",
+        "Deposito",
+        "Mercado pago",
+        "Crypto",
+        "Paypal",
+        "Permuta, Permuta + otro medio",
+    ])
+
+
+def _try_gemini_cover_vision(raw_bytes: bytes) -> dict | None:
+    import base64
+    import os
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return None
+    try:
+        from PIL import Image, ImageOps
+
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
+        im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=82)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        prompt = (
+            "Analiza esta portada de manga/cómic/libro y devuelve SOLO un JSON válido con las claves: "
+            '{"tipo":"Manga|Manhwa|Cómic|Novela Gráfica|Libro","titulo_obra":"...","autor":"...","editorial":"...",'
+            '"tomos":"Tomo 1|Tomos 1 al 3|Tomo Único","cant_tomos":1,"precio_sugerido":8000} (precio en CLP múltiplo de 500).'
+        )
+        r = httpx.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
+            json={
+                "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": b64}}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            },
+            timeout=12,
+        )
+        if r.status_code == 200:
+            txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            return json.loads(txt)
+    except Exception:
+        pass
+    return None
+
+
+def _analyze_cover_metadata(path_name: str, raw_bytes: bytes, cid: int) -> dict:
+    """Extrae metadatos desde nombre de archivo/carpeta o Gemini Vision; marca needs_ocr=True si es foto cruda de cámara."""
+    norm = path_name.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    base_stem = re.sub(r"\.(?:jpg|jpeg|png|webp)$", "", parts[-1], flags=re.IGNORECASE).strip()
+    parent_folder = parts[-2] if len(parts) >= 2 else ""
+
+    source_text = parent_folder if base_stem.lower() in ("foto_principal", "cover", "portada", "front", "foto_1") and parent_folder else base_stem
+    source_clean = re.sub(r"^(?:ALP-\d{4}|\d{1,4})[\s_-]+", "", source_text, flags=re.IGNORECASE).strip()
+    source_clean = re.sub(r"[_\-]+", " ", source_clean).strip()
+
+    is_generic_camera = bool(
+        not source_clean
+        or re.fullmatch(r"(?:IMG|DSC|PXL|PIC|PHOTO|WA|SCREENSHOT|MEDIA|IMAGE|CAM|CAPTURA)?[\s_\-\d\(\)]+", source_clean, flags=re.IGNORECASE)
+        or source_clean.lower().startswith(("whatsapp image", "foto principal", "nueva imagen", "sin titulo"))
+    )
+
+    if is_generic_camera:
+        gem = _try_gemini_cover_vision(raw_bytes)
+        if gem and gem.get("titulo_obra"):
+            return {
+                "tipo": str(gem.get("tipo") or "Manga"),
+                "titulo_obra": str(gem.get("titulo_obra")).strip(),
+                "autor": str(gem.get("autor") or "").strip(),
+                "editorial": str(gem.get("editorial") or "Editorial").strip(),
+                "tomos": str(gem.get("tomos") or "Tomo 1").strip(),
+                "cant_tomos": max(1, int(gem.get("cant_tomos") or 1)),
+                "precio_sugerido": max(2000, int(gem.get("precio_sugerido") or 8000)),
+                "needs_ocr": False,
+            }
+        return {
+            "tipo": "Manga",
+            "titulo_obra": f"Catálogo #{cid}",
+            "autor": "",
+            "editorial": "Editorial",
+            "tomos": "Tomo 1",
+            "cant_tomos": 1,
+            "precio_sugerido": 8000,
+            "needs_ocr": True,
+        }
+
+    low = source_clean.lower()
+    tipo = "Manga"
+    if "novela grafica" in low or "novela gráfica" in low:
+        tipo = "Novela Gráfica"
+    elif "manhwa" in low:
+        tipo = "Manhwa"
+    elif "comic" in low or "cómic" in low:
+        tipo = "Cómic"
+    elif "libro" in low:
+        tipo = "Libro"
+
+    editorial = "Editorial"
+    working = source_clean
+    for kw, label in _KNOWN_PUBS:
+        if re.search(rf"\b{re.escape(kw)}\b", low):
+            editorial = label
+            working = re.sub(rf"\b{re.escape(kw)}\b", " ", working, flags=re.IGNORECASE)
+            break
+
+    # Detectar precio explícito si viene en el nombre (ej. 8500 o $12.000)
+    explicit_price = None
+    m_pr = re.search(r"(?:\$\s*)?(\d{4,6})\b", working)
+    if m_pr and 2000 <= int(m_pr.group(1)) <= 250000:
+        explicit_price = int(m_pr.group(1))
+        working = working[:m_pr.start()] + " " + working[m_pr.end():]
+
+    tomos = "Tomo Único" if tipo in ("Novela Gráfica", "Libro") else "Tomo 1"
+    cant_tomos = 1
+    m_range = re.search(r"(?:tomos?\s*)?(\d{1,2})\s*(?:al|a|-)\s*(\d{1,2})\b", working, flags=re.IGNORECASE)
+    m_single = re.search(r"(?:tomo|vol\.?|volumen|#)\s*(\d{1,2})\b", working, flags=re.IGNORECASE)
+    if m_range:
+        a, b = int(m_range.group(1)), int(m_range.group(2))
+        if 1 <= a < b <= 50:
+            tomos = f"Tomos {a} al {b}"
+            cant_tomos = (b - a) + 1
+            working = working[:m_range.start()] + " " + working[m_range.end():]
+    elif m_single:
+        tomos = f"Tomo {int(m_single.group(1))}"
+        working = working[:m_single.start()] + " " + working[m_single.end():]
+    else:
+        m_end_num = re.search(r"\s+(\d{1,2})\s*$", working)
+        if m_end_num and 1 <= int(m_end_num.group(1)) <= 45:
+            tomos = f"Tomo {int(m_end_num.group(1))}"
+            working = working[:m_end_num.start()]
+
+    working = re.sub(r"^(?:mangas?|manhwas?|comics?|cómics?|novela\s+gr[aá]fica|libros?)\b", " ", working, flags=re.IGNORECASE)
+    obra = re.sub(r"\s+", " ", working).strip(" -_.,") or f"Catálogo #{cid}"
+
+    if explicit_price:
+        precio = explicit_price
+    elif cant_tomos >= 2:
+        precio = max(10000, int(round((cant_tomos * 6800) / 500.0) * 500))
+    elif tipo in ("Novela Gráfica", "Cómic", "Libro"):
+        precio = 12000
+    elif editorial in ("Norma", "Planeta Cómic", "Milky Way", "Tomodomo"):
+        precio = 8500
+    else:
+        precio = 8000
+
+    return {
+        "tipo": tipo,
+        "titulo_obra": obra,
+        "autor": "",
+        "editorial": editorial,
+        "tomos": tomos,
+        "cant_tomos": cant_tomos,
+        "precio_sugerido": precio,
+        "needs_ocr": False,
+    }
+
+
+def _upload_excel_to_supabase(xlsx_bytes: bytes, dest_key: str) -> str | None:
+    if not settings.SUPABASE_URL or not settings.SUPABASE_SECRET_KEY:
+        return None
+    bucket = settings.SUPABASE_STORAGE_BUCKET
+    url = f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/{bucket}/{dest_key}"
+    resp = httpx.post(
+        url,
+        content=xlsx_bytes,
+        headers={
+            **_sb_headers(),
+            "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "x-upsert": "true",
+            "Cache-Control": "no-cache",
+        },
+        timeout=25,
+    )
+    if resp.status_code in (200, 201):
+        return f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/public/{bucket}/{dest_key}"
+    return None
+
+
+def _build_autogenerated_xlsx_bytes(products_out: list[dict], total_imgs: int, burst_cnt: int) -> bytes:
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    hdr_fill = PatternFill("solid", fgColor="1E293B")
+    hdr_font = Font(color="FFFFFF", bold=True, size=11)
+
+    ws1 = wb.active
+    ws1.title = "Importar_Tienda_Web"
+    h1 = ["sku", "titulo", "precio", "stock", "autor", "editorial", "categoria", "descripcion", "portada_webp"]
+    ws1.append(h1)
+    for p in products_out:
+        ws1.append([
+            p["sku"], p["title"], p["price"], p["stock"],
+            p.get("author") or "", p.get("publisher") or "", p.get("category") or "Manga",
+            p.get("description") or "", p.get("cover_url") or "",
+        ])
+
+    ws2 = wb.create_sheet("Publicaciones_FB_Marketplace")
+    h2 = ["ID Catálogo", "SKU", "Título Facebook Marketplace", "Precio (CLP)", "Categoría FB", "Estado", "Editorial", "Descripción Completa (Lista para Copiar)"]
+    ws2.append(h2)
+    for p in products_out:
+        fb_t = f"{p.get('category', 'Manga')} {p['title']} {p.get('publisher') or ''}".strip()[:99]
+        ws2.append([
+            p.get("catalog_id", ""), p["sku"], fb_t, p["price"],
+            "Libros, películas y música", "Usado - Como nuevo",
+            p.get("publisher") or "", p.get("description") or "",
+        ])
+
+    ws3 = wb.create_sheet("Resumen_Auto_Catalogacion")
+    ws3.append(["Métrica", "Valor"])
+    ws3.append(["Imágenes recibidas", total_imgs])
+    ws3.append(["Fotos repetidas en ráfaga agrupadas (foto_2)", burst_cnt])
+    ws3.append(["Productos activos generados/sincronizados", len(products_out)])
+    ws3.append(["Valorización total del lote (CLP)", sum(int(p["price"]) for p in products_out)])
+    ws3.append(["Generado automáticamente el", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")])
+
+    for ws in (ws1, ws2, ws3):
+        ws.freeze_panes = "A2"
+        for idx_c in range(1, ws.max_column + 1):
+            c = ws.cell(row=1, column=idx_c)
+            c.fill = hdr_fill
+            c.font = hdr_font
+            c.alignment = Alignment(horizontal="center", vertical="center")
+            ws.column_dimensions[get_column_letter(idx_c)].width = 24 if idx_c not in (2, 8) else 46
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@router.post("/integrations/catalog-sync/auto-ingest-covers")
+async def catalog_sync_auto_ingest_covers(
+    files: list[UploadFile] = File(...),
+    auto_start_marketplace: bool = Query(True),
+    publish_now: bool = Query(False),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """
+    Flujo Automático en 1 Solo Paso:
+      1. Recibe ÚNICAMENTE portadas (.jpg/.png/.webp o .zip de portadas).
+      2. Agrupa fotos repetidas en ráfaga por huella visual perceptual (dHash 64-bit).
+      3. Analiza cada portada (nombre/carpeta, Gemini Vision o Windows OCR vía puente PC Casa).
+      4. Sube portadas WebP a Supabase, genera el .XLSX automáticamente y lo importa en la Tienda Web.
+      5. Encola e inicia automáticamente la Carga Masiva en Facebook Marketplace.
+    """
+    import time as _time
+
+    raw_entries: list[tuple[str, bytes]] = []
+    for uf in files:
+        raw = await uf.read()
+        fn = uf.filename or ""
+        if fn.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                for zi in sorted(zf.infolist(), key=lambda x: x.filename):
+                    norm_n = zi.filename.replace("\\", "/")
+                    base_n = norm_n.split("/")[-1]
+                    if zi.is_dir() or "__MACOSX" in norm_n or base_n.startswith("."):
+                        continue
+                    if base_n.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                        raw_entries.append((norm_n, zf.read(zi.filename)))
+        elif fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+            raw_entries.append((fn, raw))
+
+    if not raw_entries:
+        raise HTTPException(400, "No se encontraron imágenes válidas (.jpg, .png, .webp) en los archivos subidos.")
+
+    # Agrupar fotos en ráfaga (dHash Hamming <= 8 o archivos foto_2 explícitos)
+    grouped: list[dict] = []
+    burst_grouped = 0
+    for path_name, img_bytes in raw_entries:
+        base_low = path_name.replace("\\", "/").split("/")[-1].lower()
+        try:
+            h_cur = _compute_dhash_bytes(img_bytes)
+        except Exception:
+            continue
+
+        if base_low.startswith(("foto_2", "foto_3")) and grouped:
+            grouped[-1]["extras"].append(img_bytes)
+            burst_grouped += 1
+            continue
+
+        if grouped and ((grouped[-1]["dhash"] ^ h_cur).bit_count() <= 8):
+            grouped[-1]["extras"].append(img_bytes)
+            burst_grouped += 1
+            continue
+
+        grouped.append({"path_name": path_name, "bytes": img_bytes, "dhash": h_cur, "extras": []})
+
+    # Determinar el siguiente correlativo ALP-XXXX libre
+    existing_alp_skus = db.scalars(select(Product.sku).where(Product.sku.like("ALP-%"))).all()
+    max_alp_num = 377
+    for s in existing_alp_skus:
+        m_n = re.match(r"^ALP-(\d+)$", str(s), flags=re.IGNORECASE)
+        if m_n:
+            max_alp_num = max(max_alp_num, int(m_n.group(1)))
+    next_cid = max_alp_num + 1
+
+    created = updated = 0
+    bridge_items: list[dict] = []
+    ingested_products: list[tuple[Product, int, str, int]] = []
+    any_needs_ocr = False
+
+    for grp in grouped:
+        p_name = grp["path_name"]
+        img_bytes = grp["bytes"]
+
+        # Verificar si la ruta o archivo ya trae SKU explícito (ALP-XXXX) o carpeta <ID>_...
+        explicit_sku = None
+        cid = None
+        m_sku = re.search(r"(ALP-\d{4})", p_name, flags=re.IGNORECASE)
+        if m_sku:
+            explicit_sku = m_sku.group(1).upper()
+            cid = int(explicit_sku.split("-")[1])
+        else:
+            m_id = re.search(r"(?:^|/)(\d{3,4})_", p_name.replace("\\", "/"))
+            if m_id:
+                cid = int(m_id.group(1))
+                explicit_sku = f"ALP-{cid:04d}"
+
+        if not explicit_sku or cid is None:
+            cid = next_cid
+            next_cid += 1
+            explicit_sku = f"ALP-{cid:04d}"
+
+        meta = _analyze_cover_metadata(p_name, img_bytes, cid)
+        if meta["needs_ocr"]:
+            any_needs_ocr = True
+
+        cover_url = _upload_webp_to_supabase(img_bytes, f"carpetas/{cid}/foto_principal.webp")
+        extra_urls = []
+        for idx_e, ex_b in enumerate(grp["extras"], start=2):
+            extra_urls.append(_upload_webp_to_supabase(ex_b, f"carpetas/{cid}/foto_{idx_e}.webp"))
+
+        cat_map = {
+            "manhwa": "Manhwa",
+            "manga": "Manga",
+            "cómic": "Cómic",
+            "comic": "Cómic",
+            "novela gráfica": "Novela Gráfica",
+            "novela grafica": "Novela Gráfica",
+        }
+        cat_name = cat_map.get(meta["tipo"].lower(), "Libros e Ilustrados" if "libro" in meta["tipo"].lower() else "Manga")
+        cat_slug = slugify(cat_name)
+        category = db.scalar(select(Category).where(Category.slug == cat_slug))
+        if not category:
+            category = Category(name=cat_name, slug=cat_slug, is_active=True)
+            db.add(category)
+            db.flush()
+
+        store_title = (
+            f"{meta['titulo_obra']} — {meta['tomos']}"
+            if meta["tomos"].lower() not in ("tomo unico", "tomo único") and not meta["needs_ocr"]
+            else meta["titulo_obra"]
+        ).strip()[:200]
+        fb_desc = _build_fb_description_server(
+            meta["titulo_obra"], meta["editorial"], meta["tomos"],
+            meta["cant_tomos"], meta["precio_sugerido"], meta["tipo"], explicit_sku,
+        )
+
+        product = db.scalar(select(Product).where(Product.sku == explicit_sku))
+        if product:
+            if not meta["needs_ocr"]:
+                product.title = store_title
+                product.price = Decimal(meta["precio_sugerido"])
+                product.publisher = meta["editorial"]
+                product.author = meta["autor"] or product.author
+                product.description = fb_desc
+                product.category_id = category.id
+            product.cover_url = cover_url
+            product.is_active = True
+            if product.inventory and product.inventory.quantity < 1:
+                product.inventory.quantity = 1
+            updated += 1
+        else:
+            product = Product(
+                sku=explicit_sku,
+                title=store_title,
+                author=meta["autor"] or None,
+                publisher=meta["editorial"],
+                description=fb_desc,
+                price=Decimal(meta["precio_sugerido"]),
+                cover_url=cover_url,
+                category_id=category.id,
+                is_active=True,
+            )
+            db.add(product)
+            db.flush()
+            db.add(Inventory(product_id=product.id, quantity=1, reserved=0))
+            created += 1
+
+        ingested_products.append((product, cid, cat_name, len(extra_urls)))
+        bridge_items.append({
+            "sku": explicit_sku,
+            "catalog_id": cid,
+            "filename": p_name.split("/")[-1],
+            "cover_url": cover_url,
+            "extra_cover_urls": extra_urls,
+            **meta,
+        })
+
     db.commit()
-    return {"ok": True, "queued_command": cmd_type, "queue_size": len(queue)}
+
+    # Enviar lote automáticamente al PC de casa para OCR local (si aplica), Excel local y Carga Masiva FB Marketplace
+    pc_online = _enqueue_bridge_command(
+        db,
+        "INGEST_NEW_BATCH",
+        {
+            "items": bridge_items,
+            "auto_start_bot": auto_start_marketplace,
+            "publish_immediately": publish_now,
+            "sync_drive": True,
+        },
+    )
+    db.commit()
+
+    # Si había fotos crudas de cámara y el PC de casa está online, esperar hasta ~5.5s a que Windows OCR/dHash refine los títulos
+    if pc_online and any_needs_ocr:
+        ocr_skus = [it["sku"] for it in bridge_items if it.get("needs_ocr")]
+        for _ in range(10):
+            _time.sleep(0.55)
+            db.expire_all()
+            pending_ocr = db.scalars(
+                select(Product.title).where(Product.sku.in_(ocr_skus))
+            ).all()
+            if pending_ocr and all(not str(t).startswith("Catálogo #") for t in pending_ocr):
+                break
+
+    db.expire_all()
+    products_out = []
+    for prod_obj, cid, cat_name, extra_cnt in ingested_products:
+        refreshed = db.get(Product, prod_obj.id) or prod_obj
+        products_out.append({
+            "id": str(refreshed.id),
+            "catalog_id": cid,
+            "sku": refreshed.sku,
+            "title": refreshed.title,
+            "author": refreshed.author,
+            "publisher": refreshed.publisher,
+            "category": cat_name,
+            "price": int(refreshed.price),
+            "cover_url": refreshed.cover_url,
+            "description": refreshed.description,
+            "stock": refreshed.inventory.available() if refreshed.inventory else 1,
+            "burst_extra_photos": extra_cnt,
+        })
+
+    xlsx_bytes = _build_autogenerated_xlsx_bytes(products_out, len(raw_entries), burst_grouped)
+    excel_url = _upload_excel_to_supabase(xlsx_bytes, "exports/Catalogo_Autogenerado_Ultimo.xlsx")
+
+    return {
+        "ok": True,
+        "total_images": len(raw_entries),
+        "products_count": len(products_out),
+        "burst_grouped": burst_grouped,
+        "created": created,
+        "updated": updated,
+        "excel_url": excel_url,
+        "marketplace_queued": True,
+        "auto_start_marketplace": auto_start_marketplace,
+        "pc_online": pc_online,
+        "items": products_out,
+    }
+
+
+class QuickEditCatalogItemBody(BaseModel):
+    title: str
+    publisher: str | None = None
+    price: int
+    stock: int | None = None
+
+
+@router.patch("/integrations/catalog-sync/quick-edit/{product_id}")
+def catalog_sync_quick_edit_item(
+    product_id: str,
+    body: QuickEditCatalogItemBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Edita título, editorial o precio en 1 clic tras la auto-catalogación y sincroniza con la cola de FB Marketplace."""
+    import uuid as _uuid
+
+    try:
+        pid = _uuid.UUID(product_id)
+    except ValueError:
+        raise HTTPException(400, "ID de producto inválido")
+
+    product = db.get(Product, pid)
+    if not product:
+        raise HTTPException(404, "Producto no encontrado")
+    if body.price <= 0 or not body.title.strip():
+        raise HTTPException(422, "Título y precio mayor a 0 son obligatorios")
+
+    old_price = int(product.price)
+    product.title = body.title.strip()[:200]
+    if body.publisher is not None:
+        product.publisher = body.publisher.strip() or None
+    product.price = Decimal(body.price)
+    if product.description and old_price != body.price:
+        product.description = (
+            product.description
+            .replace(f"Valor a {old_price}", f"Valor a {body.price}")
+            .replace(f"Valor {old_price}", f"Valor {body.price}")
+            .replace(f",{old_price}", f",{body.price}")
+        )
+    if body.stock is not None and product.inventory:
+        product.inventory.quantity = max(0, body.stock)
+
+    _enqueue_bridge_command(
+        db,
+        "EDIT_POST",
+        {
+            "sku": product.sku,
+            "title": product.title,
+            "publisher": product.publisher or "",
+            "price": int(product.price),
+        },
+    )
+    db.commit()
+    return {"ok": True, "id": str(product.id), "sku": product.sku, "title": product.title, "price": int(product.price)}
