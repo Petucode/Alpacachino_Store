@@ -25,6 +25,10 @@ export interface CanalEstadoProducto {
   url?: string | null;
   note?: string | null;
   published_at?: string | null;
+  clicks?: number;
+  saves?: number;
+  shares?: number;
+  metrics_updated_at?: string | null;
 }
 
 export interface ResumenProductosAdmin {
@@ -33,6 +37,11 @@ export interface ResumenProductosAdmin {
   queued_facebook: number;
   not_on_facebook: number;
   on_instagram: number;
+  total_fb_clicks?: number;
+  total_fb_saves?: number;
+  total_fb_shares?: number;
+  fb_urls_linked?: number;
+  metrics_updated_at?: string | null;
 }
 
 export interface ProductoAdmin {

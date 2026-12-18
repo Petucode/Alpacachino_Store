@@ -277,12 +277,51 @@ def list_products_admin(
         ).all()
     ]
 
+    agg_row = db.execute(
+        text(
+            "SELECT COALESCE(SUM(c.fb_clicks), 0), "
+            "       COALESCE(SUM(c.fb_saves), 0), "
+            "       COALESCE(SUM(c.fb_shares), 0), "
+            "       COUNT(*) FILTER (WHERE c.url IS NOT NULL AND c.url <> ''), "
+            "       MAX(c.metrics_updated_at) "
+            "FROM product_channel_posts c "
+            "JOIN products p ON p.sku = c.sku "
+            "WHERE p.is_active AND c.channel = 'marketplace' AND c.status = 'published'"
+        )
+    ).first()
+
+    sum_clicks = int(agg_row[0] or 0) if agg_row else 0
+    sum_saves = int(agg_row[1] or 0) if agg_row else 0
+    sum_shares = int(agg_row[2] or 0) if agg_row else 0
+    fb_urls_linked = int(agg_row[3] or 0) if agg_row else 0
+    metrics_updated_at = agg_row[4].isoformat() if (agg_row and agg_row[4]) else None
+
+    try:
+        import json as _json
+
+        br = db.execute(text("SELECT telemetry_json FROM marketplace_bot_bridge WHERE id = 1")).first()
+        if br and br[0]:
+            tel = _json.loads(br[0])
+            gl = tel.get("mp_insights_global") or {}
+            sum_clicks = max(sum_clicks, int(gl.get("clicks") or 0))
+            sum_saves = max(sum_saves, int(gl.get("saves") or 0))
+            sum_shares = max(sum_shares, int(gl.get("shares") or 0))
+            if not metrics_updated_at and gl.get("updated_at"):
+                metrics_updated_at = gl.get("updated_at")
+    except Exception:
+        pass
+
     summary = {
         "total_active": total_active,
         "on_facebook": len(fb_published_skus),
         "queued_facebook": len(set(fb_queued_skus) - set(fb_published_skus)),
         "not_on_facebook": max(0, total_active - len(fb_published_skus)),
         "on_instagram": len(ig_published_skus),
+        "total_fb_clicks": sum_clicks,
+        "total_fb_saves": sum_saves,
+        "total_fb_shares": sum_shares,
+        "fb_urls_linked": fb_urls_linked,
+        "metrics_updated_at": metrics_updated_at,
     }
 
     stmt = db.query(Product).options(

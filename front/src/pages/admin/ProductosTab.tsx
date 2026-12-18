@@ -57,7 +57,7 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
   const fp = channels?.facebook_page;
   const ig = channels?.instagram;
 
-  const fbUrl = (mp?.status === "published" && mp.url) ? mp.url : (fp?.status === "published" && fp.url ? fp.url : null);
+  const directUrl = (mp?.status === "published" && mp.url) ? mp.url : (fp?.status === "published" && fp.url ? fp.url : null);
   const fbPublished = mp?.status === "published" || fp?.status === "published";
   const fbQueued = mp?.status === "queued" || mp?.status === "edit_queued";
 
@@ -70,24 +70,20 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
       {fbPublished ? (
-        fbUrl ? (
-          <a
-            href={fbUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            title="Publicado en Facebook — clic para ver"
-            className="inline-flex items-center gap-1 rounded-full bg-[#1877F2]/15 text-[#1877F2] px-2 py-0.5 text-[11px] font-bold hover:bg-[#1877F2]/25 transition-colors"
-          >
-            {fbIcon} FB ↗
-          </a>
-        ) : (
-          <span
-            title="Publicado en Facebook"
-            className="inline-flex items-center gap-1 rounded-full bg-[#1877F2]/15 text-[#1877F2] px-2 py-0.5 text-[11px] font-bold"
-          >
-            {fbIcon} FB
-          </span>
-        )
+        <a
+          href={directUrl || "https://www.facebook.com/marketplace/profile/1146411844/"}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={
+            directUrl
+              ? "Abrir publicación directa en Facebook Marketplace"
+              : "Abrir perfil en Marketplace (sincronizando enlace directo...)"
+          }
+          className="inline-flex items-center gap-1 rounded-full bg-[#1877F2]/15 text-[#1877F2] px-2 py-0.5 text-[11px] font-bold hover:bg-[#1877F2]/25 transition-colors"
+        >
+          {fbIcon} FB ↗
+          {directUrl && <span className="h-1.5 w-1.5 rounded-full bg-exito" />}
+        </a>
       ) : fbQueued ? (
         <span
           title="En cola para publicarse o editarse en Facebook"
@@ -170,61 +166,107 @@ export default function ProductosTab() {
 
   const totalPaginas = data ? Math.max(1, Math.ceil(data.total / data.size)) : 1;
   const summary = data?.summary;
+  const [sincronizandoMetricas, setSincronizandoMetricas] = useState(false);
+
+  const pedirCosechaMetricas = async () => {
+    setSincronizandoMetricas(true);
+    try {
+      await api.post("/admin/integrations/marketplace-bot/command", { type: "HARVEST_INSIGHTS", payload: {} });
+      setAviso({
+        tono: "ok",
+        texto: "Sincronización de enlaces directos y métricas de Facebook (clics, guardados y compartidos) enviada al PC de casa.",
+      });
+      setTimeout(() => refrescar(), 4000);
+    } catch (err) {
+      setAviso({ tono: "error", texto: mensajeError(err, "No se pudo solicitar la sincronización al bot.") });
+    } finally {
+      setSincronizandoMetricas(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
       {/* Resumen superior Tienda vs Facebook / Instagram (clicable para filtrar) */}
       {summary && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {[
-            {
-              key: "all" as FiltroFB,
-              label: "🛍️ En Tienda (Activos)",
-              val: summary.total_active,
-              sub: "Ver todo el inventario",
-              cls: "text-tinta",
-            },
-            {
-              key: "on_fb" as FiltroFB,
-              label: "📘 Subidos a Facebook",
-              val: summary.on_facebook,
-              sub: summary.queued_facebook > 0 ? `+ ${summary.queued_facebook} en cola` : "Activos en FB",
-              cls: "text-[#1877F2]",
-            },
-            {
-              key: "not_on_fb" as FiltroFB,
-              label: "⏳ Faltan en Facebook",
-              val: summary.not_on_facebook,
-              sub: "Solo están en la tienda web",
-              cls: "text-amber-600",
-            },
-            {
-              key: "on_ig" as FiltroFB,
-              label: "📸 En Instagram",
-              val: summary.on_instagram,
-              sub: "Publicaciones vinculadas",
-              cls: "text-pink-600",
-            },
-          ].map((card) => {
-            const activo = fbFilter === card.key;
-            return (
-              <button
-                key={card.key}
-                type="button"
-                onClick={() => {
-                  setFbFilter(card.key);
-                  setPagina(1);
-                }}
-                className={`panel p-3.5 text-left transition-all border-2 ${
-                  activo ? "border-morado bg-morado-tenue/25" : "border-transparent hover:border-humo"
-                }`}
-              >
-                <p className="text-xs font-semibold text-tinta-suave">{card.label}</p>
-                <p className={`font-display text-2xl font-extrabold mt-0.5 ${card.cls}`}>{card.val}</p>
-                <p className="text-[11px] text-tinta-suave mt-0.5">{card.sub}</p>
-              </button>
-            );
-          })}
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            {[
+              {
+                key: "all" as FiltroFB,
+                label: "🛍️ En Tienda (Activos)",
+                val: summary.total_active,
+                sub: "Ver todo el inventario",
+                cls: "text-tinta",
+              },
+              {
+                key: "on_fb" as FiltroFB,
+                label: "📘 Subidos a Facebook",
+                val: summary.on_facebook,
+                sub: summary.queued_facebook > 0 ? `+ ${summary.queued_facebook} en cola` : "Activos en FB",
+                cls: "text-[#1877F2]",
+              },
+              {
+                key: "not_on_fb" as FiltroFB,
+                label: "⏳ Faltan en Facebook",
+                val: summary.not_on_facebook,
+                sub: "Solo están en la tienda web",
+                cls: "text-amber-600",
+              },
+              {
+                key: "on_ig" as FiltroFB,
+                label: "📸 En Instagram",
+                val: summary.on_instagram,
+                sub: "Publicaciones vinculadas",
+                cls: "text-pink-600",
+              },
+            ].map((card) => {
+              const activo = fbFilter === card.key;
+              return (
+                <button
+                  key={card.key}
+                  type="button"
+                  onClick={() => {
+                    setFbFilter(card.key);
+                    setPagina(1);
+                  }}
+                  className={`panel p-3.5 text-left transition-all border-2 ${
+                    activo ? "border-morado bg-morado-tenue/25" : "border-transparent hover:border-humo"
+                  }`}
+                >
+                  <p className="text-xs font-semibold text-tinta-suave">{card.label}</p>
+                  <p className={`font-display text-2xl font-extrabold mt-0.5 ${card.cls}`}>{card.val}</p>
+                  <p className="text-[11px] text-tinta-suave mt-0.5">{card.sub}</p>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Barra de rendimiento acumulado en Facebook Marketplace */}
+          <div className="panel p-3.5 flex flex-wrap items-center justify-between gap-3 border border-[#1877F2]/25 bg-[#1877F2]/5">
+            <div className="flex flex-wrap items-center gap-4 text-xs">
+              <span className="font-bold text-tinta">📊 Rendimiento General en Facebook Marketplace:</span>
+              <span className="font-semibold text-[#1877F2]">
+                🖱️ {(summary.total_fb_clicks ?? 0).toLocaleString("es-CL")} clics totales
+              </span>
+              <span className="font-semibold text-tinta">
+                🔖 {(summary.total_fb_saves ?? 0).toLocaleString("es-CL")} guardados
+              </span>
+              <span className="font-semibold text-tinta">
+                ↗️ {(summary.total_fb_shares ?? 0).toLocaleString("es-CL")} compartidos
+              </span>
+              <span className="text-tinta-suave">
+                🔗 {summary.fb_urls_linked ?? 0} / {summary.on_facebook} enlaces directos
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secundario !py-1.5 !px-3 text-xs font-semibold"
+              disabled={sincronizandoMetricas}
+              onClick={() => void pedirCosechaMetricas()}
+            >
+              {sincronizandoMetricas ? "Solicitando…" : "🔄 Sincronizar enlaces y métricas FB"}
+            </button>
+          </div>
         </div>
       )}
 
@@ -297,6 +339,15 @@ export default function ProductosTab() {
                           {(p.extra_images?.length ?? 0) > 0 && (
                             <span className="rounded bg-nube-hondo px-1.5 py-0.5 text-[11px] font-semibold text-tinta">
                               🖼️ {1 + (p.extra_images?.length ?? 0)} fotos
+                            </span>
+                          )}
+                          {p.channels?.marketplace?.status === "published" && (
+                            <span
+                              title="Clics / Guardados / Compartidos en Facebook Marketplace"
+                              className="inline-flex items-center gap-1.5 rounded bg-[#1877F2]/10 px-1.5 py-0.5 text-[11px] font-medium text-[#1877F2]"
+                            >
+                              🖱️ {p.channels.marketplace.clicks ?? 0} · 🔖 {p.channels.marketplace.saves ?? 0} · ↗️{" "}
+                              {p.channels.marketplace.shares ?? 0}
                             </span>
                           )}
                         </div>

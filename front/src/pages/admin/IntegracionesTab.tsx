@@ -1799,6 +1799,9 @@ interface ChannelInfo {
   url: string | null;
   note: string | null;
   published_at: string | null;
+  clicks?: number;
+  saves?: number;
+  shares?: number;
 }
 
 interface MatrixItem {
@@ -1827,11 +1830,12 @@ const CHANNEL_LABEL: Record<ChannelKey, string> = {
   facebook_page: "Página FB",
 };
 
-function ChannelBadge({ info }: { info: ChannelInfo | null }) {
+function ChannelBadge({ info, fallbackUrl }: { info: ChannelInfo | null; fallbackUrl?: string }) {
   if (!info) return <span className="text-tinta-suave/60">—</span>;
+  const href = info.url || fallbackUrl;
   const link = (txt: string, cls: string) =>
-    info.url ? (
-      <a href={info.url} target="_blank" rel="noopener noreferrer" className={`font-semibold hover:underline ${cls}`}>
+    href ? (
+      <a href={href} target="_blank" rel="noopener noreferrer" className={`font-semibold hover:underline ${cls}`}>
         {txt} ↗
       </a>
     ) : (
@@ -2141,7 +2145,20 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
                 <td className="p-2 text-center">
                   <a href={`${window.location.origin}/producto/${it.sku}`} target="_blank" rel="noopener noreferrer" className="font-semibold text-morado-texto hover:underline">Ver ↗</a>
                 </td>
-                <td className="p-2 text-center"><ChannelBadge info={it.channels.marketplace} /></td>
+                <td className="p-2 text-center">
+                  <div className="flex flex-col items-center gap-0.5">
+                    <ChannelBadge
+                      info={it.channels.marketplace}
+                      fallbackUrl="https://www.facebook.com/marketplace/profile/1146411844/"
+                    />
+                    {it.channels.marketplace?.status === "published" && (
+                      <span className="text-[10px] text-tinta-suave">
+                        🖱️{it.channels.marketplace.clicks ?? 0} · 🔖{it.channels.marketplace.saves ?? 0} · ↗️
+                        {it.channels.marketplace.shares ?? 0}
+                      </span>
+                    )}
+                  </div>
+                </td>
                 <td className="p-2 text-center"><ChannelBadge info={it.channels.instagram} /></td>
                 <td className="p-2 text-center"><ChannelBadge info={it.channels.facebook_page} /></td>
                 <td className="p-2 text-center">

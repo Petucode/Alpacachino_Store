@@ -58,6 +58,10 @@ def ensure_channel_table(db: Session) -> None:
         return
     db.execute(text(_DDL))
     db.execute(text("ALTER TABLE product_channel_posts ENABLE ROW LEVEL SECURITY"))
+    db.execute(text("ALTER TABLE product_channel_posts ADD COLUMN IF NOT EXISTS fb_clicks integer NOT NULL DEFAULT 0"))
+    db.execute(text("ALTER TABLE product_channel_posts ADD COLUMN IF NOT EXISTS fb_saves integer NOT NULL DEFAULT 0"))
+    db.execute(text("ALTER TABLE product_channel_posts ADD COLUMN IF NOT EXISTS fb_shares integer NOT NULL DEFAULT 0"))
+    db.execute(text("ALTER TABLE product_channel_posts ADD COLUMN IF NOT EXISTS metrics_updated_at timestamptz"))
     db.commit()
     _ddl_done = True
 
@@ -200,14 +204,26 @@ def _publish_facebook_page(db: Session, product: Product) -> tuple[str, str | No
 def _load_channel_rows(db: Session, skus: list[str]) -> dict[tuple[str, str], dict]:
     if not skus:
         return {}
+    ensure_channel_table(db)
     rows = db.execute(
-        text("SELECT sku, channel, external_id, url, status, note, published_at FROM product_channel_posts WHERE sku = ANY(:s)"),
+        text(
+            "SELECT sku, channel, external_id, url, status, note, published_at, "
+            "COALESCE(fb_clicks, 0), COALESCE(fb_saves, 0), COALESCE(fb_shares, 0), metrics_updated_at "
+            "FROM product_channel_posts WHERE sku = ANY(:s)"
+        ),
         {"s": skus},
     ).all()
     return {
         (r[0], r[1]): {
-            "external_id": r[2], "url": r[3], "status": r[4], "note": r[5],
+            "external_id": r[2],
+            "url": r[3],
+            "status": r[4],
+            "note": r[5],
             "published_at": r[6].isoformat() if r[6] else None,
+            "clicks": int(r[7] or 0),
+            "saves": int(r[8] or 0),
+            "shares": int(r[9] or 0),
+            "metrics_updated_at": r[10].isoformat() if r[10] else None,
         }
         for r in rows
     }
