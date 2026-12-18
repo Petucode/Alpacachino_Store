@@ -20,6 +20,21 @@ export interface Categoria {
   is_active: boolean;
 }
 
+export interface CanalEstadoProducto {
+  status: string;
+  url?: string | null;
+  note?: string | null;
+  published_at?: string | null;
+}
+
+export interface ResumenProductosAdmin {
+  total_active: number;
+  on_facebook: number;
+  queued_facebook: number;
+  not_on_facebook: number;
+  on_instagram: number;
+}
+
 export interface ProductoAdmin {
   id: string;
   sku: string;
@@ -30,6 +45,8 @@ export interface ProductoAdmin {
   description: string | null;
   price: string | number;
   cover_url: string | null;
+  extra_images?: string[];
+  channels?: Record<string, CanalEstadoProducto>;
   category_id: string | null;
   category: Categoria | null;
   inventory_quantity: number;
@@ -43,4 +60,5 @@ export interface Pagina<T> {
   total: number;
   page: number;
   size: number;
+  summary?: ResumenProductosAdmin | null;
 }

@@ -5,7 +5,7 @@ import { api } from "../../api/client";
 import Alpaca from "../../components/Alpaca";
 import { Aviso, Cargando, ErrorCarga, Paginacion } from "../../components/ui";
 import { clp } from "../../lib/format";
-import { mensajeError, type Categoria, type Pagina, type ProductoAdmin } from "./comun";
+import { mensajeError, type CanalEstadoProducto, type Categoria, type Pagina, type ProductoAdmin } from "./comun";
 
 interface Borrador {
   sku: string;
@@ -50,19 +50,100 @@ function aBorrador(p: ProductoAdmin): Borrador {
   };
 }
 
+type FiltroFB = "all" | "on_fb" | "not_on_fb" | "on_ig";
+
+function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEstadoProducto> }) {
+  const mp = channels?.marketplace;
+  const fp = channels?.facebook_page;
+  const ig = channels?.instagram;
+
+  const fbUrl = (mp?.status === "published" && mp.url) ? mp.url : (fp?.status === "published" && fp.url ? fp.url : null);
+  const fbPublished = mp?.status === "published" || fp?.status === "published";
+  const fbQueued = mp?.status === "queued" || mp?.status === "edit_queued";
+
+  const fbIcon = (
+    <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z" />
+    </svg>
+  );
+
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1">
+      {fbPublished ? (
+        fbUrl ? (
+          <a
+            href={fbUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Publicado en Facebook — clic para ver"
+            className="inline-flex items-center gap-1 rounded-full bg-[#1877F2]/15 text-[#1877F2] px-2 py-0.5 text-[11px] font-bold hover:bg-[#1877F2]/25 transition-colors"
+          >
+            {fbIcon} FB ↗
+          </a>
+        ) : (
+          <span
+            title="Publicado en Facebook"
+            className="inline-flex items-center gap-1 rounded-full bg-[#1877F2]/15 text-[#1877F2] px-2 py-0.5 text-[11px] font-bold"
+          >
+            {fbIcon} FB
+          </span>
+        )
+      ) : fbQueued ? (
+        <span
+          title="En cola para publicarse o editarse en Facebook"
+          className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 text-amber-700 px-2 py-0.5 text-[11px] font-bold"
+        >
+          ⏳ FB
+        </span>
+      ) : (
+        <span
+          title="Solo en tienda web, aún no subido a Facebook"
+          className="inline-flex items-center gap-1 rounded-full bg-nube-hondo text-tinta-suave px-2 py-0.5 text-[11px] font-medium"
+        >
+          Sin FB
+        </span>
+      )}
+
+      {ig?.status === "published" && (
+        ig.url ? (
+          <a
+            href={ig.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Publicado en Instagram — clic para ver"
+            className="inline-flex items-center gap-1 rounded-full bg-pink-500/15 text-pink-600 px-2 py-0.5 text-[11px] font-bold hover:bg-pink-500/25"
+          >
+            IG ↗
+          </a>
+        ) : (
+          <span className="inline-flex items-center rounded-full bg-pink-500/15 text-pink-600 px-2 py-0.5 text-[11px] font-bold">
+            IG
+          </span>
+        )
+      )}
+    </span>
+  );
+}
+
 export default function ProductosTab() {
   const qc = useQueryClient();
   const [q, setQ] = useState("");
+  const [fbFilter, setFbFilter] = useState<FiltroFB>("all");
   const [pagina, setPagina] = useState(1);
   const [aviso, setAviso] = useState<{ tono: "ok" | "error" | "atencion"; texto: string } | null>(null);
   // null = formulario cerrado; "nuevo" = crear; si no, el id del producto en edición.
   const [formulario, setFormulario] = useState<null | "nuevo" | ProductoAdmin>(null);
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ["admin-productos", q, pagina],
+    queryKey: ["admin-productos", q, fbFilter, pagina],
     queryFn: async () => {
       const res = await api.get("/products/admin", {
-        params: { page: pagina, size: 20, ...(q ? { q } : {}) },
+        params: {
+          page: pagina,
+          size: 20,
+          ...(fbFilter !== "all" ? { fb_status: fbFilter } : {}),
+          ...(q ? { q } : {}),
+        },
       });
       return res.data as Pagina<ProductoAdmin>;
     },
@@ -88,9 +169,65 @@ export default function ProductosTab() {
   });
 
   const totalPaginas = data ? Math.max(1, Math.ceil(data.total / data.size)) : 1;
+  const summary = data?.summary;
 
   return (
     <div className="space-y-6">
+      {/* Resumen superior Tienda vs Facebook / Instagram (clicable para filtrar) */}
+      {summary && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {[
+            {
+              key: "all" as FiltroFB,
+              label: "🛍️ En Tienda (Activos)",
+              val: summary.total_active,
+              sub: "Ver todo el inventario",
+              cls: "text-tinta",
+            },
+            {
+              key: "on_fb" as FiltroFB,
+              label: "📘 Subidos a Facebook",
+              val: summary.on_facebook,
+              sub: summary.queued_facebook > 0 ? `+ ${summary.queued_facebook} en cola` : "Activos en FB",
+              cls: "text-[#1877F2]",
+            },
+            {
+              key: "not_on_fb" as FiltroFB,
+              label: "⏳ Faltan en Facebook",
+              val: summary.not_on_facebook,
+              sub: "Solo están en la tienda web",
+              cls: "text-amber-600",
+            },
+            {
+              key: "on_ig" as FiltroFB,
+              label: "📸 En Instagram",
+              val: summary.on_instagram,
+              sub: "Publicaciones vinculadas",
+              cls: "text-pink-600",
+            },
+          ].map((card) => {
+            const activo = fbFilter === card.key;
+            return (
+              <button
+                key={card.key}
+                type="button"
+                onClick={() => {
+                  setFbFilter(card.key);
+                  setPagina(1);
+                }}
+                className={`panel p-3.5 text-left transition-all border-2 ${
+                  activo ? "border-morado bg-morado-tenue/25" : "border-transparent hover:border-humo"
+                }`}
+              >
+                <p className="text-xs font-semibold text-tinta-suave">{card.label}</p>
+                <p className={`font-display text-2xl font-extrabold mt-0.5 ${card.cls}`}>{card.val}</p>
+                <p className="text-[11px] text-tinta-suave mt-0.5">{card.sub}</p>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       <div className="flex flex-wrap items-end gap-4">
         <div className="min-w-56 flex-1">
           <label className="etiqueta-campo" htmlFor="prod-q">Buscar por título o SKU</label>
@@ -150,9 +287,19 @@ export default function ProductosTab() {
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-3">
                       <Miniatura url={p.cover_url} />
-                      <div>
-                        <p className="font-medium">{p.title}</p>
-                        <p className="text-xs text-tinta-suave">{p.sku}</p>
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-medium">{p.title}</p>
+                          <BadgeFacebookProducto channels={p.channels} />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-tinta-suave">
+                          <span>{p.sku}</span>
+                          {(p.extra_images?.length ?? 0) > 0 && (
+                            <span className="rounded bg-nube-hondo px-1.5 py-0.5 text-[11px] font-semibold text-tinta">
+                              🖼️ {1 + (p.extra_images?.length ?? 0)} fotos
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </td>
@@ -215,11 +362,17 @@ function FormularioProducto({
 }) {
   const editando = producto !== null;
   const [b, setB] = useState<Borrador>(producto ? aBorrador(producto) : VACIO);
+  const [extraImages, setExtraImages] = useState<string[]>(producto?.extra_images ?? []);
   const [syncFacebook, setSyncFacebook] = useState(true);
+  const [publishFacebook, setPublishFacebook] = useState(false);
   const [archivo, setArchivo] = useState<File | null>(null);
+  const [subiendoExtra, setSubiendoExtra] = useState(false);
+  const [buscadorPacks, setBuscadorPacks] = useState(false);
+  const [qPack, setQPack] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [guardando, setGuardando] = useState(false);
   const inputArchivo = useRef<HTMLInputElement>(null);
+  const inputExtra = useRef<HTMLInputElement>(null);
   const vistaPrevia = useMemo(() => (archivo ? URL.createObjectURL(archivo) : null), [archivo]);
 
   const { data: categorias } = useQuery({
@@ -229,6 +382,88 @@ function FormularioProducto({
       return res.data as Categoria[];
     },
   });
+
+  const { data: productosPack, isLoading: cargandoPack } = useQuery({
+    queryKey: ["admin-pack-picker", qPack],
+    queryFn: async () => {
+      const res = await api.get("/products/admin", {
+        params: { page: 1, size: 12, include_inactive: false, ...(qPack.trim() ? { q: qPack.trim() } : {}) },
+      });
+      return res.data as Pagina<ProductoAdmin>;
+    },
+    enabled: buscadorPacks,
+  });
+
+  const subirFotosExtra = async (filesList: FileList | null) => {
+    if (!filesList || filesList.length === 0) return;
+    setError(null);
+    const arr = Array.from(filesList).slice(0, 10);
+    for (const f of arr) {
+      if (f.size > MAX_MB * 1024 * 1024) {
+        setError(`La imagen «${f.name}» pesa más de ${MAX_MB} MB.`);
+        if (inputExtra.current) inputExtra.current.value = "";
+        return;
+      }
+    }
+    setSubiendoExtra(true);
+    try {
+      const fd = new FormData();
+      arr.forEach((f) => fd.append("files", f));
+      const res = await api.post("/products/admin/upload-images", fd);
+      const urls = (res.data as { urls: string[] }).urls ?? [];
+      if (urls.length > 0) {
+        if (!b.cover_url.trim() && !archivo) {
+          setB((prev) => ({ ...prev, cover_url: urls[0] }));
+          setExtraImages((prev) => [...prev, ...urls.slice(1)].slice(0, 9));
+        } else {
+          setExtraImages((prev) => {
+            const seen = new Set([b.cover_url.trim(), ...prev].filter(Boolean));
+            const merged = [...prev];
+            for (const u of urls) {
+              if (!seen.has(u) && merged.length < 9) {
+                seen.add(u);
+                merged.push(u);
+              }
+            }
+            return merged;
+          });
+        }
+      }
+    } catch (err) {
+      setError(mensajeError(err, "No se pudieron subir las fotos adicionales."));
+    } finally {
+      setSubiendoExtra(false);
+      if (inputExtra.current) inputExtra.current.value = "";
+    }
+  };
+
+  const agregarFotoDeProducto = (url: string | null) => {
+    if (!url) return;
+    if (!b.cover_url.trim() && !archivo) {
+      setB((prev) => ({ ...prev, cover_url: url }));
+      return;
+    }
+    if (url === b.cover_url.trim() || extraImages.includes(url)) return;
+    if (extraImages.length >= 9) {
+      setError("Máximo 10 fotos en total por producto (portada + 9 adicionales).");
+      return;
+    }
+    setExtraImages((prev) => [...prev, url]);
+  };
+
+  const hacerPrincipal = (idx: number) => {
+    const chosen = extraImages[idx];
+    if (!chosen) return;
+    const prevCover = b.cover_url.trim();
+    setB((prev) => ({ ...prev, cover_url: chosen }));
+    setExtraImages((prev) => {
+      const next = prev.filter((_, i) => i !== idx);
+      if (prevCover && prevCover !== chosen && !next.includes(prevCover)) {
+        return [prevCover, ...next].slice(0, 9);
+      }
+      return next;
+    });
+  };
 
   const campo = (k: keyof Borrador) => ({
     value: b[k],
@@ -270,12 +505,18 @@ function FormularioProducto({
     let id = producto?.id ?? "";
     try {
       if (editando) {
-        await api.patch(`/products/admin/${id}`, { ...comunes, sync_facebook: syncFacebook });
+        await api.patch(`/products/admin/${id}`, {
+          ...comunes,
+          extra_images: extraImages,
+          sync_facebook: syncFacebook,
+        });
       } else {
         const res = await api.post("/products/admin", {
           ...comunes,
           sku: b.sku.trim(),
           stock: Math.max(0, Math.floor(Number(b.stock) || 0)),
+          extra_images: extraImages,
+          publish_facebook: publishFacebook,
         });
         id = res.data.id;
       }
@@ -373,14 +614,16 @@ function FormularioProducto({
         <textarea id="p-desc" className="campo min-h-24" {...campo("description")} />
       </div>
 
-      <fieldset className="rounded-xl border border-humo p-4">
-        <legend className="px-2 text-sm font-medium text-tinta-suave">Portada</legend>
+      <fieldset className="rounded-xl border border-humo p-4 space-y-4">
+        <legend className="px-2 text-sm font-medium text-tinta-suave">
+          Portada y galería multi-foto / Packs (hasta 10 fotos)
+        </legend>
         <div className="flex flex-wrap items-start gap-5">
           <Miniatura url={vistaPrevia ?? (b.cover_url || null)} />
           <div className="min-w-64 flex-1 space-y-3">
             <div>
               <label className="etiqueta-campo" htmlFor="p-archivo">
-                Subir imagen (JPG, PNG o WebP, hasta {MAX_MB} MB)
+                Portada principal (JPG, PNG o WebP, hasta {MAX_MB} MB)
               </label>
               <input
                 id="p-archivo"
@@ -390,13 +633,9 @@ function FormularioProducto({
                 className="block w-full text-sm file:mr-3 file:rounded-full file:border-0 file:bg-morado-tenue file:px-4 file:py-2 file:font-semibold file:text-morado-texto"
                 onChange={(e) => elegirArchivo(e.target.files?.[0] ?? null)}
               />
-              <p className="mt-1 text-xs text-tinta-suave">
-                Se convierte a WebP y se guarda en Supabase Storage. Si el almacenamiento no está
-                configurado, pega una URL abajo.
-              </p>
             </div>
             <div>
-              <label className="etiqueta-campo" htmlFor="p-url">…o pega la URL de una imagen</label>
+              <label className="etiqueta-campo" htmlFor="p-url">…o pega la URL de la portada principal</label>
               <input
                 id="p-url"
                 className="campo"
@@ -407,9 +646,111 @@ function FormularioProducto({
             </div>
           </div>
         </div>
+
+        {/* Galería extra + selector de otros productos para packs */}
+        <div className="pt-3 border-t border-humo space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-tinta">
+              Fotos adicionales en Facebook y en la tienda ({extraImages.length} extra · máximo 9 extra)
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <label className="btn btn-secundario !py-1.5 !px-3 text-xs cursor-pointer">
+                {subiendoExtra ? "Subiendo…" : "📤 Subir varias fotos"}
+                <input
+                  ref={inputExtra}
+                  type="file"
+                  multiple
+                  accept="image/jpeg,image/png,image/webp"
+                  className="hidden"
+                  disabled={subiendoExtra}
+                  onChange={(e) => void subirFotosExtra(e.target.files)}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-secundario !py-1.5 !px-3 text-xs"
+                onClick={() => setBuscadorPacks((v) => !v)}
+              >
+                {buscadorPacks ? "Cerrar buscador de packs" : "📚 Agregar fotos de otros productos (Armar Pack)"}
+              </button>
+            </div>
+          </div>
+
+          {extraImages.length > 0 && (
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2.5">
+              {extraImages.map((url, idx) => (
+                <div key={`${url}-${idx}`} className="rounded-lg border border-humo bg-nube/60 p-1.5 space-y-1.5">
+                  <img src={url} alt="" className="h-24 w-full rounded object-cover bg-superficie" />
+                  <div className="flex items-center justify-between gap-1 text-[10px]">
+                    <button
+                      type="button"
+                      className="rounded bg-superficie border border-humo px-1.5 py-0.5 font-semibold text-tinta hover:border-morado"
+                      onClick={() => hacerPrincipal(idx)}
+                      title="Usar esta foto como portada principal"
+                    >
+                      ★ Principal
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded bg-alerta-tenue px-1.5 py-0.5 font-bold text-alerta"
+                      onClick={() => setExtraImages((prev) => prev.filter((_, i) => i !== idx))}
+                      title="Quitar foto"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {buscadorPacks && (
+            <div className="rounded-xl border border-morado/40 bg-nube/50 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-bold text-tinta">
+                  Elige fotos de otros productos para incluirlas en este pack:
+                </p>
+                <input
+                  type="search"
+                  className="campo !py-1 !text-xs max-w-xs"
+                  placeholder="Buscar por título o SKU…"
+                  value={qPack}
+                  onChange={(e) => setQPack(e.target.value)}
+                />
+              </div>
+              {cargandoPack && <p className="text-xs text-tinta-suave">Buscando productos…</p>}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto">
+                {(productosPack?.items ?? [])
+                  .filter((cand) => cand.id !== producto?.id && Boolean(cand.cover_url))
+                  .map((cand) => {
+                    const already = cand.cover_url === b.cover_url.trim() || extraImages.includes(cand.cover_url ?? "");
+                    return (
+                      <div key={cand.id} className="rounded-lg border border-humo bg-superficie p-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <img src={cand.cover_url!} alt="" className="h-11 w-8 rounded object-cover shrink-0 border border-humo" />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-tinta truncate">{cand.title}</p>
+                            <p className="text-[11px] text-tinta-suave">{cand.sku}</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={already || extraImages.length >= 9}
+                          className="btn btn-secundario !py-1 !px-2 text-[11px] shrink-0"
+                          onClick={() => agregarFotoDeProducto(cand.cover_url)}
+                        >
+                          {already ? "✓ Agregada" : "+ Foto"}
+                        </button>
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
+        </div>
       </fieldset>
 
-      {editando && (
+      {editando ? (
         <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-nube/60 p-3 text-xs cursor-pointer">
           <input
             type="checkbox"
@@ -420,7 +761,22 @@ function FormularioProducto({
           <span>
             <b className="text-tinta block">Sincronizar cambios también en Facebook (Marketplace y Página FB)</b>
             <span className="text-tinta-suave">
-              Actualiza título, precio, descripción o portada en la publicación de Marketplace y en la Página FB si existe.
+              Actualiza título, precio, descripción o todas las fotos en la publicación de Marketplace y en la Página FB si existe.
+            </span>
+          </span>
+        </label>
+      ) : (
+        <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-nube/60 p-3 text-xs cursor-pointer">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={publishFacebook}
+            onChange={(e) => setPublishFacebook(e.target.checked)}
+          />
+          <span>
+            <b className="text-tinta block">Encolar este producto / pack para publicarse en Facebook Marketplace</b>
+            <span className="text-tinta-suave">
+              Subirá todas las fotos elegidas arriba (portada + adicionales, hasta 10 fotos).
             </span>
           </span>
         </label>

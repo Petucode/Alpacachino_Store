@@ -6,7 +6,7 @@ import uuid
 
 import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import or_, func
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import require_admin
@@ -45,8 +45,76 @@ def _supabase_auth_headers() -> dict[str, str]:
     return {"apikey": key, "Authorization": f"Bearer {key}"}
 
 
+_GALLERY_DDL = """
+CREATE TABLE IF NOT EXISTS product_gallery_images (
+    id serial PRIMARY KEY,
+    product_id uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    url text NOT NULL,
+    position integer NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ix_product_gallery_pid ON product_gallery_images(product_id, position);
+"""
+_gallery_ddl_done = False
+
+
+def ensure_gallery_table(db: Session) -> None:
+    global _gallery_ddl_done
+    if _gallery_ddl_done:
+        return
+    db.execute(text(_GALLERY_DDL))
+    db.execute(text("ALTER TABLE product_gallery_images ENABLE ROW LEVEL SECURITY"))
+    db.commit()
+    _gallery_ddl_done = True
+
+
+def _gallery_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[str]]:
+    if not product_ids:
+        return {}
+    ensure_gallery_table(db)
+    rows = db.execute(
+        text(
+            "SELECT product_id, url FROM product_gallery_images "
+            "WHERE product_id = ANY(:pids) ORDER BY position ASC, id ASC"
+        ),
+        {"pids": product_ids},
+    ).all()
+    out: dict[uuid.UUID, list[str]] = {}
+    for pid_raw, url in rows:
+        pid = pid_raw if isinstance(pid_raw, uuid.UUID) else uuid.UUID(str(pid_raw))
+        out.setdefault(pid, []).append(url)
+    return out
+
+
+def _replace_gallery(db: Session, product_id: uuid.UUID, urls: list[str], cover_url: str | None) -> list[str]:
+    ensure_gallery_table(db)
+    clean: list[str] = []
+    seen: set[str] = set()
+    if cover_url:
+        seen.add(cover_url.strip())
+    for u in urls:
+        s = (u or "").strip()
+        if s and s not in seen and len(clean) < 9:
+            seen.add(s)
+            clean.append(s)
+    db.execute(text("DELETE FROM product_gallery_images WHERE product_id = :pid"), {"pid": product_id})
+    for pos, u in enumerate(clean):
+        db.execute(
+            text(
+                "INSERT INTO product_gallery_images (product_id, url, position) "
+                "VALUES (:pid, :url, :pos)"
+            ),
+            {"pid": product_id, "url": u, "pos": pos},
+        )
+    return clean
+
+
 def _product_out(
-    p: Product, rating_avg: float | None = None, reviews_count: int = 0
+    p: Product,
+    rating_avg: float | None = None,
+    reviews_count: int = 0,
+    extra_images: list[str] | None = None,
+    channels: dict[str, dict] | None = None,
 ) -> ProductOut:
     inv = p.inventory
     return ProductOut(
@@ -65,6 +133,8 @@ def _product_out(
         inventory_reserved=inv.reserved if inv else 0,
         rating_avg=rating_avg,
         reviews_count=reviews_count,
+        extra_images=extra_images or [],
+        channels=channels or {},
         is_active=p.is_active,
         created_at=p.created_at,
     )
@@ -164,16 +234,76 @@ def list_products_admin(
     q: str | None = Query(None, max_length=80),
     category: str | None = None,
     include_inactive: bool = True,
+    fb_status: str | None = Query(None, pattern="^(all|on_fb|not_on_fb|on_ig)$"),
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
     _=Depends(require_admin),
 ):
+    from app.api.routes.admin_channels import _load_channel_rows, ensure_channel_table
+
+    ensure_channel_table(db)
+    ensure_gallery_table(db)
+
+    total_active = db.query(Product).filter(Product.is_active.is_(True)).count()
+    fb_published_skus = [
+        r[0]
+        for r in db.execute(
+            text(
+                "SELECT DISTINCT c.sku FROM product_channel_posts c "
+                "JOIN products p ON p.sku = c.sku "
+                "WHERE p.is_active AND c.channel IN ('marketplace', 'facebook_page') AND c.status = 'published'"
+            )
+        ).all()
+    ]
+    fb_queued_skus = [
+        r[0]
+        for r in db.execute(
+            text(
+                "SELECT DISTINCT c.sku FROM product_channel_posts c "
+                "JOIN products p ON p.sku = c.sku "
+                "WHERE p.is_active AND c.channel = 'marketplace' AND c.status IN ('queued', 'edit_queued')"
+            )
+        ).all()
+    ]
+    ig_published_skus = [
+        r[0]
+        for r in db.execute(
+            text(
+                "SELECT DISTINCT c.sku FROM product_channel_posts c "
+                "JOIN products p ON p.sku = c.sku "
+                "WHERE p.is_active AND c.channel = 'instagram' AND c.status = 'published'"
+            )
+        ).all()
+    ]
+
+    summary = {
+        "total_active": total_active,
+        "on_facebook": len(fb_published_skus),
+        "queued_facebook": len(set(fb_queued_skus) - set(fb_published_skus)),
+        "not_on_facebook": max(0, total_active - len(fb_published_skus)),
+        "on_instagram": len(ig_published_skus),
+    }
+
     stmt = db.query(Product).options(
         joinedload(Product.category), joinedload(Product.inventory)
     )
-    if not include_inactive:
+    if not include_inactive or fb_status in ("on_fb", "not_on_fb", "on_ig"):
         stmt = stmt.filter(Product.is_active.is_(True))
+    if fb_status == "on_fb":
+        if fb_published_skus:
+            stmt = stmt.filter(Product.sku.in_(fb_published_skus))
+        else:
+            stmt = stmt.filter(text("1=0"))
+    elif fb_status == "not_on_fb":
+        if fb_published_skus:
+            stmt = stmt.filter(Product.sku.not_in(fb_published_skus))
+    elif fb_status == "on_ig":
+        if ig_published_skus:
+            stmt = stmt.filter(Product.sku.in_(ig_published_skus))
+        else:
+            stmt = stmt.filter(text("1=0"))
+
     if q:
         like = f"%{q}%"
         stmt = stmt.filter(or_(Product.title.ilike(like), Product.sku.ilike(like)))
@@ -188,12 +318,81 @@ def list_products_admin(
         .all()
     )
     ratings = _ratings_for(db, [p.id for p in items])
+    gallery_map = _gallery_map_for(db, [p.id for p in items])
+    chan_rows = _load_channel_rows(db, [p.sku for p in items])
+
+    out_items = []
+    for p in items:
+        ch_dict = {}
+        for ch_name in ("marketplace", "facebook_page", "instagram"):
+            info = chan_rows.get((p.sku, ch_name))
+            if info:
+                ch_dict[ch_name] = info
+        out_items.append(
+            _product_out(
+                p,
+                *ratings.get(p.id, (None, 0)),
+                extra_images=gallery_map.get(p.id, []),
+                channels=ch_dict,
+            )
+        )
+
     return ProductPage(
-        items=[_product_out(p, *ratings.get(p.id, (None, 0))) for p in items],
+        items=out_items,
         total=total,
         page=page,
         size=size,
+        summary=summary,
     )
+
+
+@router.post("/admin/upload-images")
+async def upload_gallery_images(
+    files: list[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Sube 1 o varias imágenes a Supabase Storage (WebP) para galería/packs de productos."""
+    if not settings.SUPABASE_URL or not settings.SUPABASE_SECRET_KEY:
+        raise HTTPException(503, "Supabase Storage no está configurado en el servidor.")
+    if not files:
+        raise HTTPException(400, "Debes enviar al menos una imagen.")
+
+    from PIL import Image, ImageOps
+
+    bucket = settings.SUPABASE_STORAGE_BUCKET
+    limit = settings.MAX_COVER_MB * 1024 * 1024
+    urls: list[str] = []
+
+    for uf in files[:10]:
+        if uf.content_type and uf.content_type not in ALLOWED_COVER_TYPES:
+            raise HTTPException(400, f"Formato no permitido ({uf.filename}): usa JPG, PNG o WebP.")
+        raw = await uf.read()
+        if len(raw) > limit:
+            raise HTTPException(400, f"La imagen {uf.filename} supera {settings.MAX_COVER_MB} MB.")
+        try:
+            img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
+            if max(img.size) > 1400:
+                img.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            img.save(out, format="WEBP", quality=85)
+            webp = out.getvalue()
+        except Exception as exc:
+            raise HTTPException(400, f"No se pudo procesar {uf.filename} ({type(exc).__name__}).")
+
+        key = f"gallery/{uuid.uuid4().hex[:14]}.webp"
+        put_url = f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/{bucket}/{key}"
+        resp = httpx.post(
+            put_url,
+            content=webp,
+            headers={**_supabase_auth_headers(), "Content-Type": "image/webp", "x-upsert": "true"},
+            timeout=25,
+        )
+        if resp.status_code not in (200, 201):
+            raise HTTPException(502, f"Supabase Storage respondió {resp.status_code}: {resp.text[:180]}")
+        urls.append(f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/public/{bucket}/{key}")
+
+    return {"ok": True, "urls": urls}
 
 
 @router.get("/{sku_or_id}", response_model=ProductOut)
@@ -219,7 +418,8 @@ def get_product(sku_or_id: str, db: Session = Depends(get_db)):
         raise HTTPException(404, "Producto no encontrado")
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
-    return _product_out(product, *rating)
+    extra = _gallery_map_for(db, [product.id]).get(product.id, [])
+    return _product_out(product, *rating, extra_images=extra)
 
 
 # ─── Admin routes ───
@@ -233,15 +433,28 @@ def create_product(
     if db.query(Product).filter(Product.sku == payload.sku).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "El SKU ya existe")
 
-    product = Product(**payload.model_dump(exclude={"stock"}))
+    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "publish_facebook"}))
     db.add(product)
     db.flush()
 
     db.add(Inventory(product_id=product.id, quantity=payload.stock))
+    extra_clean = _replace_gallery(db, product.id, payload.extra_images, product.cover_url) if payload.extra_images else []
     db.commit()
     db.refresh(product)
 
-    return _product_out(product)
+    if payload.publish_facebook and product.cover_url:
+        try:
+            from app.api.routes.admin import _enqueue_bridge_command
+            from app.api.routes.admin_channels import _upsert, ensure_channel_table
+
+            ensure_channel_table(db)
+            _enqueue_bridge_command(db, "MP_ENQUEUE", {"skus": [product.sku]})
+            _upsert(db, product.sku, "marketplace", external_id=None, url=None, status="queued", note="En cola del bot del PC")
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+
+    return _product_out(product, extra_images=extra_clean)
 
 
 @router.patch("/admin/{product_id}", response_model=ProductOut)
@@ -262,6 +475,7 @@ def update_product(
 
     data = payload.model_dump(exclude_unset=True)
     sync_facebook = data.pop("sync_facebook", True)
+    extra_images_in = data.pop("extra_images", None)
     old_title = product.title
     old_price = int(product.price)
     old_cover = product.cover_url
@@ -276,10 +490,20 @@ def update_product(
 
             product.description = _sync_description_price(product.description, old_price, int(product.price))
 
+    gallery_changed = False
+    if extra_images_in is not None:
+        prev_gallery = _gallery_map_for(db, [product.id]).get(product.id, [])
+        new_gallery = _replace_gallery(db, product.id, extra_images_in, product.cover_url)
+        gallery_changed = new_gallery != prev_gallery
+    else:
+        new_gallery = _gallery_map_for(db, [product.id]).get(product.id, [])
+
     db.commit()
     db.refresh(product)
 
-    if sync_facebook and any(k in data for k in ("title", "publisher", "price", "description", "cover_url")):
+    if sync_facebook and (
+        gallery_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url"))
+    ):
         try:
             from app.api.routes.admin_channels import sync_product_edit_to_facebook
 
@@ -288,14 +512,15 @@ def update_product(
                 product,
                 old_title,
                 old_price,
-                cover_changed=(old_cover != product.cover_url),
+                cover_changed=(old_cover != product.cover_url or gallery_changed),
+                extra_images=new_gallery,
             )
             db.commit()
         except Exception:  # noqa: BLE001 - nunca bloquear el guardado en tienda
             db.rollback()
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
-    return _product_out(product, *rating)
+    return _product_out(product, *rating, extra_images=new_gallery)
 
 
 @router.delete("/admin/{product_id}", status_code=204)

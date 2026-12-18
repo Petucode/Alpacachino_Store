@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 
@@ -20,6 +20,7 @@ interface Product {
   description: string | null;
   price: number;
   cover_url: string | null;
+  extra_images?: string[];
   category: { name: string } | null;
   inventory_quantity: number;
   inventory_reserved: number;
@@ -52,6 +53,11 @@ export default function ProductDetail() {
 
   const [cantidad, setCantidad] = useState(1);
   const [agregado, setAgregado] = useState(false);
+  const [fotoActivaIdx, setFotoActivaIdx] = useState(0);
+
+  useEffect(() => {
+    setFotoActivaIdx(0);
+  }, [sku]);
 
   const { data: producto, isLoading, error } = useQuery({
     queryKey: ["product", sku],
@@ -105,6 +111,9 @@ export default function ProductDetail() {
     window.setTimeout(() => setAgregado(false), 4000);
   };
 
+  const fotos = [producto.cover_url, ...(producto.extra_images ?? [])].filter((u): u is string => Boolean(u));
+  const fotoPrincipal = fotos[fotoActivaIdx] ?? fotos[0] ?? null;
+
   return (
     <div className="contenedor py-8">
       <nav className="mb-6 text-sm text-tinta-suave">
@@ -116,11 +125,11 @@ export default function ProductDetail() {
       </nav>
 
       <div className="grid gap-8 lg:grid-cols-[22rem_1fr]">
-        <div className="lg:sticky lg:top-24 lg:self-start">
+        <div className="lg:sticky lg:top-24 lg:self-start space-y-3">
           <div className="relative aspect-[3/4] overflow-hidden rounded-panel border border-humo bg-papel">
-            {producto.cover_url ? (
+            {fotoPrincipal ? (
               <img
-                src={producto.cover_url}
+                src={fotoPrincipal}
                 alt={`Portada de ${producto.title}`}
                 className="h-full w-full object-cover"
               />
@@ -133,6 +142,22 @@ export default function ProductDetail() {
               </div>
             )}
           </div>
+          {fotos.length > 1 && (
+            <div className="grid grid-cols-5 gap-2">
+              {fotos.map((url, idx) => (
+                <button
+                  key={`${url}-${idx}`}
+                  type="button"
+                  onClick={() => setFotoActivaIdx(idx)}
+                  className={`aspect-[3/4] overflow-hidden rounded-lg border-2 transition-all ${
+                    idx === fotoActivaIdx ? "border-morado ring-2 ring-morado/30" : "border-humo opacity-80 hover:opacity-100"
+                  }`}
+                >
+                  <img src={url} alt={`Foto ${idx + 1} de ${producto.title}`} className="h-full w-full object-cover" />
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div>

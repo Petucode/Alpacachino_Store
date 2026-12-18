@@ -294,11 +294,16 @@ def sync_product_edit_to_facebook(
     old_title: str,
     old_price: int,
     cover_changed: bool = False,
+    extra_images: list[str] | None = None,
 ) -> dict:
     """Encola actualización en Facebook Marketplace (vía puente PC) y actualiza Página FB si existe."""
     from app.api.routes.admin import _enqueue_bridge_command
+    from app.api.routes.products import _gallery_map_for
 
     ensure_channel_table(db)
+    if extra_images is None:
+        extra_images = _gallery_map_for(db, [product.id]).get(product.id, [])
+
     fb_title = _format_fb_title(product.title, product.publisher)
     cur_desc = (product.description or "").strip()
     if cur_desc.startswith("[Santiago]"):
@@ -322,6 +327,7 @@ def sync_product_edit_to_facebook(
         "old_price": old_price,
         "description": fb_description,
         "cover_url": product.cover_url,
+        "extra_images": extra_images,
         "cover_changed": cover_changed,
         "url": mp_row.get("url") if mp_row else None,
         "external_id": mp_row.get("external_id") if mp_row else None,

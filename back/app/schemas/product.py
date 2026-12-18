@@ -39,6 +39,8 @@ class ProductCreate(BaseModel):
     cover_url: Optional[str] = Field(default=None, max_length=500)
     category_id: Optional[uuid.UUID] = None
     stock: int = Field(default=0, ge=0)
+    extra_images: list[str] = Field(default_factory=list)
+    publish_facebook: bool = False
 
 
 class ProductUpdate(BaseModel):
@@ -51,6 +53,7 @@ class ProductUpdate(BaseModel):
     cover_url: Optional[str] = Field(default=None, max_length=500)
     category_id: Optional[uuid.UUID] = None
     is_active: Optional[bool] = None
+    extra_images: Optional[list[str]] = None
     sync_facebook: bool = True
 
 
@@ -70,6 +73,8 @@ class ProductOut(BaseModel):
     inventory_reserved: int = 0
     rating_avg: Optional[float] = None
     reviews_count: int = 0
+    extra_images: list[str] = Field(default_factory=list)
+    channels: dict[str, dict] = Field(default_factory=dict)
     is_active: bool
     created_at: datetime
 
@@ -87,3 +92,4 @@ class ProductPage(BaseModel):
     total: int
     page: int
     size: int
+    summary: Optional[dict] = None
