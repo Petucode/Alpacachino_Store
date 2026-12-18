@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { api } from "../../api/client";
@@ -1083,10 +1083,45 @@ function formatWaitSeconds(sec?: number): string {
 function MarketplaceBotCloudPanel({ onNotify }: { onNotify: (tono: "ok" | "error", texto: string) => void }) {
   const qc = useQueryClient();
   const [showLiveScreen, setShowLiveScreen] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const fullscreenRef = useRef<HTMLDivElement | null>(null);
   const [showConfigPanel, setShowConfigPanel] = useState(false);
   const [showLogsPanel, setShowLogsPanel] = useState(true);
   const [sendingCmd, setSendingCmd] = useState<string | null>(null);
   const [cfgSyncedOnce, setCfgSyncedOnce] = useState(false);
+
+  const openFullscreenView = () => {
+    setIsFullscreen(true);
+    setTimeout(() => {
+      fullscreenRef.current?.requestFullscreen?.().catch(() => {});
+    }, 30);
+  };
+
+  const closeFullscreenView = () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+    setIsFullscreen(false);
+  };
+
+  useEffect(() => {
+    const onFsChange = () => {
+      if (!document.fullscreenElement) {
+        setIsFullscreen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setIsFullscreen(false);
+      }
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
 
   const [cfgForm, setCfgForm] = useState({
     perfil_activo: "equilibrado",
@@ -1412,22 +1447,39 @@ function MarketplaceBotCloudPanel({ onNotify }: { onNotify: (tono: "ok" | "error
         <div className={`grid grid-cols-1 ${showLiveScreen && showLogsPanel ? "lg:grid-cols-2" : ""} gap-4`}>
           {showLiveScreen && (
             <div className="rounded-xl border border-humo bg-[#0b1120] text-white overflow-hidden flex flex-col">
-              <div className="px-3.5 py-2 border-b border-slate-800 flex items-center justify-between gap-2 text-xs">
+              <div className="px-3.5 py-2 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold flex items-center gap-2">
                   <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
                   📺 Vista en Directo · Chrome Facebook Marketplace (PC Casa)
                 </span>
-                <span className="text-[11px] text-slate-400">
-                  {lv.live_frame_at ? `Frame: ${lv.live_frame_at.split("T")[1] ?? lv.live_frame_at}` : "Auto-stream WebP"}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-slate-400">
+                    {lv.live_frame_at ? `Frame: ${lv.live_frame_at.split("T")[1] ?? lv.live_frame_at}` : "Auto-stream WebP"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={openFullscreenView}
+                    className="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 px-2.5 py-1 text-[11px] font-bold text-white transition-colors flex items-center gap-1"
+                    title="Ver pantalla del PC de casa en pantalla completa"
+                  >
+                    ⛶ Pantalla completa
+                  </button>
+                </div>
               </div>
               {frameSrc ? (
-                <div className="relative bg-black flex items-center justify-center min-h-[250px] max-h-[380px]">
+                <div
+                  onClick={openFullscreenView}
+                  title="Haz clic para abrir en pantalla completa"
+                  className="group relative bg-black flex items-center justify-center min-h-[250px] max-h-[380px] cursor-zoom-in"
+                >
                   <img
                     src={frameSrc}
                     alt="Pantalla en vivo de Chrome en Facebook Marketplace"
                     className="w-full h-full max-h-[380px] object-contain"
                   />
+                  <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute bottom-2.5 right-2.5 rounded-lg bg-black/75 border border-white/20 px-2.5 py-1 text-[11px] font-semibold text-white">
+                    ⛶ Clic para ampliar a pantalla completa
+                  </span>
                 </div>
               ) : (
                 <div className="p-8 text-center text-xs text-slate-400 space-y-2 min-h-[240px] flex flex-col items-center justify-center">
@@ -1437,6 +1489,85 @@ function MarketplaceBotCloudPanel({ onNotify }: { onNotify: (tono: "ok" | "error
               )}
               <div className="px-3.5 py-2 bg-slate-950/90 border-t border-slate-800 text-[11px] text-sky-300 truncate">
                 {lv.live_frame_caption ?? lv.detail ?? "Monitoreando sesión de Facebook Marketplace"}
+              </div>
+            </div>
+          )}
+
+          {/* Modal / Modo Nativo de Pantalla Completa para Vista en Directo del PC Casa */}
+          {isFullscreen && (
+            <div
+              ref={fullscreenRef}
+              className="fixed inset-0 z-[100] bg-black text-white flex flex-col justify-between select-none"
+            >
+              <div className="px-4 py-2.5 bg-slate-950/95 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="font-bold text-sm flex items-center gap-2">
+                    <span className={`h-2.5 w-2.5 rounded-full ${pcOnline ? "bg-emerald-400 animate-pulse" : "bg-rose-500"}`} />
+                    📺 Vista en Directo · PC Casa (Chrome Facebook Marketplace)
+                  </span>
+                  <span className="rounded-full bg-slate-800 border border-slate-700 px-2.5 py-0.5 text-[11px] text-slate-200">
+                    Progreso: <b>{pubTotal} / {totalPosts}</b> · Estado: <b>{daemonState}</b>
+                    {daemonAlive && waitRem > 0 ? ` (${formatWaitSeconds(waitRem)})` : ""}
+                  </span>
+                  {lv.live_frame_at && (
+                    <span className="text-[11px] text-slate-400">
+                      Actualizado: {lv.live_frame_at.split("T")[1] ?? lv.live_frame_at}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={sendingCmd !== null || !pcOnline}
+                    onClick={() =>
+                      void sendCommand(
+                        "SKIP_WAIT",
+                        {},
+                        "⚡ Espera saltada remotamente: publicando en vivo en el PC de casa..."
+                      )
+                    }
+                    className="rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-3 py-1.5 text-xs disabled:opacity-50"
+                  >
+                    ⚡ Saltar Espera / Publicar Ahora
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!pcOnline || !daemonAlive || sendingCmd !== null}
+                    onClick={() => void sendCommand("CAPTURE_FRAME", {}, "📸 Refrescando captura de Chrome...")}
+                    className="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-semibold px-3 py-1.5 text-xs disabled:opacity-50"
+                  >
+                    📸 Refrescar Captura
+                  </button>
+                  <button
+                    type="button"
+                    onClick={closeFullscreenView}
+                    className="rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold px-3.5 py-1.5 text-xs"
+                  >
+                    ✕ Salir Pantalla Completa
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 flex items-center justify-center bg-black p-2 overflow-hidden">
+                {frameSrc ? (
+                  <img
+                    src={frameSrc}
+                    alt="Vista en pantalla completa del navegador Chrome en PC Casa"
+                    className="max-w-full max-h-full w-auto h-auto object-contain"
+                  />
+                ) : (
+                  <p className="text-sm text-slate-400">Esperando señal de video WebP desde Chrome…</p>
+                )}
+              </div>
+
+              <div className="px-4 py-2 bg-slate-950/95 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <span className="text-sky-300 font-medium truncate">
+                  {lv.live_frame_caption ?? lv.detail ?? "Sesión activa en Facebook Marketplace"}
+                </span>
+                <span className="font-mono text-[11px] text-emerald-400 truncate max-w-2xl">
+                  {(tel.log_tail ?? []).slice(-1)[0] ?? ""}
+                </span>
               </div>
             </div>
           )}
