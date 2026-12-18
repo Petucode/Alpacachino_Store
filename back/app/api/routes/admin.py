@@ -1499,3 +1499,10 @@ def catalog_sync_quick_edit_item(
     )
     db.commit()
     return {"ok": True, "id": str(product.id), "sku": product.sku, "title": product.title, "price": int(product.price)}
+
+
+# Sincronizacion multicanal (Marketplace / Instagram / Pagina FB)
+from app.api.routes.admin_channels import router as _channels_router  # noqa: E402
+
+router.include_router(_channels_router)
+

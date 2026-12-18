@@ -288,7 +288,16 @@ def delete_product(
 
     # Soft delete
     product.is_active = False
+    sku_deleted = product.sku
     db.commit()
+
+    # Retirar tambien de Facebook Page / Marketplace (Instagram queda marcado para borrado manual)
+    try:
+        from app.api.routes.admin_channels import retire_skus
+
+        retire_skus(db, [sku_deleted], ["facebook_page", "marketplace", "instagram"])
+    except Exception:  # noqa: BLE001 - nunca bloquear el borrado del producto
+        db.rollback()
 
 
 @router.post("/admin/{product_id}/cover", response_model=ProductOut)

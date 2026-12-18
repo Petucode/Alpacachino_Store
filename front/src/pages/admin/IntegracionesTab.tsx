@@ -419,6 +419,9 @@ export default function IntegracionesTab() {
       {/* Control Remoto en Nube y Pantalla en Vivo del Bot Facebook Marketplace (PC Casa -> Web) */}
       <MarketplaceBotCloudPanel onNotify={(tono, texto) => setAviso({ tono, texto })} />
 
+      {/* Estado por canal: Marketplace / Instagram / Página FB, publicar faltantes y retirar */}
+      <ChannelsMatrixPanel onNotify={(tono, texto) => setAviso({ tono, texto })} />
+
       {/* Centro de Sincronización Masiva: Catálogo Web + Portadas WebP + Marketplace */}
       <CatalogSyncHub onNotify={(tono, texto) => setAviso({ tono, texto })} />
 
@@ -1654,6 +1657,305 @@ interface CatalogSyncSummary {
   new_batch_count: number;
   storage_configured: boolean;
   recent_products: SyncProductItem[];
+}
+
+/* ── Matriz multicanal: qué producto está publicado dónde ─────────────────── */
+
+type ChannelKey = "marketplace" | "instagram" | "facebook_page";
+
+interface ChannelInfo {
+  status: string;
+  url: string | null;
+  note: string | null;
+  published_at: string | null;
+}
+
+interface MatrixItem {
+  id: string;
+  sku: string;
+  title: string;
+  publisher: string | null;
+  price: number;
+  cover_url: string | null;
+  channels: Record<ChannelKey, ChannelInfo | null>;
+}
+
+interface MatrixResponse {
+  total: number;
+  total_active: number;
+  counts: Record<ChannelKey, number>;
+  items: MatrixItem[];
+}
+
+const CHANNEL_LABEL: Record<ChannelKey, string> = {
+  marketplace: "Marketplace",
+  instagram: "Instagram",
+  facebook_page: "Página FB",
+};
+
+function ChannelBadge({ info }: { info: ChannelInfo | null }) {
+  if (!info) return <span className="text-tinta-suave/60">—</span>;
+  const link = (txt: string, cls: string) =>
+    info.url ? (
+      <a href={info.url} target="_blank" rel="noopener noreferrer" className={`font-semibold hover:underline ${cls}`}>
+        {txt} ↗
+      </a>
+    ) : (
+      <span className={`font-semibold ${cls}`} title={info.note ?? ""}>{txt}</span>
+    );
+  switch (info.status) {
+    case "published":
+      return link("✓ Publicado", "text-exito");
+    case "queued":
+      return <span className="text-amber-600 font-semibold" title="En cola del bot del PC">⏳ En cola</span>;
+    case "delete_queued":
+      return <span className="text-amber-600 font-semibold">🗑 Borrando…</span>;
+    case "manual_delete":
+      return link("⚠ Borrar a mano", "text-alerta");
+    case "delete_failed":
+    case "error":
+      return <span className="text-alerta font-semibold" title={info.note ?? ""}>✗ Error</span>;
+    default:
+      return <span className="text-tinta-suave/60">—</span>;
+  }
+}
+
+function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", texto: string) => void }) {
+  const qc = useQueryClient();
+  const [q, setQ] = useState("");
+  const [filter, setFilter] = useState("all");
+  const [offset, setOffset] = useState(0);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [targets, setTargets] = useState<Record<ChannelKey, boolean>>({ marketplace: false, instagram: true, facebook_page: false });
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
+  const PAGE = 25;
+
+  const { data, isLoading } = useQuery({
+    queryKey: ["admin-channels-matrix", q, filter, offset],
+    queryFn: async () => {
+      const params: Record<string, string | number> = { limit: PAGE, offset };
+      if (q.trim()) params.q = q.trim();
+      if (filter.startsWith("missing_")) params.missing = filter.replace("missing_", "");
+      if (filter.startsWith("has_")) params.published = filter.replace("has_", "");
+      const res = await api.get("/admin/integrations/channels/matrix", { params });
+      return res.data as MatrixResponse;
+    },
+    refetchInterval: 15000,
+  });
+
+  const chosen = (Object.keys(targets) as ChannelKey[]).filter((k) => targets[k]);
+  const refresh = () => qc.invalidateQueries({ queryKey: ["admin-channels-matrix"] });
+
+  const toggle = (sku: string) =>
+    setSelected((prev) => {
+      const n = new Set(prev);
+      if (n.has(sku)) n.delete(sku);
+      else n.add(sku);
+      return n;
+    });
+
+  const runPublish = async (skus: string[] | null) => {
+    if (chosen.length === 0) {
+      onNotify("error", "Elige al menos un canal de destino.");
+      return;
+    }
+    setBusy(true);
+    let ok = 0;
+    let fail = 0;
+    let queued = 0;
+    try {
+      for (let round = 0; round < 80; round++) {
+        const res = await api.post(
+          "/admin/integrations/channels/publish",
+          { skus, channels: chosen, batch_size: 4 },
+          { timeout: 180000 }
+        );
+        const d = res.data as { published: unknown[]; failed: { error: string }[]; queued_marketplace: number; remaining: number };
+        ok += d.published.length;
+        fail += d.failed.length;
+        queued += d.queued_marketplace;
+        setProgress(`Publicados ${ok} · con error ${fail}${queued ? ` · en cola Marketplace ${queued}` : ""} · faltan ${d.remaining}`);
+        refresh();
+        if (d.remaining <= 0 || (d.published.length === 0 && d.failed.length === 0)) break;
+        if (fail >= 6) {
+          onNotify("error", `Se detuvo tras ${fail} errores seguidos (revisa el token o los límites de Meta).`);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 2500));
+      }
+      onNotify(fail ? "error" : "ok", `Listo: ${ok} publicadas, ${fail} con error${queued ? `, ${queued} encoladas en Marketplace` : ""}.`);
+    } catch (err) {
+      onNotify("error", mensajeError(err, "No se pudo publicar en los canales elegidos."));
+    } finally {
+      setBusy(false);
+      setProgress(null);
+      setSelected(new Set());
+      refresh();
+    }
+  };
+
+  const runRetire = async () => {
+    if (selected.size === 0 || chosen.length === 0) {
+      onNotify("error", "Selecciona productos y canales a retirar.");
+      return;
+    }
+    if (!window.confirm(`¿Retirar ${selected.size} producto(s) de: ${chosen.map((c) => CHANNEL_LABEL[c]).join(", ")}?`)) return;
+    setBusy(true);
+    try {
+      const res = await api.post("/admin/integrations/channels/delete", { skus: Array.from(selected), channels: chosen }, { timeout: 120000 });
+      const d = res.data as { deleted: unknown[]; manual: unknown[]; queued_marketplace: unknown[]; failed: unknown[] };
+      onNotify(
+        d.failed.length ? "error" : "ok",
+        `Retiradas: ${d.deleted.length} · Marketplace en cola: ${d.queued_marketplace.length} · Instagram a borrar a mano: ${d.manual.length} · errores: ${d.failed.length}`
+      );
+    } catch (err) {
+      onNotify("error", mensajeError(err, "No se pudo retirar."));
+    } finally {
+      setBusy(false);
+      setSelected(new Set());
+      refresh();
+    }
+  };
+
+  const runScan = async (source: "instagram" | "facebook_page") => {
+    setBusy(true);
+    try {
+      const res = await api.post(`/admin/integrations/channels/scan?source=${source}`, null, { timeout: 120000 });
+      const d = res.data as { scanned: number; linked: number; unmatched: unknown[] };
+      onNotify("ok", `${CHANNEL_LABEL[source]}: ${d.scanned} publicaciones leídas, ${d.linked} vinculadas a productos, ${d.unmatched.length} sin coincidencia.`);
+    } catch (err) {
+      onNotify("error", mensajeError(err, "No se pudieron leer las publicaciones existentes."));
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+
+  const total = data?.total ?? 0;
+  const items = data?.items ?? [];
+
+  return (
+    <div className="panel p-6 space-y-4 border-2 border-morado/30">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="font-display text-lg font-extrabold text-tinta sm:text-xl">Publicaciones por canal · Marketplace, Instagram y Página</h3>
+          <p className="text-xs sm:text-sm text-tinta-suave max-w-3xl mt-1">
+            Mira dónde está publicado cada producto (con enlace a la publicación), sube solo lo que falta en un canal y retíralo de varios a la vez para mantener el stock parejo.
+          </p>
+        </div>
+        {data && (
+          <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
+            {(Object.keys(CHANNEL_LABEL) as ChannelKey[]).map((k) => (
+              <div key={k} className="rounded-xl border border-humo bg-nube/60 px-3 py-1.5">
+                <p className="text-tinta-suave">{CHANNEL_LABEL[k]}</p>
+                <p className="font-display text-base font-extrabold text-tinta">{data.counts[k]} <span className="text-tinta-suave text-xs">/ {data.total_active}</span></p>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <input type="search" className="campo !py-1.5 !text-xs max-w-xs" placeholder="Buscar SKU, título o editorial…" value={q} onChange={(e) => { setQ(e.target.value); setOffset(0); }} />
+        <select className="campo !py-1.5 !text-xs max-w-[240px]" value={filter} onChange={(e) => { setFilter(e.target.value); setOffset(0); }}>
+          <option value="all">Todos los productos</option>
+          <option value="missing_instagram">Falta en Instagram</option>
+          <option value="missing_marketplace">Falta en Marketplace</option>
+          <option value="missing_facebook_page">Falta en Página FB</option>
+          <option value="has_instagram">Ya están en Instagram</option>
+          <option value="has_marketplace">Ya están en Marketplace</option>
+          <option value="has_facebook_page">Ya están en Página FB</option>
+        </select>
+        <button type="button" className="btn btn-secundario !py-1.5 !px-3 text-xs" disabled={busy} onClick={() => void runScan("instagram")}>🔍 Leer mi Instagram</button>
+        <button type="button" className="btn btn-secundario !py-1.5 !px-3 text-xs" disabled={busy} onClick={() => void runScan("facebook_page")}>🔍 Leer mi Página FB</button>
+      </div>
+
+      <div className="rounded-xl border border-humo bg-nube/50 p-3 flex flex-wrap items-center gap-3 text-xs">
+        <span className="font-semibold text-tinta">Canales de destino:</span>
+        {(Object.keys(CHANNEL_LABEL) as ChannelKey[]).map((k) => (
+          <label key={k} className="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" checked={targets[k]} onChange={(e) => setTargets((p) => ({ ...p, [k]: e.target.checked }))} />
+            {CHANNEL_LABEL[k]}
+          </label>
+        ))}
+        <span className="mx-1 text-humo">|</span>
+        <button type="button" className="btn btn-primario !py-1.5 !px-3 text-xs" disabled={busy || selected.size === 0} onClick={() => void runPublish(Array.from(selected))}>
+          🚀 Publicar seleccionados ({selected.size})
+        </button>
+        <button
+          type="button"
+          className="btn btn-primario !py-1.5 !px-3 text-xs"
+          disabled={busy}
+          onClick={() => {
+            if (window.confirm(`¿Publicar en ${chosen.map((c) => CHANNEL_LABEL[c]).join(" y ")} TODO lo que aún no esté publicado ahí? Se hace de a pocos para cuidar la cuenta.`)) void runPublish(null);
+          }}
+        >
+          ⚖️ Publicar todo lo que falta
+        </button>
+        <button type="button" className="btn btn-peligro !py-1.5 !px-3 text-xs" disabled={busy || selected.size === 0} onClick={() => void runRetire()}>
+          🗑 Retirar seleccionados
+        </button>
+        {progress && <span className="text-morado-texto font-semibold">{progress}</span>}
+      </div>
+
+      {isLoading && <p className="text-xs text-tinta-suave">Cargando estado de publicaciones…</p>}
+
+      <div className="overflow-x-auto rounded-xl border border-humo">
+        <table className="w-full text-xs">
+          <thead className="bg-nube/70 text-tinta-suave">
+            <tr>
+              <th className="p-2 w-8">
+                <input
+                  type="checkbox"
+                  checked={items.length > 0 && items.every((i) => selected.has(i.sku))}
+                  onChange={(e) => setSelected(e.target.checked ? new Set([...selected, ...items.map((i) => i.sku)]) : new Set())}
+                />
+              </th>
+              <th className="p-2 text-left">Producto</th>
+              <th className="p-2">Tienda web</th>
+              <th className="p-2">Marketplace</th>
+              <th className="p-2">Instagram</th>
+              <th className="p-2">Página FB</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-humo">
+            {items.map((it) => (
+              <tr key={it.id} className={selected.has(it.sku) ? "bg-morado-tenue/30" : ""}>
+                <td className="p-2 text-center"><input type="checkbox" checked={selected.has(it.sku)} onChange={() => toggle(it.sku)} /></td>
+                <td className="p-2">
+                  <div className="flex items-center gap-2 min-w-[220px]">
+                    {it.cover_url ? <img src={it.cover_url} alt="" className="h-10 w-7 rounded object-cover border border-humo" /> : <div className="h-10 w-7 rounded bg-nube-hondo" />}
+                    <div className="min-w-0">
+                      <p className="font-semibold text-tinta truncate max-w-xs">{it.title}</p>
+                      <p className="text-[11px] text-tinta-suave">{it.sku} · ${it.price.toLocaleString("es-CL")}</p>
+                    </div>
+                  </div>
+                </td>
+                <td className="p-2 text-center">
+                  <a href={`${window.location.origin}/producto/${it.sku}`} target="_blank" rel="noopener noreferrer" className="font-semibold text-morado-texto hover:underline">Ver ↗</a>
+                </td>
+                <td className="p-2 text-center"><ChannelBadge info={it.channels.marketplace} /></td>
+                <td className="p-2 text-center"><ChannelBadge info={it.channels.instagram} /></td>
+                <td className="p-2 text-center"><ChannelBadge info={it.channels.facebook_page} /></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="flex items-center justify-between text-xs text-tinta-suave">
+        <span>{total} producto(s) · mostrando {items.length ? offset + 1 : 0}–{offset + items.length}</span>
+        <div className="flex gap-2">
+          <button type="button" className="btn btn-secundario !py-1 !px-3 text-xs" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>← Anterior</button>
+          <button type="button" className="btn btn-secundario !py-1 !px-3 text-xs" disabled={offset + PAGE >= total} onClick={() => setOffset(offset + PAGE)}>Siguiente →</button>
+        </div>
+      </div>
+      <p className="text-[11px] text-tinta-suave">
+        Nota: Instagram no permite borrar publicaciones por API; al retirar, queda marcada «⚠ Borrar a mano» con el enlace directo. Marketplace se elimina con el bot de tu PC (puede tardar unos minutos).
+      </p>
+    </div>
+  );
 }
 
 interface AutoIngestItem {

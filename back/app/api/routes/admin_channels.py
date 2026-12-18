@@ -1,0 +1,457 @@
+"""
+Sincronización multicanal de publicaciones (Marketplace · Instagram · Página de Facebook · Web).
+
+Mantiene la tabla `product_channel_posts` (sku + canal -> id externo, URL y estado) para saber
+qué producto está publicado dónde, publicar solo lo que falta y retirar publicaciones.
+
+Límites reales de las plataformas (importante):
+  * Instagram Graph API NO permite borrar publicaciones: se marcan "pendiente de borrado manual" con el enlace.
+  * Facebook Marketplace no tiene API de borrado: lo ejecuta el bot Selenium del PC de casa (cola).
+"""
+
+from __future__ import annotations
+
+import io
+import re
+import time
+import unicodedata
+from datetime import datetime, timezone
+from decimal import Decimal
+
+import httpx
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy import or_, select, text
+from sqlalchemy.orm import Session
+
+from app.api.deps import require_admin
+from app.core.config import settings
+from app.db.session import get_db
+from app.models.integration import PlatformIntegration, PlatformType
+from app.models.product import Product
+from app.services import social_media as sm
+
+router = APIRouter()
+
+CHANNELS = ("marketplace", "instagram", "facebook_page")
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS product_channel_posts (
+    sku text NOT NULL,
+    channel text NOT NULL,
+    external_id text,
+    url text,
+    status text NOT NULL DEFAULT 'published',
+    note text,
+    published_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (sku, channel)
+)
+"""
+_ddl_done = False
+
+
+def ensure_channel_table(db: Session) -> None:
+    global _ddl_done
+    if _ddl_done:
+        return
+    db.execute(text(_DDL))
+    db.execute(text("ALTER TABLE product_channel_posts ENABLE ROW LEVEL SECURITY"))
+    db.commit()
+    _ddl_done = True
+
+
+def _upsert(db: Session, sku: str, channel: str, *, external_id: str | None, url: str | None,
+            status: str = "published", note: str | None = None) -> None:
+    db.execute(
+        text(
+            """
+            INSERT INTO product_channel_posts (sku, channel, external_id, url, status, note, published_at, updated_at)
+            VALUES (:sku, :ch, :eid, :url, :st, :note, now(), now())
+            ON CONFLICT (sku, channel) DO UPDATE SET
+                external_id = COALESCE(EXCLUDED.external_id, product_channel_posts.external_id),
+                url = COALESCE(EXCLUDED.url, product_channel_posts.url),
+                status = EXCLUDED.status,
+                note = EXCLUDED.note,
+                updated_at = now()
+            """
+        ),
+        {"sku": sku, "ch": channel, "eid": external_id, "url": url, "st": status, "note": note},
+    )
+
+
+def _norm(s: str) -> str:
+    s = unicodedata.normalize("NFD", s or "")
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn").lower()
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def _integration(db: Session, platform: PlatformType) -> PlatformIntegration:
+    row = db.scalar(select(PlatformIntegration).where(PlatformIntegration.platform == platform))
+    if not row or not row.is_active:
+        raise HTTPException(422, f"{platform.value} no está conectado en Integraciones.")
+    return row
+
+
+# ── Imagen compatible con Instagram (JPEG, relación 4:5) ─────────────────────
+
+def _sb_headers() -> dict[str, str]:
+    key = settings.SUPABASE_SECRET_KEY
+    return {"apikey": key} if key.startswith("sb_") else {"apikey": key, "Authorization": f"Bearer {key}"}
+
+
+def _public_jpeg_for_social(product: Product) -> str:
+    """Instagram exige JPEG y relación de aspecto entre 4:5 y 1.91:1; las portadas son WebP ~2:3."""
+    from PIL import Image, ImageFilter, ImageOps
+
+    if not product.cover_url:
+        raise ValueError("El producto no tiene portada.")
+    raw = httpx.get(product.cover_url, timeout=20).content
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
+    w, h = im.size
+    target_w = max(w, int(round(h * 0.8)))
+    canvas = im.resize((target_w, h)).filter(ImageFilter.GaussianBlur(28))
+    canvas = Image.blend(canvas, Image.new("RGB", canvas.size, (20, 20, 24)), 0.35)
+    canvas.paste(im, ((target_w - w) // 2, 0))
+    if max(canvas.size) > 1350:
+        canvas.thumbnail((1350, 1350), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=88)
+
+    key = f"social/{product.sku}.jpg"
+    bucket = settings.SUPABASE_STORAGE_BUCKET
+    base = settings.SUPABASE_URL.rstrip("/")
+    r = httpx.post(
+        f"{base}/storage/v1/object/{bucket}/{key}",
+        content=buf.getvalue(),
+        headers={**_sb_headers(), "Content-Type": "image/jpeg", "x-upsert": "true"},
+        timeout=25,
+    )
+    if r.status_code not in (200, 201):
+        raise ValueError(f"No se pudo preparar la imagen JPEG ({r.status_code}).")
+    return f"{base}/storage/v1/object/public/{bucket}/{key}?v={int(time.time())}"
+
+
+def _caption_for(product: Product) -> str:
+    desc = (product.description or "").strip()
+    if desc.startswith("[Santiago]"):
+        return desc[:2150]
+    from app.api.routes.admin import _build_fb_description_server
+
+    return _build_fb_description_server(
+        product.title, product.publisher or "Editorial", "1", 1, int(product.price), "Manga", product.sku
+    )[:2150]
+
+
+# ── Publicación vía Graph API ────────────────────────────────────────────────
+
+def _publish_instagram(db: Session, product: Product) -> tuple[str, str | None]:
+    row = _integration(db, PlatformType.INSTAGRAM)
+    token, ig_id = row.credential_1, row.credential_2
+    if not token or not ig_id:
+        raise ValueError("Instagram sin token o Account ID.")
+    image_url = _public_jpeg_for_social(product)
+    container = sm._post(f"{sm.GRAPH_BASE}/{ig_id}/media", {
+        "image_url": image_url, "caption": _caption_for(product), "access_token": token,
+    })
+    cid = container.get("id")
+    if not cid:
+        raise ValueError("Instagram no devolvió contenedor de medios.")
+    last_err = "desconocido"
+    for _ in range(5):
+        try:
+            pub = sm._post(f"{sm.GRAPH_BASE}/{ig_id}/media_publish", {"creation_id": cid, "access_token": token})
+            media_id = pub.get("id")
+            permalink = None
+            try:
+                permalink = sm._get(f"{sm.GRAPH_BASE}/{media_id}", {"fields": "permalink", "access_token": token}).get("permalink")
+            except Exception:
+                pass
+            return str(media_id), permalink
+        except ValueError as exc:
+            last_err = str(exc)
+            time.sleep(3)
+    raise ValueError(f"Instagram no pudo publicar: {last_err}")
+
+
+def _publish_facebook_page(db: Session, product: Product) -> tuple[str, str | None]:
+    row = _integration(db, PlatformType.FACEBOOK)
+    token, page_id = row.credential_3, row.credential_4
+    if not token or not page_id:
+        raise ValueError("Facebook sin Access Token o Page ID.")
+    image_url = _public_jpeg_for_social(product)
+    res = sm._post(f"{sm.GRAPH_BASE}/{page_id}/photos", {
+        "url": image_url, "caption": _caption_for(product), "access_token": token,
+    })
+    post_id = str(res.get("post_id") or res.get("id"))
+    url = None
+    try:
+        url = sm._get(f"{sm.GRAPH_BASE}/{post_id}", {"fields": "permalink_url", "access_token": token}).get("permalink_url")
+    except Exception:
+        pass
+    if url and url.startswith("/"):
+        url = "https://www.facebook.com" + url
+    return post_id, url or f"https://www.facebook.com/{post_id}"
+
+
+# ── Matriz de estado ─────────────────────────────────────────────────────────
+
+def _load_channel_rows(db: Session, skus: list[str]) -> dict[tuple[str, str], dict]:
+    if not skus:
+        return {}
+    rows = db.execute(
+        text("SELECT sku, channel, external_id, url, status, note, published_at FROM product_channel_posts WHERE sku = ANY(:s)"),
+        {"s": skus},
+    ).all()
+    return {
+        (r[0], r[1]): {
+            "external_id": r[2], "url": r[3], "status": r[4], "note": r[5],
+            "published_at": r[6].isoformat() if r[6] else None,
+        }
+        for r in rows
+    }
+
+
+@router.get("/integrations/channels/matrix")
+def channels_matrix(
+    q: str | None = Query(None, max_length=80),
+    missing: str | None = Query(None, description="marketplace|instagram|facebook_page: solo productos sin ese canal"),
+    published: str | None = Query(None, description="marketplace|instagram|facebook_page: solo productos ya publicados ahí"),
+    limit: int = Query(40, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_channel_table(db)
+    stmt = select(Product).where(Product.is_active.is_(True))
+    if q:
+        like = f"%{q}%"
+        stmt = stmt.where(or_(Product.title.ilike(like), Product.sku.ilike(like), Product.publisher.ilike(like)))
+    def _published_skus(ch: str) -> list[str]:
+        return [r[0] for r in db.execute(
+            text("SELECT sku FROM product_channel_posts WHERE channel = :c AND status IN ('published', 'queued')"),
+            {"c": ch},
+        )]
+
+    if missing in CHANNELS:
+        stmt = stmt.where(Product.sku.not_in(_published_skus(missing)))
+    if published in CHANNELS:
+        stmt = stmt.where(Product.sku.in_(_published_skus(published)))
+    total = len(db.scalars(stmt).all())
+    products = db.scalars(stmt.order_by(Product.sku.desc()).limit(limit).offset(offset)).all()
+    rows = _load_channel_rows(db, [p.sku for p in products])
+
+    counts = {
+        ch: db.execute(
+            text("SELECT count(*) FROM product_channel_posts c JOIN products p ON p.sku = c.sku WHERE c.channel = :ch AND c.status = 'published' AND p.is_active"),
+            {"ch": ch},
+        ).scalar() or 0
+        for ch in CHANNELS
+    }
+    total_active = db.execute(text("SELECT count(*) FROM products WHERE is_active")).scalar() or 0
+
+    items = []
+    for p in products:
+        entry = {
+            "id": str(p.id), "sku": p.sku, "title": p.title, "publisher": p.publisher,
+            "price": int(p.price), "cover_url": p.cover_url,
+            "channels": {ch: rows.get((p.sku, ch)) for ch in CHANNELS},
+        }
+        items.append(entry)
+    return {"total": total or 0, "total_active": total_active, "counts": counts, "items": items}
+
+
+# ── Publicar (seleccionados o faltantes) ─────────────────────────────────────
+
+class ChannelPublishBody(BaseModel):
+    skus: list[str] | None = None        # None => modo "faltantes"
+    channels: list[str]
+    batch_size: int = 6                  # productos por llamada para evitar timeouts
+
+
+@router.post("/integrations/channels/publish")
+def channels_publish(
+    body: ChannelPublishBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_channel_table(db)
+    chans = [c for c in body.channels if c in CHANNELS]
+    if not chans:
+        raise HTTPException(422, "Elige al menos un canal.")
+
+    base = select(Product).where(Product.is_active.is_(True))
+    if body.skus:
+        base = base.where(Product.sku.in_(body.skus))
+    products = db.scalars(base.order_by(Product.sku)).all()
+    existing = _load_channel_rows(db, [p.sku for p in products])
+
+    report = {"published": [], "failed": [], "queued_marketplace": 0, "remaining": 0}
+    budget = max(1, min(body.batch_size, 10))
+
+    for ch in chans:
+        todo = [p for p in products if (existing.get((p.sku, ch)) or {}).get("status") != "published"]
+        if ch == "marketplace":
+            if not todo:
+                continue
+            from app.api.routes.admin import _enqueue_bridge_command
+
+            skus = [p.sku for p in todo]
+            _enqueue_bridge_command(db, "MP_ENQUEUE", {"skus": skus})
+            for p in todo:
+                _upsert(db, p.sku, "marketplace", external_id=None, url=None, status="queued", note="En cola del bot del PC")
+            report["queued_marketplace"] += len(skus)
+            continue
+
+        for p in todo[:budget]:
+            try:
+                if ch == "instagram":
+                    ext, url = _publish_instagram(db, p)
+                else:
+                    ext, url = _publish_facebook_page(db, p)
+                _upsert(db, p.sku, ch, external_id=ext, url=url, status="published")
+                report["published"].append({"sku": p.sku, "channel": ch, "url": url})
+            except Exception as exc:  # noqa: BLE001
+                _upsert(db, p.sku, ch, external_id=None, url=None, status="error", note=str(exc)[:240])
+                report["failed"].append({"sku": p.sku, "channel": ch, "error": str(exc)[:240]})
+            db.commit()
+            time.sleep(1.5)
+        report["remaining"] += max(0, len(todo) - budget)
+    db.commit()
+    return {"ok": True, **report}
+
+
+# ── Retirar publicaciones ────────────────────────────────────────────────────
+
+class ChannelDeleteBody(BaseModel):
+    skus: list[str]
+    channels: list[str]
+
+
+def retire_skus(db: Session, skus: list[str], channels: list[str]) -> dict:
+    ensure_channel_table(db)
+    out = {"deleted": [], "manual": [], "queued_marketplace": [], "failed": []}
+    rows = _load_channel_rows(db, skus)
+    for sku in skus:
+        for ch in channels:
+            info = rows.get((sku, ch))
+            if not info or info["status"] in ("deleted",):
+                continue
+            try:
+                if ch == "facebook_page" and info.get("external_id"):
+                    tok = _integration(db, PlatformType.FACEBOOK).credential_3
+                    with httpx.Client(timeout=15) as c:
+                        r = c.delete(f"{sm.GRAPH_BASE}/{info['external_id']}", params={"access_token": tok})
+                    data = r.json()
+                    if data.get("success") or r.status_code == 200:
+                        _upsert(db, sku, ch, external_id=None, url=None, status="deleted")
+                        out["deleted"].append({"sku": sku, "channel": ch})
+                    else:
+                        raise ValueError(str(data)[:200])
+                elif ch == "instagram":
+                    _upsert(db, sku, ch, external_id=None, url=None, status="manual_delete",
+                            note="Instagram no permite borrar por API: elimínala desde la app/enlace.")
+                    out["manual"].append({"sku": sku, "channel": ch, "url": info.get("url")})
+                elif ch == "marketplace":
+                    from app.api.routes.admin import _enqueue_bridge_command
+
+                    _enqueue_bridge_command(db, "MP_DELETE", {"sku": sku, "url": info.get("url")})
+                    _upsert(db, sku, ch, external_id=None, url=None, status="delete_queued",
+                            note="Eliminación en cola del bot del PC")
+                    out["queued_marketplace"].append({"sku": sku, "channel": ch})
+            except Exception as exc:  # noqa: BLE001
+                out["failed"].append({"sku": sku, "channel": ch, "error": str(exc)[:200]})
+        db.commit()
+    return out
+
+
+@router.post("/integrations/channels/delete")
+def channels_delete(
+    body: ChannelDeleteBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    chans = [c for c in body.channels if c in CHANNELS]
+    return {"ok": True, **retire_skus(db, body.skus, chans)}
+
+
+# ── Escanear publicaciones existentes (IG / Página FB) y vincularlas a productos ──
+
+def _caption_info(caption: str) -> tuple[str, str] | None:
+    """Del bloque 'Info:' extrae (obra, tomos) de la línea CSV 'Obra,Editorial,Tomos,Estado,Precio'."""
+    lines = [l.strip() for l in (caption or "").splitlines()]
+    try:
+        i = next(k for k, l in enumerate(lines) if l.lower().startswith("info"))
+    except StopIteration:
+        return None
+    for l in lines[i + 1:]:
+        if l.count(",") >= 3 and not l.startswith("‐") and not l.startswith("http"):
+            parts = [x.strip() for x in l.split(",")]
+            return parts[0], parts[2]
+    return None
+
+
+def _match_product(obra: str, tomos: str, catalog: list[tuple[Product, str]]) -> Product | None:
+    n_obra = _norm(obra)
+    if len(n_obra) < 3:
+        return None
+    nums = set(re.findall(r"\d+", tomos or ""))
+    cands = []
+    for p, n_title in catalog:
+        if n_obra in n_title:
+            title_nums = set(re.findall(r"\d+", p.title))
+            if not nums or not title_nums or nums == title_nums or nums <= title_nums:
+                cands.append(p)
+    return cands[0] if len(cands) == 1 else None
+
+
+@router.post("/integrations/channels/scan")
+def channels_scan_existing(
+    source: str = Query(..., pattern="^(instagram|facebook_page)$"),
+    max_items: int = Query(200, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Lee tus publicaciones actuales y marca como 'ya publicado' los productos que coinciden (evita duplicar)."""
+    ensure_channel_table(db)
+    products = db.scalars(select(Product).where(Product.is_active.is_(True))).all()
+    catalog = [(p, _norm(p.title)) for p in products]
+
+    media: list[dict] = []
+    if source == "instagram":
+        row = _integration(db, PlatformType.INSTAGRAM)
+        url = f"{sm.GRAPH_BASE}/{row.credential_2}/media"
+        params = {"fields": "id,caption,permalink,timestamp", "limit": 50, "access_token": row.credential_1}
+    else:
+        row = _integration(db, PlatformType.FACEBOOK)
+        url = f"{sm.GRAPH_BASE}/{row.credential_4}/posts"
+        params = {"fields": "id,message,permalink_url,created_time", "limit": 50, "access_token": row.credential_3}
+
+    try:
+        while url and len(media) < max_items:
+            with httpx.Client(timeout=20) as c:
+                r = c.get(url, params=params)
+            data = r.json()
+            if "error" in data:
+                raise ValueError(data["error"].get("message", "Error de Meta"))
+            media.extend(data.get("data", []))
+            url = (data.get("paging") or {}).get("next")
+            params = None
+    except ValueError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+    linked, unmatched = [], []
+    for m in media[:max_items]:
+        cap = m.get("caption") or m.get("message") or ""
+        info = _caption_info(cap)
+        if not info:
+            continue
+        prod = _match_product(info[0], info[1], catalog)
+        link = m.get("permalink") or m.get("permalink_url")
+        if prod:
+            _upsert(db, prod.sku, source, external_id=str(m["id"]), url=link, status="published")
+            linked.append({"sku": prod.sku, "title": prod.title, "url": link})
+        else:
+            unmatched.append({"obra": info[0], "tomos": info[1], "url": link})
+    db.commit()
+    return {"ok": True, "scanned": len(media), "linked": len(linked), "unmatched": unmatched[:40], "linked_items": linked[:40]}
