@@ -15,6 +15,7 @@ import io
 import re
 import time
 import unicodedata
+import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -254,11 +255,194 @@ def channels_matrix(
     for p in products:
         entry = {
             "id": str(p.id), "sku": p.sku, "title": p.title, "publisher": p.publisher,
+            "author": p.author, "description": p.description,
             "price": int(p.price), "cover_url": p.cover_url,
+            "stock": p.inventory.available() if p.inventory else 0,
             "channels": {ch: rows.get((p.sku, ch)) for ch in CHANNELS},
         }
         items.append(entry)
     return {"total": total or 0, "total_active": total_active, "counts": counts, "items": items}
+
+
+# ── Edición sincronizada (Tienda Web + Facebook Marketplace + Página FB) ─────
+
+def _format_fb_title(title: str, publisher: str | None) -> str:
+    clean_t = (title or "").strip()
+    low = clean_t.lower()
+    if low.startswith(("manga", "comic", "cómic", "novela", "libro", "manhwa")):
+        raw = clean_t
+    else:
+        pub = (publisher or "").strip()
+        raw = f"Manga {clean_t} {pub}".strip() if pub and pub.lower() not in low else f"Manga {clean_t}".strip()
+    return raw[:99]
+
+
+def _sync_description_price(desc: str | None, old_price: int, new_price: int) -> str | None:
+    if not desc or old_price == new_price or new_price <= 0:
+        return desc
+    return (
+        desc
+        .replace(f"Valor a {old_price}", f"Valor a {new_price}")
+        .replace(f"Valor {old_price}", f"Valor {new_price}")
+        .replace(f",{old_price}", f",{new_price}")
+    )
+
+
+def sync_product_edit_to_facebook(
+    db: Session,
+    product: Product,
+    old_title: str,
+    old_price: int,
+    cover_changed: bool = False,
+) -> dict:
+    """Encola actualización en Facebook Marketplace (vía puente PC) y actualiza Página FB si existe."""
+    from app.api.routes.admin import _enqueue_bridge_command
+
+    ensure_channel_table(db)
+    fb_title = _format_fb_title(product.title, product.publisher)
+    cur_desc = (product.description or "").strip()
+    if cur_desc.startswith("[Santiago]"):
+        fb_description = _sync_description_price(cur_desc, old_price, int(product.price)) or cur_desc
+    else:
+        fb_description = _caption_for(product)
+
+    rows = _load_channel_rows(db, [product.sku])
+    mp_row = rows.get((product.sku, "marketplace"))
+    fb_page_row = rows.get((product.sku, "facebook_page"))
+
+    job_id = uuid.uuid4().hex[:10]
+    payload = {
+        "job_id": job_id,
+        "sku": product.sku,
+        "title": product.title,
+        "fb_title": fb_title,
+        "old_title": old_title,
+        "publisher": product.publisher or "",
+        "price": int(product.price),
+        "old_price": old_price,
+        "description": fb_description,
+        "cover_url": product.cover_url,
+        "cover_changed": cover_changed,
+        "url": mp_row.get("url") if mp_row else None,
+        "external_id": mp_row.get("external_id") if mp_row else None,
+    }
+    pc_online = _enqueue_bridge_command(db, "MP_EDIT", payload)
+
+    mp_result = "queue_updated"
+    if mp_row and mp_row.get("status") in ("published", "edit_queued", "edit_failed"):
+        _upsert(
+            db,
+            product.sku,
+            "marketplace",
+            external_id=mp_row.get("external_id"),
+            url=mp_row.get("url"),
+            status="edit_queued",
+            note=f"edit_job:{job_id}",
+        )
+        mp_result = "edit_queued"
+
+    fb_page_status = "skipped"
+    fb_page_error: str | None = None
+    if fb_page_row and fb_page_row.get("status") == "published" and fb_page_row.get("external_id"):
+        try:
+            tok = _integration(db, PlatformType.FACEBOOK).credential_3
+            if tok:
+                sm._post(
+                    f"{sm.GRAPH_BASE}/{fb_page_row['external_id']}",
+                    {"message": fb_description, "access_token": tok},
+                )
+                _upsert(
+                    db,
+                    product.sku,
+                    "facebook_page",
+                    external_id=fb_page_row.get("external_id"),
+                    url=fb_page_row.get("url"),
+                    status="published",
+                    note=f"Actualizado {datetime.now(timezone.utc).strftime('%d/%m %H:%M')}",
+                )
+                fb_page_status = "updated"
+        except Exception as exc:  # noqa: BLE001
+            fb_page_status = "error"
+            fb_page_error = str(exc)[:200]
+
+    return {
+        "marketplace": mp_result,
+        "facebook_page": fb_page_status,
+        "facebook_page_error": fb_page_error,
+        "pc_online": pc_online,
+    }
+
+
+class ChannelEditProductBody(BaseModel):
+    title: str
+    publisher: str | None = None
+    author: str | None = None
+    price: int
+    description: str | None = None
+    stock: int | None = None
+    sync_facebook: bool = True
+
+
+@router.patch("/integrations/channels/edit/{product_id}")
+def channels_edit_product(
+    product_id: str,
+    body: ChannelEditProductBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Edita un producto desde la matriz multicanal y sincroniza cambios en Tienda Web + Facebook."""
+    try:
+        pid = uuid.UUID(product_id)
+    except ValueError:
+        raise HTTPException(400, "ID de producto inválido")
+
+    product = db.get(Product, pid)
+    if not product:
+        raise HTTPException(404, "Producto no encontrado")
+    if body.price <= 0 or not body.title.strip():
+        raise HTTPException(422, "Título y precio mayor a 0 son obligatorios")
+
+    old_title = product.title
+    old_price = int(product.price)
+
+    product.title = body.title.strip()[:200]
+    if body.publisher is not None:
+        product.publisher = body.publisher.strip() or None
+    if body.author is not None:
+        product.author = body.author.strip() or None
+    product.price = Decimal(body.price)
+
+    if body.description is not None:
+        desc_clean = body.description.strip() or None
+        if desc_clean and body.description == product.description:
+            desc_clean = _sync_description_price(desc_clean, old_price, int(body.price))
+        product.description = desc_clean
+    elif product.description and old_price != body.price:
+        product.description = _sync_description_price(product.description, old_price, int(body.price))
+
+    if body.stock is not None and product.inventory:
+        product.inventory.quantity = max(0, int(body.stock))
+
+    db.commit()
+    db.refresh(product)
+
+    sync_res = None
+    if body.sync_facebook:
+        sync_res = sync_product_edit_to_facebook(
+            db, product, old_title, old_price, cover_changed=False
+        )
+        db.commit()
+
+    return {
+        "ok": True,
+        "id": str(product.id),
+        "sku": product.sku,
+        "title": product.title,
+        "publisher": product.publisher,
+        "price": int(product.price),
+        "description": product.description,
+        "sync": sync_res,
+    }
 
 
 # ── Publicar (seleccionados o faltantes) ─────────────────────────────────────

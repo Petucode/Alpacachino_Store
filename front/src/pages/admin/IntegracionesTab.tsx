@@ -1806,6 +1806,9 @@ interface MatrixItem {
   sku: string;
   title: string;
   publisher: string | null;
+  author?: string | null;
+  description?: string | null;
+  stock?: number;
   price: number;
   cover_url: string | null;
   channels: Record<ChannelKey, ChannelInfo | null>;
@@ -1839,6 +1842,10 @@ function ChannelBadge({ info }: { info: ChannelInfo | null }) {
       return link("✓ Publicado", "text-exito");
     case "queued":
       return <span className="text-amber-600 font-semibold" title="En cola del bot del PC">⏳ En cola</span>;
+    case "edit_queued":
+      return <span className="text-amber-600 font-semibold" title="Actualizando anuncio en Marketplace desde el PC">✏️ Editando…</span>;
+    case "edit_failed":
+      return <span className="text-alerta font-semibold" title={info.note ?? ""}>⚠ Error edición</span>;
     case "delete_queued":
       return <span className="text-amber-600 font-semibold">🗑 Borrando…</span>;
     case "manual_delete":
@@ -1860,6 +1867,16 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
   const [targets, setTargets] = useState<Record<ChannelKey, boolean>>({ marketplace: false, instagram: true, facebook_page: false });
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
+  const [editingItem, setEditingItem] = useState<MatrixItem | null>(null);
+  const [editForm, setEditForm] = useState({
+    title: "",
+    publisher: "",
+    price: 0,
+    stock: 1,
+    description: "",
+    syncFacebook: true,
+  });
+  const [savingEdit, setSavingEdit] = useState(false);
   const PAGE = 25;
 
   const { data, isLoading } = useQuery({
@@ -1877,6 +1894,63 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
 
   const chosen = (Object.keys(targets) as ChannelKey[]).filter((k) => targets[k]);
   const refresh = () => qc.invalidateQueries({ queryKey: ["admin-channels-matrix"] });
+
+  const openEditModal = (it: MatrixItem) => {
+    setEditingItem(it);
+    setEditForm({
+      title: it.title,
+      publisher: it.publisher ?? "",
+      price: it.price,
+      stock: it.stock ?? 1,
+      description: it.description ?? "",
+      syncFacebook: true,
+    });
+  };
+
+  const handleSaveMatrixEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingItem) return;
+    if (!editForm.title.trim() || editForm.price <= 0) {
+      onNotify("error", "Título y precio mayor a 0 son obligatorios.");
+      return;
+    }
+    setSavingEdit(true);
+    try {
+      const res = await api.patch(`/admin/integrations/channels/edit/${editingItem.id}`, {
+        title: editForm.title.trim(),
+        publisher: editForm.publisher.trim() || null,
+        price: Math.round(Number(editForm.price)),
+        stock: Math.max(0, Math.floor(Number(editForm.stock) || 0)),
+        description: editForm.description.trim() || null,
+        sync_facebook: editForm.syncFacebook,
+      });
+      const d = res.data as {
+        title: string;
+        sync?: { marketplace?: string; facebook_page?: string; facebook_page_error?: string | null; pc_online?: boolean } | null;
+      };
+      if (editForm.syncFacebook && d.sync) {
+        const fbNote = d.sync.facebook_page === "updated"
+          ? " · Página FB actualizada"
+          : d.sync.facebook_page === "error"
+            ? ` · Página FB sin actualizar (${d.sync.facebook_page_error ?? "error"})`
+            : "";
+        const mpNote = d.sync.marketplace === "edit_queued"
+          ? (d.sync.pc_online ? "Edición en vivo enviada a Facebook Marketplace" : "Edición encolada (se aplicará al conectar el PC)")
+          : "Cola Marketplace actualizada";
+        onNotify("ok", `«${d.title}» guardado en Tienda Web · ${mpNote}${fbNote}.`);
+      } else {
+        onNotify("ok", `«${d.title}» guardado en la Tienda Web.`);
+      }
+      setEditingItem(null);
+      refresh();
+      qc.invalidateQueries({ queryKey: ["admin-productos"] });
+      qc.invalidateQueries({ queryKey: ["admin-catalog-sync-summary"] });
+    } catch (err) {
+      onNotify("error", mensajeError(err, "No se pudo guardar la edición del producto."));
+    } finally {
+      setSavingEdit(false);
+    }
+  };
 
   const toggle = (sku: string) =>
     setSelected((prev) => {
@@ -2048,6 +2122,7 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
               <th className="p-2">Marketplace</th>
               <th className="p-2">Instagram</th>
               <th className="p-2">Página FB</th>
+              <th className="p-2">Acciones</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-humo">
@@ -2069,6 +2144,15 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
                 <td className="p-2 text-center"><ChannelBadge info={it.channels.marketplace} /></td>
                 <td className="p-2 text-center"><ChannelBadge info={it.channels.instagram} /></td>
                 <td className="p-2 text-center"><ChannelBadge info={it.channels.facebook_page} /></td>
+                <td className="p-2 text-center">
+                  <button
+                    type="button"
+                    className="btn btn-secundario !py-1 !px-2.5 text-[11px]"
+                    onClick={() => openEditModal(it)}
+                  >
+                    ✏️ Editar
+                  </button>
+                </td>
               </tr>
             ))}
           </tbody>
@@ -2085,6 +2169,98 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
       <p className="text-[11px] text-tinta-suave">
         Nota: Instagram no permite borrar publicaciones por API; al retirar, queda marcada «⚠ Borrar a mano» con el enlace directo. Marketplace se elimina con el bot de tu PC (puede tardar unos minutos).
       </p>
+
+      {editingItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm" role="dialog" aria-modal="true">
+          <form onSubmit={handleSaveMatrixEdit} className="panel w-full max-w-lg p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h4 className="font-display text-lg font-bold text-tinta">Editar {editingItem.sku}</h4>
+                <p className="text-xs text-tinta-suave">Los cambios se guardan en la tienda web y se sincronizan con Facebook.</p>
+              </div>
+              <button type="button" onClick={() => setEditingItem(null)} className="text-tinta-suave hover:text-tinta p-1">
+                <CloseIcon />
+              </button>
+            </div>
+
+            <div>
+              <label className="etiqueta-campo">Título *</label>
+              <input
+                className="campo !py-1.5 text-xs"
+                maxLength={200}
+                value={editForm.title}
+                onChange={(e) => setEditForm((p) => ({ ...p, title: e.target.value }))}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="etiqueta-campo">Editorial</label>
+                <input
+                  className="campo !py-1.5 text-xs"
+                  maxLength={120}
+                  value={editForm.publisher}
+                  onChange={(e) => setEditForm((p) => ({ ...p, publisher: e.target.value }))}
+                />
+              </div>
+              <div>
+                <label className="etiqueta-campo">Precio (CLP) *</label>
+                <input
+                  type="number"
+                  min={1}
+                  className="campo !py-1.5 text-xs"
+                  value={editForm.price}
+                  onChange={(e) => setEditForm((p) => ({ ...p, price: Number(e.target.value) }))}
+                />
+              </div>
+              <div>
+                <label className="etiqueta-campo">Stock</label>
+                <input
+                  type="number"
+                  min={0}
+                  className="campo !py-1.5 text-xs"
+                  value={editForm.stock}
+                  onChange={(e) => setEditForm((p) => ({ ...p, stock: Number(e.target.value) }))}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="etiqueta-campo">Descripción</label>
+              <textarea
+                rows={4}
+                className="campo !py-1.5 text-xs"
+                value={editForm.description}
+                onChange={(e) => setEditForm((p) => ({ ...p, description: e.target.value }))}
+              />
+            </div>
+
+            <label className="flex items-start gap-2 rounded-xl border border-humo bg-nube/60 p-3 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={editForm.syncFacebook}
+                onChange={(e) => setEditForm((p) => ({ ...p, syncFacebook: e.target.checked }))}
+              />
+              <span>
+                <b className="text-tinta block">Sincronizar cambios también en Facebook (Marketplace y Página FB)</b>
+                <span className="text-tinta-suave">
+                  Edita automáticamente la publicación en Facebook Marketplace (vía Chrome) y actualiza la Página FB si existe.
+                </span>
+              </span>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" className="btn btn-secundario !py-2 !px-4 text-xs" onClick={() => setEditingItem(null)} disabled={savingEdit}>
+                Cancelar
+              </button>
+              <button type="submit" className="btn btn-primario !py-2 !px-4 text-xs" disabled={savingEdit}>
+                {savingEdit ? "Guardando y sincronizando…" : "Guardar y sincronizar"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

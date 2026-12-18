@@ -261,11 +261,38 @@ def update_product(
         raise HTTPException(404, "Producto no encontrado")
 
     data = payload.model_dump(exclude_unset=True)
+    sync_facebook = data.pop("sync_facebook", True)
+    old_title = product.title
+    old_price = int(product.price)
+    old_cover = product.cover_url
+    old_desc = product.description
+
     for key, value in data.items():
         setattr(product, key, value)
 
+    if "price" in data and int(product.price) != old_price:
+        if "description" not in data or product.description == old_desc:
+            from app.api.routes.admin_channels import _sync_description_price
+
+            product.description = _sync_description_price(product.description, old_price, int(product.price))
+
     db.commit()
     db.refresh(product)
+
+    if sync_facebook and any(k in data for k in ("title", "publisher", "price", "description", "cover_url")):
+        try:
+            from app.api.routes.admin_channels import sync_product_edit_to_facebook
+
+            sync_product_edit_to_facebook(
+                db,
+                product,
+                old_title,
+                old_price,
+                cover_changed=(old_cover != product.cover_url),
+            )
+            db.commit()
+        except Exception:  # noqa: BLE001 - nunca bloquear el guardado en tienda
+            db.rollback()
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
     return _product_out(product, *rating)
@@ -378,6 +405,17 @@ async def upload_cover(
     product.cover_url = f"{settings.SUPABASE_URL}/storage/v1/object/public/{bucket}/{path}"
     db.commit()
     db.refresh(product)
+
+    try:
+        from app.api.routes.admin_channels import _load_channel_rows, ensure_channel_table, sync_product_edit_to_facebook
+
+        ensure_channel_table(db)
+        rows = _load_channel_rows(db, [product.sku])
+        if rows.get((product.sku, "marketplace")) or rows.get((product.sku, "facebook_page")):
+            sync_product_edit_to_facebook(db, product, product.title, int(product.price), cover_changed=True)
+            db.commit()
+    except Exception:  # noqa: BLE001 - nunca bloquear subida de portada
+        db.rollback()
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
     return _product_out(product, *rating)

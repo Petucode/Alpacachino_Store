@@ -860,7 +860,7 @@ def send_marketplace_bot_remote_command(
     """Encola un comando remoto en Supabase para que el PC local lo ejecute en < 2.5 segundos."""
     allowed = {
         "SKIP_WAIT", "PAUSE", "RESUME", "START_DAEMON", "STOP_DAEMON",
-        "UPDATE_CONFIG", "CAPTURE_FRAME", "INGEST_NEW_BATCH", "EDIT_POST",
+        "UPDATE_CONFIG", "CAPTURE_FRAME", "INGEST_NEW_BATCH", "EDIT_POST", "MP_EDIT",
     }
     cmd_type = body.type.strip().upper()
     if cmd_type not in allowed:
@@ -1472,6 +1472,7 @@ def catalog_sync_quick_edit_item(
     if body.price <= 0 or not body.title.strip():
         raise HTTPException(422, "Título y precio mayor a 0 son obligatorios")
 
+    old_title = product.title
     old_price = int(product.price)
     product.title = body.title.strip()[:200]
     if body.publisher is not None:
@@ -1487,18 +1488,14 @@ def catalog_sync_quick_edit_item(
     if body.stock is not None and product.inventory:
         product.inventory.quantity = max(0, body.stock)
 
-    _enqueue_bridge_command(
-        db,
-        "EDIT_POST",
-        {
-            "sku": product.sku,
-            "title": product.title,
-            "publisher": product.publisher or "",
-            "price": int(product.price),
-        },
-    )
     db.commit()
-    return {"ok": True, "id": str(product.id), "sku": product.sku, "title": product.title, "price": int(product.price)}
+    db.refresh(product)
+
+    from app.api.routes.admin_channels import sync_product_edit_to_facebook
+
+    sync_res = sync_product_edit_to_facebook(db, product, old_title, old_price, cover_changed=False)
+    db.commit()
+    return {"ok": True, "id": str(product.id), "sku": product.sku, "title": product.title, "price": int(product.price), "sync": sync_res}
 
 
 # Sincronizacion multicanal (Marketplace / Instagram / Pagina FB)

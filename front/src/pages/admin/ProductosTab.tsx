@@ -70,6 +70,8 @@ export default function ProductosTab() {
 
   const refrescar = () => {
     qc.invalidateQueries({ queryKey: ["admin-productos"] });
+    qc.invalidateQueries({ queryKey: ["admin-channels-matrix"] });
+    qc.invalidateQueries({ queryKey: ["admin-catalog-sync-summary"] });
     qc.invalidateQueries({ queryKey: ["products"] });
     qc.invalidateQueries({ queryKey: ["home-novedades"] });
     qc.invalidateQueries({ queryKey: ["product"] });
@@ -213,6 +215,7 @@ function FormularioProducto({
 }) {
   const editando = producto !== null;
   const [b, setB] = useState<Borrador>(producto ? aBorrador(producto) : VACIO);
+  const [syncFacebook, setSyncFacebook] = useState(true);
   const [archivo, setArchivo] = useState<File | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [guardando, setGuardando] = useState(false);
@@ -267,7 +270,7 @@ function FormularioProducto({
     let id = producto?.id ?? "";
     try {
       if (editando) {
-        await api.patch(`/products/admin/${id}`, comunes);
+        await api.patch(`/products/admin/${id}`, { ...comunes, sync_facebook: syncFacebook });
       } else {
         const res = await api.post("/products/admin", {
           ...comunes,
@@ -297,7 +300,13 @@ function FormularioProducto({
     }
 
     setGuardando(false);
-    onGuardado(editando ? "Producto actualizado." : `Producto «${b.title.trim()}» creado.`);
+    onGuardado(
+      editando
+        ? syncFacebook
+          ? "Producto actualizado en la tienda y sincronizado con Facebook (Marketplace / Página FB)."
+          : "Producto actualizado solo en la tienda web."
+        : `Producto «${b.title.trim()}» creado.`
+    );
   };
 
   return (
@@ -399,6 +408,23 @@ function FormularioProducto({
           </div>
         </div>
       </fieldset>
+
+      {editando && (
+        <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-nube/60 p-3 text-xs cursor-pointer">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={syncFacebook}
+            onChange={(e) => setSyncFacebook(e.target.checked)}
+          />
+          <span>
+            <b className="text-tinta block">Sincronizar cambios también en Facebook (Marketplace y Página FB)</b>
+            <span className="text-tinta-suave">
+              Actualiza título, precio, descripción o portada en la publicación de Marketplace y en la Página FB si existe.
+            </span>
+          </span>
+        </label>
+      )}
 
       <div className="flex justify-end gap-3">
         <button type="button" className="btn btn-secundario" onClick={onCerrar}>

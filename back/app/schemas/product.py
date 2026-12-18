@@ -51,6 +51,7 @@ class ProductUpdate(BaseModel):
     cover_url: Optional[str] = Field(default=None, max_length=500)
     category_id: Optional[uuid.UUID] = None
     is_active: Optional[bool] = None
+    sync_facebook: bool = True
 
 
 class ProductOut(BaseModel):
