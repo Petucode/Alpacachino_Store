@@ -1879,6 +1879,7 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
     stock: 1,
     description: "",
     syncFacebook: true,
+    syncInstagram: true,
   });
   const [savingEdit, setSavingEdit] = useState(false);
   const PAGE = 25;
@@ -1888,8 +1889,17 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
     queryFn: async () => {
       const params: Record<string, string | number> = { limit: PAGE, offset };
       if (q.trim()) params.q = q.trim();
-      if (filter.startsWith("missing_")) params.missing = filter.replace("missing_", "");
-      if (filter.startsWith("has_")) params.published = filter.replace("has_", "");
+      if (filter === "fb_not_ig") {
+        params.published = "marketplace";
+        params.missing = "instagram";
+      } else if (filter === "ig_not_fb") {
+        params.published = "instagram";
+        params.missing = "marketplace";
+      } else if (filter.startsWith("missing_")) {
+        params.missing = filter.replace("missing_", "");
+      } else if (filter.startsWith("has_")) {
+        params.published = filter.replace("has_", "");
+      }
       const res = await api.get("/admin/integrations/channels/matrix", { params });
       return res.data as MatrixResponse;
     },
@@ -1908,6 +1918,7 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
       stock: it.stock ?? 1,
       description: it.description ?? "",
       syncFacebook: true,
+      syncInstagram: true,
     });
   };
 
@@ -1927,6 +1938,7 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
         stock: Math.max(0, Math.floor(Number(editForm.stock) || 0)),
         description: editForm.description.trim() || null,
         sync_facebook: editForm.syncFacebook,
+        sync_instagram: editForm.syncInstagram,
       });
       const d = res.data as {
         title: string;
@@ -1964,27 +1976,46 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
       return n;
     });
 
-  const runPublish = async (skus: string[] | null) => {
-    if (chosen.length === 0) {
+  const runPublish = async (skus: string[] | null, overrideChannels?: ChannelKey[], onlyIfPublishedIn?: ChannelKey) => {
+    const destChannels = overrideChannels ?? chosen;
+    if (destChannels.length === 0) {
       onNotify("error", "Elige al menos un canal de destino.");
       return;
     }
     setBusy(true);
     let ok = 0;
     let fail = 0;
-    let queued = 0;
+    let queuedMp = 0;
+    let queuedIg = 0;
     try {
       for (let round = 0; round < 80; round++) {
         const res = await api.post(
           "/admin/integrations/channels/publish",
-          { skus, channels: chosen, batch_size: 4 },
+          {
+            skus,
+            channels: destChannels,
+            batch_size: 4,
+            ...(onlyIfPublishedIn ? { only_if_published_in: onlyIfPublishedIn } : {}),
+          },
           { timeout: 180000 }
         );
-        const d = res.data as { published: unknown[]; failed: { error: string }[]; queued_marketplace: number; remaining: number };
+        const d = res.data as {
+          published: unknown[];
+          failed: { error: string }[];
+          queued_marketplace: number;
+          queued_instagram?: number;
+          remaining: number;
+        };
         ok += d.published.length;
         fail += d.failed.length;
-        queued += d.queued_marketplace;
-        setProgress(`Publicados ${ok} · con error ${fail}${queued ? ` · en cola Marketplace ${queued}` : ""} · faltan ${d.remaining}`);
+        queuedMp += d.queued_marketplace ?? 0;
+        queuedIg += d.queued_instagram ?? 0;
+        setProgress(
+          `Publicados ${ok} · con error ${fail}` +
+            `${queuedMp ? ` · cola Marketplace ${queuedMp}` : ""}` +
+            `${queuedIg ? ` · cola Instagram ${queuedIg}` : ""}` +
+            ` · faltan ${d.remaining}`
+        );
         refresh();
         if (d.remaining <= 0 || (d.published.length === 0 && d.failed.length === 0)) break;
         if (fail >= 6) {
@@ -1993,7 +2024,12 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
         }
         await new Promise((r) => setTimeout(r, 2500));
       }
-      onNotify(fail ? "error" : "ok", `Listo: ${ok} publicadas, ${fail} con error${queued ? `, ${queued} encoladas en Marketplace` : ""}.`);
+      onNotify(
+        fail ? "error" : "ok",
+        `Listo: ${ok} publicadas, ${fail} con error` +
+          `${queuedMp ? `, ${queuedMp} encoladas en Marketplace` : ""}` +
+          `${queuedIg ? `, ${queuedIg} encoladas en Instagram` : ""}.`
+      );
     } catch (err) {
       onNotify("error", mensajeError(err, "No se pudo publicar en los canales elegidos."));
     } finally {
@@ -2013,10 +2049,16 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
     setBusy(true);
     try {
       const res = await api.post("/admin/integrations/channels/delete", { skus: Array.from(selected), channels: chosen }, { timeout: 120000 });
-      const d = res.data as { deleted: unknown[]; manual: unknown[]; queued_marketplace: unknown[]; failed: unknown[] };
+      const d = res.data as {
+        deleted: unknown[];
+        manual: unknown[];
+        queued_marketplace: unknown[];
+        queued_instagram?: unknown[];
+        failed: unknown[];
+      };
       onNotify(
         d.failed.length ? "error" : "ok",
-        `Retiradas: ${d.deleted.length} · Marketplace en cola: ${d.queued_marketplace.length} · Instagram a borrar a mano: ${d.manual.length} · errores: ${d.failed.length}`
+        `Retiradas: ${d.deleted.length} · Marketplace en cola: ${d.queued_marketplace.length} · Instagram en cola: ${d.queued_instagram?.length ?? 0} · errores: ${d.failed.length}`
       );
     } catch (err) {
       onNotify("error", mensajeError(err, "No se pudo retirar."));
@@ -2031,8 +2073,12 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
     setBusy(true);
     try {
       const res = await api.post(`/admin/integrations/channels/scan?source=${source}`, null, { timeout: 120000 });
-      const d = res.data as { scanned: number; linked: number; unmatched: unknown[] };
-      onNotify("ok", `${CHANNEL_LABEL[source]}: ${d.scanned} publicaciones leídas, ${d.linked} vinculadas a productos, ${d.unmatched.length} sin coincidencia.`);
+      const d = res.data as { scanned: number; linked: number; unmatched: unknown[]; queued_pc?: boolean; message?: string };
+      if (d.queued_pc) {
+        onNotify("ok", d.message || "Escaneo de @alpacachino_store enviado al bot local del PC.");
+      } else {
+        onNotify("ok", `${CHANNEL_LABEL[source]}: ${d.scanned} publicaciones leídas, ${d.linked} vinculadas a productos, ${d.unmatched.length} sin coincidencia.`);
+      }
     } catch (err) {
       onNotify("error", mensajeError(err, "No se pudieron leer las publicaciones existentes."));
     } finally {
@@ -2069,6 +2115,8 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
         <input type="search" className="campo !py-1.5 !text-xs max-w-xs" placeholder="Buscar SKU, título o editorial…" value={q} onChange={(e) => { setQ(e.target.value); setOffset(0); }} />
         <select className="campo !py-1.5 !text-xs max-w-[240px]" value={filter} onChange={(e) => { setFilter(e.target.value); setOffset(0); }}>
           <option value="all">Todos los productos</option>
+          <option value="fb_not_ig">En Marketplace pero falta en Instagram</option>
+          <option value="ig_not_fb">En Instagram pero falta en Marketplace</option>
           <option value="missing_instagram">Falta en Instagram</option>
           <option value="missing_marketplace">Falta en Marketplace</option>
           <option value="missing_facebook_page">Falta en Página FB</option>
@@ -2101,6 +2149,30 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
           }}
         >
           ⚖️ Publicar todo lo que falta
+        </button>
+        <button
+          type="button"
+          className="btn btn-secundario !py-1.5 !px-3 text-xs"
+          disabled={busy}
+          onClick={() => {
+            if (window.confirm("¿Encolar en Instagram TODOS los productos que ya están en Marketplace pero faltan en Instagram?")) {
+              void runPublish(null, ["instagram"], "marketplace");
+            }
+          }}
+        >
+          📸 FB → Instagram (faltantes)
+        </button>
+        <button
+          type="button"
+          className="btn btn-secundario !py-1.5 !px-3 text-xs"
+          disabled={busy}
+          onClick={() => {
+            if (window.confirm("¿Encolar en Marketplace TODOS los productos que ya están en Instagram pero faltan en Marketplace?")) {
+              void runPublish(null, ["marketplace"], "instagram");
+            }
+          }}
+        >
+          🛒 IG → Marketplace (faltantes)
         </button>
         <button type="button" className="btn btn-peligro !py-1.5 !px-3 text-xs" disabled={busy || selected.size === 0} onClick={() => void runRetire()}>
           🗑 Retirar seleccionados
@@ -2159,7 +2231,7 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
                     )}
                   </div>
                 </td>
-                <td className="p-2 text-center"><ChannelBadge info={it.channels.instagram} /></td>
+                <td className="p-2 text-center"><ChannelBadge info={it.channels.instagram} fallbackUrl="https://www.instagram.com/alpacachino_store/" /></td>
                 <td className="p-2 text-center"><ChannelBadge info={it.channels.facebook_page} /></td>
                 <td className="p-2 text-center">
                   <button
@@ -2184,7 +2256,7 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
         </div>
       </div>
       <p className="text-[11px] text-tinta-suave">
-        Nota: Instagram no permite borrar publicaciones por API; al retirar, queda marcada «⚠ Borrar a mano» con el enlace directo. Marketplace se elimina con el bot de tu PC (puede tardar unos minutos).
+        Nota: Tanto Facebook Marketplace como Instagram (@alpacachino_store) se gestionan mediante los bots locales de tu PC (soporte multi-foto/carrusel hasta 10 fotos, edición por tomo con X, borrado y tiempos seguros anti-baneo).
       </p>
 
       {editingItem && (
@@ -2263,6 +2335,20 @@ function ChannelsMatrixPanel({ onNotify }: { onNotify: (tono: "ok" | "error", te
                 <b className="text-tinta block">Sincronizar cambios también en Facebook (Marketplace y Página FB)</b>
                 <span className="text-tinta-suave">
                   Edita automáticamente la publicación en Facebook Marketplace (vía Chrome) y actualiza la Página FB si existe.
+                </span>
+              </span>
+            </label>
+            <label className="flex items-start gap-2 rounded-xl border border-humo bg-pink-500/5 p-3 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={editForm.syncInstagram}
+                onChange={(e) => setEditForm((p) => ({ ...p, syncInstagram: e.target.checked }))}
+              />
+              <span>
+                <b className="text-tinta block">Sincronizar cambios también en Instagram (@alpacachino_store)</b>
+                <span className="text-tinta-suave">
+                  Actualiza el caption y los detalles por tomo en el post de Instagram (o republica si cambió la imagen).
                 </span>
               </span>
             </label>

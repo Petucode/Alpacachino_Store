@@ -137,15 +137,52 @@ def _public_jpeg_for_social(product: Product) -> str:
     return f"{base}/storage/v1/object/public/{bucket}/{key}?v={int(time.time())}"
 
 
-def _caption_for(product: Product) -> str:
+def _caption_for(product: Product, db: Session | None = None) -> str:
     desc = (product.description or "").strip()
+    lot_block = ""
+    if db is not None:
+        try:
+            from app.api.routes.products import _lot_items_map_for
+
+            lots = _lot_items_map_for(db, [product.id]).get(product.id, [])
+            if lots:
+                lines = ["Detalle por tomo:"]
+                for it in lots:
+                    lbl = (it.get("volume_label") or "Tomo").strip()
+                    up = int(round(float(it.get("unit_price") or 0)))
+                    cond = (it.get("condition") or "Buen estado").strip()
+                    det = (it.get("details") or "").strip()
+                    sold = bool(it.get("is_sold"))
+                    p_str = f" — ${up:,}".replace(",", ".") if up > 0 else ""
+                    if sold:
+                        st_str = " (VENDIDO)"
+                    elif det:
+                        st_str = f" ({cond}: {det})"
+                    elif cond and cond != "Buen estado":
+                        st_str = f" ({cond})"
+                    else:
+                        st_str = ""
+                    lines.append(f"• {lbl}{p_str}{st_str}")
+                lot_block = "\n".join(lines)
+        except Exception:
+            lot_block = ""
+
     if desc.startswith("[Santiago]"):
+        if lot_block and "Detalle por tomo:" not in desc:
+            marker = "REGALOS Y MAS!"
+            if marker in desc:
+                idx = desc.index(marker)
+                return (desc[:idx].rstrip() + "\n\n" + lot_block + "\n\n‐---------------------------------\n" + desc[idx:])[:2150]
+            return (desc + "\n\n" + lot_block)[:2150]
         return desc[:2150]
     from app.api.routes.admin import _build_fb_description_server
 
-    return _build_fb_description_server(
+    base = _build_fb_description_server(
         product.title, product.publisher or "Editorial", "1", 1, int(product.price), "Manga", product.sku
-    )[:2150]
+    )
+    if lot_block:
+        base = base.replace("REGALOS Y MAS!", f"{lot_block}\n\nREGALOS Y MAS!") if "REGALOS Y MAS!" in base else f"{base}\n\n{lot_block}"
+    return base[:2150]
 
 
 # ── Publicación vía Graph API ────────────────────────────────────────────────
@@ -395,6 +432,59 @@ def sync_product_edit_to_facebook(
     }
 
 
+def sync_product_edit_to_instagram(
+    db: Session,
+    product: Product,
+    old_title: str,
+    old_price: int,
+    cover_changed: bool = False,
+    extra_images: list[str] | None = None,
+) -> dict:
+    """Encola actualización en Instagram vía el bot Selenium local del PC."""
+    from app.api.routes.admin import _enqueue_bridge_command
+    from app.api.routes.products import _gallery_map_for, _lot_items_map_for
+
+    ensure_channel_table(db)
+    rows = _load_channel_rows(db, [product.sku])
+    ig_row = rows.get((product.sku, "instagram"))
+    if not ig_row or ig_row.get("status") not in ("published", "edit_queued", "edit_failed", "queued"):
+        return {"instagram": "skipped", "pc_online": False}
+
+    if extra_images is None:
+        extra_images = _gallery_map_for(db, [product.id]).get(product.id, [])
+    lot_items = _lot_items_map_for(db, [product.id]).get(product.id, [])
+    caption = _caption_for(product, db=db)
+
+    job_id = uuid.uuid4().hex[:10]
+    payload = {
+        "job_id": job_id,
+        "sku": product.sku,
+        "title": product.title,
+        "old_title": old_title,
+        "publisher": product.publisher or "",
+        "price": int(product.price),
+        "old_price": old_price,
+        "description": caption,
+        "cover_url": product.cover_url,
+        "extra_images": extra_images,
+        "lot_items": lot_items,
+        "cover_changed": cover_changed,
+        "url": ig_row.get("url"),
+        "external_id": ig_row.get("external_id"),
+    }
+    pc_online = _enqueue_bridge_command(db, "IG_EDIT", payload)
+    _upsert(
+        db,
+        product.sku,
+        "instagram",
+        external_id=ig_row.get("external_id"),
+        url=ig_row.get("url"),
+        status="edit_queued",
+        note=f"edit_job:{job_id}",
+    )
+    return {"instagram": "edit_queued", "pc_online": pc_online}
+
+
 class ChannelEditProductBody(BaseModel):
     title: str
     publisher: str | None = None
@@ -403,6 +493,7 @@ class ChannelEditProductBody(BaseModel):
     description: str | None = None
     stock: int | None = None
     sync_facebook: bool = True
+    sync_instagram: bool = True
 
 
 @router.patch("/integrations/channels/edit/{product_id}")
@@ -448,11 +539,17 @@ def channels_edit_product(
     db.commit()
     db.refresh(product)
 
-    sync_res = None
+    sync_res = {}
     if body.sync_facebook:
         sync_res = sync_product_edit_to_facebook(
             db, product, old_title, old_price, cover_changed=False
         )
+    if body.sync_instagram:
+        ig_res = sync_product_edit_to_instagram(
+            db, product, old_title, old_price, cover_changed=False
+        )
+        sync_res = {**(sync_res or {}), **ig_res}
+    if body.sync_facebook or body.sync_instagram:
         db.commit()
 
     return {
@@ -473,6 +570,7 @@ class ChannelPublishBody(BaseModel):
     skus: list[str] | None = None        # None => modo "faltantes"
     channels: list[str]
     batch_size: int = 6                  # productos por llamada para evitar timeouts
+    only_if_published_in: str | None = None  # ej. 'marketplace' => FB -> Instagram
 
 
 @router.post("/integrations/channels/publish")
@@ -489,14 +587,31 @@ def channels_publish(
     base = select(Product).where(Product.is_active.is_(True))
     if body.skus:
         base = base.where(Product.sku.in_(body.skus))
+    if body.only_if_published_in in CHANNELS:
+        src_skus = [
+            r[0]
+            for r in db.execute(
+                text(
+                    "SELECT sku FROM product_channel_posts "
+                    "WHERE channel = :c AND status = 'published'"
+                ),
+                {"c": body.only_if_published_in},
+            )
+        ]
+        if not src_skus:
+            return {"ok": True, "published": [], "failed": [], "queued_marketplace": 0, "queued_instagram": 0, "remaining": 0}
+        base = base.where(Product.sku.in_(src_skus))
     products = db.scalars(base.order_by(Product.sku)).all()
     existing = _load_channel_rows(db, [p.sku for p in products])
 
-    report = {"published": [], "failed": [], "queued_marketplace": 0, "remaining": 0}
+    report = {"published": [], "failed": [], "queued_marketplace": 0, "queued_instagram": 0, "remaining": 0}
     budget = max(1, min(body.batch_size, 10))
 
     for ch in chans:
-        todo = [p for p in products if (existing.get((p.sku, ch)) or {}).get("status") != "published"]
+        todo = [
+            p for p in products
+            if (existing.get((p.sku, ch)) or {}).get("status") not in ("published", "queued")
+        ]
         if ch == "marketplace":
             if not todo:
                 continue
@@ -509,12 +624,21 @@ def channels_publish(
             report["queued_marketplace"] += len(skus)
             continue
 
+        if ch == "instagram":
+            if not todo:
+                continue
+            from app.api.routes.admin import _enqueue_bridge_command
+
+            skus = [p.sku for p in todo]
+            _enqueue_bridge_command(db, "IG_ENQUEUE", {"skus": skus})
+            for p in todo:
+                _upsert(db, p.sku, "instagram", external_id=None, url=None, status="queued", note="En cola del bot IG del PC")
+            report["queued_instagram"] += len(skus)
+            continue
+
         for p in todo[:budget]:
             try:
-                if ch == "instagram":
-                    ext, url = _publish_instagram(db, p)
-                else:
-                    ext, url = _publish_facebook_page(db, p)
+                ext, url = _publish_facebook_page(db, p)
                 _upsert(db, p.sku, ch, external_id=ext, url=url, status="published")
                 report["published"].append({"sku": p.sku, "channel": ch, "url": url})
             except Exception as exc:  # noqa: BLE001
@@ -555,9 +679,13 @@ def retire_skus(db: Session, skus: list[str], channels: list[str]) -> dict:
                     else:
                         raise ValueError(str(data)[:200])
                 elif ch == "instagram":
-                    _upsert(db, sku, ch, external_id=None, url=None, status="manual_delete",
-                            note="Instagram no permite borrar por API: elimínala desde la app/enlace.")
-                    out["manual"].append({"sku": sku, "channel": ch, "url": info.get("url")})
+                    from app.api.routes.admin import _enqueue_bridge_command
+
+                    _enqueue_bridge_command(db, "IG_DELETE", {"sku": sku, "url": info.get("url")})
+                    _upsert(db, sku, ch, external_id=info.get("external_id"), url=info.get("url"), status="delete_queued",
+                            note="Eliminación en cola del bot IG del PC")
+                    out["queued_instagram"] = out.get("queued_instagram", [])
+                    out["queued_instagram"].append({"sku": sku, "channel": ch, "url": info.get("url")})
                 elif ch == "marketplace":
                     from app.api.routes.admin import _enqueue_bridge_command
 
@@ -624,16 +752,15 @@ def channels_scan_existing(
     catalog = [(p, _norm(p.title)) for p in products]
 
     media: list[dict] = []
-    if source == "instagram":
-        row = _integration(db, PlatformType.INSTAGRAM)
-        url = f"{sm.GRAPH_BASE}/{row.credential_2}/media"
-        params = {"fields": "id,caption,permalink,timestamp", "limit": 50, "access_token": row.credential_1}
-    else:
-        row = _integration(db, PlatformType.FACEBOOK)
-        url = f"{sm.GRAPH_BASE}/{row.credential_4}/posts"
-        params = {"fields": "id,message,permalink_url,created_time", "limit": 50, "access_token": row.credential_3}
-
     try:
+        if source == "instagram":
+            row = _integration(db, PlatformType.INSTAGRAM)
+            url = f"{sm.GRAPH_BASE}/{row.credential_2}/media"
+            params = {"fields": "id,caption,permalink,timestamp", "limit": 50, "access_token": row.credential_1}
+        else:
+            row = _integration(db, PlatformType.FACEBOOK)
+            url = f"{sm.GRAPH_BASE}/{row.credential_4}/posts"
+            params = {"fields": "id,message,permalink_url,created_time", "limit": 50, "access_token": row.credential_3}
         while url and len(media) < max_items:
             with httpx.Client(timeout=20) as c:
                 r = c.get(url, params=params)
@@ -643,7 +770,21 @@ def channels_scan_existing(
             media.extend(data.get("data", []))
             url = (data.get("paging") or {}).get("next")
             params = None
-    except ValueError as exc:
+    except (ValueError, HTTPException) as exc:
+        if source == "instagram":
+            from app.api.routes.admin import _enqueue_bridge_command
+
+            pc_online = _enqueue_bridge_command(db, "IG_SCAN", {"source": "instagram"})
+            db.commit()
+            return {
+                "ok": True,
+                "queued_pc": True,
+                "pc_online": pc_online,
+                "scanned": 0,
+                "linked": 0,
+                "unmatched": [],
+                "message": "La API de Meta está bloqueada; el escaneo de @alpacachino_store se envió al bot local del PC.",
+            }
         raise HTTPException(502, str(exc)) from exc
 
     linked, unmatched = [], []

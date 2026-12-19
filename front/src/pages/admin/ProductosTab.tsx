@@ -51,7 +51,7 @@ function aBorrador(p: ProductoAdmin): Borrador {
   };
 }
 
-type FiltroFB = "all" | "on_fb" | "not_on_fb" | "on_ig";
+type FiltroFB = "all" | "on_fb" | "not_on_fb" | "on_ig" | "not_on_ig";
 
 function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEstadoProducto> }) {
   const mp = channels?.marketplace;
@@ -67,6 +67,54 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
       <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z" />
     </svg>
   );
+
+  const igQueued = ig?.status === "queued" || ig?.status === "edit_queued";
+  const igDeleting = ig?.status === "delete_queued";
+
+  const igBadge = (() => {
+    if (ig?.status === "published") {
+      return (
+        <a
+          href={ig.url || "https://www.instagram.com/alpacachino_store/"}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={ig.url ? "Abrir publicación directa en Instagram" : "Abrir perfil @alpacachino_store"}
+          className="inline-flex items-center gap-1 rounded-full bg-pink-500/15 text-pink-600 px-2 py-0.5 text-[11px] font-bold hover:bg-pink-500/25 transition-colors"
+        >
+          IG ↗
+          {ig.url && <span className="h-1.5 w-1.5 rounded-full bg-exito" />}
+        </a>
+      );
+    }
+    if (igQueued) {
+      return (
+        <span
+          title="En cola para publicarse o editarse en Instagram"
+          className="inline-flex items-center gap-1 rounded-full bg-pink-500/10 text-pink-600 px-2 py-0.5 text-[11px] font-bold"
+        >
+          ⏳ IG
+        </span>
+      );
+    }
+    if (igDeleting) {
+      return (
+        <span
+          title="Eliminándose de Instagram"
+          className="inline-flex items-center gap-1 rounded-full bg-alerta-tenue text-alerta px-2 py-0.5 text-[11px] font-bold"
+        >
+          🗑 IG
+        </span>
+      );
+    }
+    return (
+      <span
+        title="Aún no publicado en Instagram"
+        className="inline-flex items-center gap-1 rounded-full bg-nube-hondo text-tinta-suave px-2 py-0.5 text-[11px] font-medium"
+      >
+        Sin IG
+      </span>
+    );
+  })();
 
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
@@ -101,23 +149,7 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
         </span>
       )}
 
-      {ig?.status === "published" && (
-        ig.url ? (
-          <a
-            href={ig.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            title="Publicado en Instagram — clic para ver"
-            className="inline-flex items-center gap-1 rounded-full bg-pink-500/15 text-pink-600 px-2 py-0.5 text-[11px] font-bold hover:bg-pink-500/25"
-          >
-            IG ↗
-          </a>
-        ) : (
-          <span className="inline-flex items-center rounded-full bg-pink-500/15 text-pink-600 px-2 py-0.5 text-[11px] font-bold">
-            IG
-          </span>
-        )
-      )}
+      {igBadge}
     </span>
   );
 }
@@ -219,6 +251,13 @@ export default function ProductosTab() {
                 val: summary.on_instagram,
                 sub: "Publicaciones vinculadas",
                 cls: "text-pink-600",
+              },
+              {
+                key: "not_on_ig" as FiltroFB,
+                label: "📸 Faltan en Instagram",
+                val: Math.max(0, summary.total_active - summary.on_instagram),
+                sub: "Pendientes de subir a IG",
+                cls: "text-tinta-suave",
               },
             ].map((card) => {
               const activo = fbFilter === card.key;
@@ -422,7 +461,9 @@ function FormularioProducto({
   const [extraImages, setExtraImages] = useState<string[]>(producto?.extra_images ?? []);
   const [lotItems, setLotItems] = useState<TomoLote[]>(producto?.lot_items ?? []);
   const [syncFacebook, setSyncFacebook] = useState(true);
+  const [syncInstagram, setSyncInstagram] = useState(true);
   const [publishFacebook, setPublishFacebook] = useState(false);
+  const [publishInstagram, setPublishInstagram] = useState(false);
   const [archivo, setArchivo] = useState<File | null>(null);
   const [subiendoExtra, setSubiendoExtra] = useState(false);
   const [buscadorPacks, setBuscadorPacks] = useState(false);
@@ -569,6 +610,7 @@ function FormularioProducto({
           lot_items: lotItems,
           render_sold_marks: true,
           sync_facebook: syncFacebook,
+          sync_instagram: syncInstagram,
         });
       } else {
         const res = await api.post("/products/admin", {
@@ -578,6 +620,7 @@ function FormularioProducto({
           extra_images: extraImages,
           lot_items: lotItems,
           publish_facebook: publishFacebook,
+          publish_instagram: publishInstagram,
         });
         id = res.data.id;
       }
@@ -831,35 +874,67 @@ function FormularioProducto({
       </fieldset>
 
       {editando ? (
-        <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-nube/60 p-3 text-xs cursor-pointer">
-          <input
-            type="checkbox"
-            className="mt-0.5"
-            checked={syncFacebook}
-            onChange={(e) => setSyncFacebook(e.target.checked)}
-          />
-          <span>
-            <b className="text-tinta block">Sincronizar cambios también en Facebook (Marketplace y Página FB)</b>
-            <span className="text-tinta-suave">
-              Actualiza título, precio, descripción o todas las fotos en la publicación de Marketplace y en la Página FB si existe.
+        <div className="space-y-2">
+          <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-nube/60 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={syncFacebook}
+              onChange={(e) => setSyncFacebook(e.target.checked)}
+            />
+            <span>
+              <b className="text-tinta block">Sincronizar cambios también en Facebook (Marketplace y Página FB)</b>
+              <span className="text-tinta-suave">
+                Actualiza título, precio, descripción o todas las fotos (incluyendo X en tomos vendidos) en la publicación de Marketplace y en la Página FB si existe.
+              </span>
             </span>
-          </span>
-        </label>
+          </label>
+          <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-pink-500/5 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={syncInstagram}
+              onChange={(e) => setSyncInstagram(e.target.checked)}
+            />
+            <span>
+              <b className="text-tinta block">Sincronizar cambios también en Instagram (@alpacachino_store)</b>
+              <span className="text-tinta-suave">
+                Si solo cambió texto/precio/tomos, edita el caption en el mismo post; si cambió la portada (X o fotos extra), republica con las fotos actualizadas.
+              </span>
+            </span>
+          </label>
+        </div>
       ) : (
-        <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-nube/60 p-3 text-xs cursor-pointer">
-          <input
-            type="checkbox"
-            className="mt-0.5"
-            checked={publishFacebook}
-            onChange={(e) => setPublishFacebook(e.target.checked)}
-          />
-          <span>
-            <b className="text-tinta block">Encolar este producto / pack para publicarse en Facebook Marketplace</b>
-            <span className="text-tinta-suave">
-              Subirá todas las fotos elegidas arriba (portada + adicionales, hasta 10 fotos).
+        <div className="space-y-2">
+          <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-nube/60 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={publishFacebook}
+              onChange={(e) => setPublishFacebook(e.target.checked)}
+            />
+            <span>
+              <b className="text-tinta block">Encolar este producto / pack para publicarse en Facebook Marketplace</b>
+              <span className="text-tinta-suave">
+                Subirá todas las fotos elegidas arriba (portada + adicionales, hasta 10 fotos).
+              </span>
             </span>
-          </span>
-        </label>
+          </label>
+          <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-pink-500/5 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={publishInstagram}
+              onChange={(e) => setPublishInstagram(e.target.checked)}
+            />
+            <span>
+              <b className="text-tinta block">Encolar este producto / pack para publicarse en Instagram (@alpacachino_store)</b>
+              <span className="text-tinta-suave">
+                Publica 1 foto o carrusel (hasta 10 fotos) con el desglose por tomo en formato de la tienda.
+              </span>
+            </span>
+          </label>
+        </div>
       )}
 
       <div className="flex justify-end gap-3">

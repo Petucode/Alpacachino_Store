@@ -551,7 +551,7 @@ def list_products_admin(
     stmt = db.query(Product).options(
         joinedload(Product.category), joinedload(Product.inventory)
     )
-    if not include_inactive or fb_status in ("on_fb", "not_on_fb", "on_ig"):
+    if not include_inactive or fb_status in ("on_fb", "not_on_fb", "on_ig", "not_on_ig"):
         stmt = stmt.filter(Product.is_active.is_(True))
     if fb_status == "on_fb":
         if fb_published_skus:
@@ -566,6 +566,9 @@ def list_products_admin(
             stmt = stmt.filter(Product.sku.in_(ig_published_skus))
         else:
             stmt = stmt.filter(text("1=0"))
+    elif fb_status == "not_on_ig":
+        if ig_published_skus:
+            stmt = stmt.filter(Product.sku.not_in(ig_published_skus))
 
     if q:
         like = f"%{q}%"
@@ -702,7 +705,7 @@ def create_product(
     if db.query(Product).filter(Product.sku == payload.sku).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "El SKU ya existe")
 
-    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "lot_items", "publish_facebook"}))
+    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "lot_items", "publish_facebook", "publish_instagram"}))
     db.add(product)
     db.flush()
 
@@ -735,6 +738,18 @@ def create_product(
         except Exception:  # noqa: BLE001
             db.rollback()
 
+    if payload.publish_instagram and product.cover_url:
+        try:
+            from app.api.routes.admin import _enqueue_bridge_command
+            from app.api.routes.admin_channels import _upsert, ensure_channel_table
+
+            ensure_channel_table(db)
+            _enqueue_bridge_command(db, "IG_ENQUEUE", {"skus": [product.sku]})
+            _upsert(db, product.sku, "instagram", external_id=None, url=None, status="queued", note="En cola del bot IG del PC")
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+
     return _product_out(product, extra_images=extra_clean, lot_items=saved_lot, original_cover_url=orig_url)
 
 
@@ -756,6 +771,7 @@ def update_product(
 
     data = payload.model_dump(exclude_unset=True)
     sync_facebook = data.pop("sync_facebook", True)
+    sync_instagram = data.pop("sync_instagram", True)
     extra_images_in = data.pop("extra_images", None)
     lot_items_in = data.pop("lot_items", None)
     render_sold_marks = data.pop("render_sold_marks", True)
@@ -808,13 +824,28 @@ def update_product(
     db.refresh(product)
 
     cover_changed = (old_cover != product.cover_url or gallery_changed)
-    if sync_facebook and (
-        cover_changed or lot_items_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url"))
-    ):
+    any_change = cover_changed or lot_items_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url"))
+    if sync_facebook and any_change:
         try:
             from app.api.routes.admin_channels import sync_product_edit_to_facebook
 
             sync_product_edit_to_facebook(
+                db,
+                product,
+                old_title,
+                old_price,
+                cover_changed=cover_changed,
+                extra_images=new_gallery,
+            )
+            db.commit()
+        except Exception:  # noqa: BLE001 - nunca bloquear el guardado en tienda
+            db.rollback()
+
+    if sync_instagram and any_change:
+        try:
+            from app.api.routes.admin_channels import sync_product_edit_to_instagram
+
+            sync_product_edit_to_instagram(
                 db,
                 product,
                 old_title,

@@ -58,6 +58,7 @@ class ProductCreate(BaseModel):
     extra_images: list[str] = Field(default_factory=list)
     lot_items: list[LotItemIn] = Field(default_factory=list)
     publish_facebook: bool = False
+    publish_instagram: bool = False
 
 
 class ProductUpdate(BaseModel):
@@ -74,6 +75,7 @@ class ProductUpdate(BaseModel):
     lot_items: Optional[list[LotItemIn]] = None
     render_sold_marks: bool = True
     sync_facebook: bool = True
+    sync_instagram: bool = True
 
 
 class ProductOut(BaseModel):
