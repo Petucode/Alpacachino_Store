@@ -44,6 +44,19 @@ export interface ResumenProductosAdmin {
   metrics_updated_at?: string | null;
 }
 
+export interface TomoLote {
+  id?: number;
+  volume_label: string;
+  unit_price: number;
+  condition: string;
+  details: string | null;
+  is_sold: boolean;
+  mark_x: number | null;
+  mark_y: number | null;
+  mark_size: number;
+  position?: number;
+}
+
 export interface ProductoAdmin {
   id: string;
   sku: string;
@@ -54,7 +67,9 @@ export interface ProductoAdmin {
   description: string | null;
   price: string | number;
   cover_url: string | null;
+  original_cover_url?: string | null;
   extra_images?: string[];
+  lot_items?: TomoLote[];
   channels?: Record<string, CanalEstadoProducto>;
   category_id: string | null;
   category: Categoria | null;

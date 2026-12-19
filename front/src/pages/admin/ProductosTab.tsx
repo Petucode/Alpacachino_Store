@@ -5,7 +5,8 @@ import { api } from "../../api/client";
 import Alpaca from "../../components/Alpaca";
 import { Aviso, Cargando, ErrorCarga, Paginacion } from "../../components/ui";
 import { clp } from "../../lib/format";
-import { mensajeError, type CanalEstadoProducto, type Categoria, type Pagina, type ProductoAdmin } from "./comun";
+import { mensajeError, type CanalEstadoProducto, type Categoria, type Pagina, type ProductoAdmin, type TomoLote } from "./comun";
+import EditorTomosLote from "./EditorTomosLote";
 
 interface Borrador {
   sku: string;
@@ -341,6 +342,11 @@ export default function ProductosTab() {
                               🖼️ {1 + (p.extra_images?.length ?? 0)} fotos
                             </span>
                           )}
+                          {(p.lot_items?.length ?? 0) > 0 && (
+                            <span className="rounded bg-morado-tenue px-1.5 py-0.5 text-[11px] font-semibold text-morado-texto">
+                              📚 {(p.lot_items ?? []).filter((t) => !t.is_sold).length}/{(p.lot_items ?? []).length} tomos disp.
+                            </span>
+                          )}
                           {p.channels?.marketplace?.status === "published" && (
                             <span
                               title="Clics / Guardados / Compartidos en Facebook Marketplace"
@@ -414,6 +420,7 @@ function FormularioProducto({
   const editando = producto !== null;
   const [b, setB] = useState<Borrador>(producto ? aBorrador(producto) : VACIO);
   const [extraImages, setExtraImages] = useState<string[]>(producto?.extra_images ?? []);
+  const [lotItems, setLotItems] = useState<TomoLote[]>(producto?.lot_items ?? []);
   const [syncFacebook, setSyncFacebook] = useState(true);
   const [publishFacebook, setPublishFacebook] = useState(false);
   const [archivo, setArchivo] = useState<File | null>(null);
@@ -559,6 +566,8 @@ function FormularioProducto({
         await api.patch(`/products/admin/${id}`, {
           ...comunes,
           extra_images: extraImages,
+          lot_items: lotItems,
+          render_sold_marks: true,
           sync_facebook: syncFacebook,
         });
       } else {
@@ -567,6 +576,7 @@ function FormularioProducto({
           sku: b.sku.trim(),
           stock: Math.max(0, Math.floor(Number(b.stock) || 0)),
           extra_images: extraImages,
+          lot_items: lotItems,
           publish_facebook: publishFacebook,
         });
         id = res.data.id;
@@ -646,7 +656,7 @@ function FormularioProducto({
           </select>
         </div>
         <div>
-          <label className="etiqueta-campo" htmlFor="p-precio">Precio (CLP)</label>
+          <label className="etiqueta-campo" htmlFor="p-precio">Valor del lote / precio total (CLP)</label>
           <input id="p-precio" className="campo" type="number" min={0} step={1} {...campo("price")} />
         </div>
         <div>
@@ -664,6 +674,25 @@ function FormularioProducto({
         <label className="etiqueta-campo" htmlFor="p-desc">Descripción</label>
         <textarea id="p-desc" className="campo min-h-24" {...campo("description")} />
       </div>
+
+      <EditorTomosLote
+        tituloProducto={b.title}
+        precioLote={Number(b.price) || 0}
+        coverUrl={vistaPrevia ?? producto?.original_cover_url ?? (b.cover_url || null)}
+        items={lotItems}
+        onChange={setLotItems}
+        onAplicarPrecioLote={(nuevoPrecio) => setB((prev) => ({ ...prev, price: String(Math.round(nuevoPrecio)) }))}
+        onCopiarADescripcion={(texto) => {
+          setB((prev) => {
+            const actual = prev.description.trim();
+            const marker = "Detalle por tomo:";
+            const base = actual.includes(marker)
+              ? actual.slice(0, actual.indexOf(marker)).trim()
+              : actual;
+            return { ...prev, description: base ? `${base}\n\n${texto}` : texto };
+          });
+        }}
+      />
 
       <fieldset className="rounded-xl border border-humo p-4 space-y-4">
         <legend className="px-2 text-sm font-medium text-tinta-suave">

@@ -1,0 +1,465 @@
+import { useRef, useState } from "react";
+import { clp } from "../../lib/format";
+import type { TomoLote } from "./comun";
+
+const ESTADOS_TOMO = ["Nuevo", "Como nuevo", "Buen estado", "Con detalles"];
+
+function sugerirPrecioUnitario(total: number, cantidad: number): number {
+  if (!Number.isFinite(total) || total <= 0 || cantidad <= 0) return 0;
+  return Math.max(500, Math.round(total / cantidad / 500) * 500);
+}
+
+function detectarTomosDesdeTitulo(titulo: string, precioLote: number): TomoLote[] {
+  const labels: string[] = [];
+  const t = titulo || "";
+
+  // 1. Rangos "Tomos 1 al 10" / "Tomos 1 a 5"
+  const mRango = t.match(/\b(?:tomos?|vols?\.?|vol[uú]menes?)\s*(\d{1,3})\s+(?:al|a|hasta)\s+(\d{1,3})\b/i);
+  if (mRango) {
+    const a = Number(mRango[1]);
+    const b = Number(mRango[2]);
+    if (a > 0 && b >= a && b - a <= 40) {
+      for (let i = a; i <= b; i++) labels.push(`Tomo ${i}`);
+    }
+  }
+
+  // 2. Listas separadas por guiones o comas: "Tomos 1-2-3-4" o "Tomos 1, 2, 5"
+  if (labels.length === 0) {
+    const mLista = t.match(/\b(?:tomos?|vols?\.?|n[uú]meros?)\s*([\d]+(?:\s*(?:[-,]|y)\s*\d+)+)\b/i);
+    if (mLista) {
+      const nums = Array.from(new Set(mLista[1].match(/\d+/g) ?? [])).slice(0, 40);
+      for (const n of nums) labels.push(`Tomo ${n}`);
+    }
+  }
+
+  // 3. Tomo o Vol individual: "Tomo 2" / "Vol 1"
+  if (labels.length === 0) {
+    const mUno = t.match(/\b(tomo|vol\.?)\s*(\d{1,3})\b/i);
+    if (mUno) {
+      const pref = mUno[1].toLowerCase().startsWith("vol") ? "Vol" : "Tomo";
+      labels.push(`${pref} ${mUno[2]}`);
+    }
+  }
+
+  // 4. Fallback si no encuentra números: 1 entrada genérica editable
+  if (labels.length === 0) {
+    labels.push("Tomo único");
+  }
+
+  const unit = sugerirPrecioUnitario(precioLote, labels.length);
+  return labels.map((label, position) => ({
+    volume_label: label,
+    unit_price: unit,
+    condition: "Buen estado",
+    details: null,
+    is_sold: false,
+    mark_x: null,
+    mark_y: null,
+    mark_size: 0.14,
+    position,
+  }));
+}
+
+function construirTextoDescripcion(items: TomoLote[], precioLote: number): string {
+  const lineas: string[] = ["Detalle por tomo:"];
+  for (const it of items) {
+    const nombre = it.volume_label.trim() || "Tomo";
+    const precio = it.unit_price > 0 ? ` — ${clp(it.unit_price)}` : "";
+    const estado = it.is_sold
+      ? " (VENDIDO)"
+      : it.details?.trim()
+        ? ` (${it.condition}: ${it.details.trim()})`
+        : it.condition && it.condition !== "Buen estado"
+          ? ` (${it.condition})`
+          : "";
+    lineas.push(`• ${nombre}${precio}${estado}`);
+  }
+  const disp = items.filter((i) => !i.is_sold).length;
+  if (precioLote > 0 && disp > 1) {
+    lineas.push(`Valor lote (${disp} disponibles): ${clp(precioLote)}`);
+  }
+  return lineas.join("\n");
+}
+
+export default function EditorTomosLote({
+  tituloProducto,
+  precioLote,
+  coverUrl,
+  items,
+  onChange,
+  onAplicarPrecioLote,
+  onCopiarADescripcion,
+}: {
+  tituloProducto: string;
+  precioLote: number;
+  coverUrl: string | null;
+  items: TomoLote[];
+  onChange: (next: TomoLote[]) => void;
+  onAplicarPrecioLote: (nuevoPrecio: number) => void;
+  onCopiarADescripcion: (texto: string) => void;
+}) {
+  const [ubicandoIdx, setUbicandoIdx] = useState<number | null>(null);
+  const [tamanoDefault, setTamanoDefault] = useState(0.14);
+  const imgRef = useRef<HTMLDivElement>(null);
+
+  const disponibles = items.filter((i) => !i.is_sold);
+  const vendidos = items.filter((i) => i.is_sold);
+  const sumaDisponibles = disponibles.reduce((acc, i) => acc + (Number(i.unit_price) || 0), 0);
+
+  const actualizar = (idx: number, patch: Partial<TomoLote>) => {
+    onChange(items.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
+  };
+
+  const agregarTomo = () => {
+    const nextNum = items.length + 1;
+    onChange([
+      ...items,
+      {
+        volume_label: `Tomo ${nextNum}`,
+        unit_price: 0,
+        condition: "Buen estado",
+        details: null,
+        is_sold: false,
+        mark_x: null,
+        mark_y: null,
+        mark_size: tamanoDefault,
+        position: items.length,
+      },
+    ]);
+  };
+
+  const eliminarTomo = (idx: number) => {
+    onChange(items.filter((_, i) => i !== idx));
+    if (ubicandoIdx === idx) setUbicandoIdx(null);
+    else if (ubicandoIdx !== null && ubicandoIdx > idx) setUbicandoIdx(ubicandoIdx - 1);
+  };
+
+  const alternarVendido = (idx: number) => {
+    const actual = items[idx];
+    if (!actual) return;
+    const nuevoEstado = !actual.is_sold;
+    actualizar(idx, { is_sold: nuevoEstado });
+    if (nuevoEstado && actual.mark_x == null && coverUrl) {
+      setUbicandoIdx(idx);
+    } else if (!nuevoEstado && ubicandoIdx === idx) {
+      setUbicandoIdx(null);
+    }
+  };
+
+  const clickEnImagen = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (ubicandoIdx === null || !imgRef.current) return;
+    const rect = imgRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const mx = Math.min(0.98, Math.max(0.02, (e.clientX - rect.left) / rect.width));
+    const my = Math.min(0.98, Math.max(0.02, (e.clientY - rect.top) / rect.height));
+    actualizar(ubicandoIdx, {
+      is_sold: true,
+      mark_x: Number(mx.toFixed(4)),
+      mark_y: Number(my.toFixed(4)),
+      mark_size: items[ubicandoIdx]?.mark_size || tamanoDefault,
+    });
+    setUbicandoIdx(null);
+  };
+
+  const cambiarTamanoMarcas = (nuevo: number) => {
+    setTamanoDefault(nuevo);
+    if (ubicandoIdx !== null && items[ubicandoIdx]) {
+      actualizar(ubicandoIdx, { mark_size: nuevo });
+    } else {
+      onChange(items.map((it) => ({ ...it, mark_size: nuevo })));
+    }
+  };
+
+  return (
+    <fieldset className="rounded-xl border border-humo p-4 space-y-4">
+      <legend className="px-2 text-sm font-medium text-tinta-suave">
+        Tomos individuales del lote / Tachado con X en la imagen
+      </legend>
+
+      {/* Barra superior de acciones y resumen */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn btn-secundario !py-1.5 !px-3 text-xs"
+            onClick={() => {
+              const detectados = detectarTomosDesdeTitulo(tituloProducto, precioLote);
+              onChange(detectados);
+              setUbicandoIdx(null);
+            }}
+          >
+            ✨ Detectar tomos del título
+          </button>
+          <button
+            type="button"
+            className="btn btn-secundario !py-1.5 !px-3 text-xs"
+            onClick={agregarTomo}
+          >
+            + Agregar tomo
+          </button>
+          {items.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-secundario !py-1.5 !px-3 text-xs"
+              onClick={() => onCopiarADescripcion(construirTextoDescripcion(items, precioLote))}
+            >
+              📋 Insertar lista de tomos en descripción
+            </button>
+          )}
+        </div>
+
+        {items.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="rounded-full bg-exito-tenue px-2.5 py-1 font-semibold text-exito">
+              {disponibles.length} disponibles
+            </span>
+            {vendidos.length > 0 && (
+              <span className="rounded-full bg-alerta-tenue px-2.5 py-1 font-semibold text-alerta">
+                {vendidos.length} vendidos
+              </span>
+            )}
+            <span className="text-tinta-suave">
+              Suma disponibles: <b className="text-tinta">{clp(sumaDisponibles)}</b>
+            </span>
+            {sumaDisponibles > 0 && sumaDisponibles !== precioLote && (
+              <button
+                type="button"
+                className="rounded-full border border-morado/40 bg-morado-tenue px-2.5 py-1 text-[11px] font-semibold text-morado-texto hover:opacity-90"
+                onClick={() => onAplicarPrecioLote(sumaDisponibles)}
+              >
+                Usar suma como valor del lote
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {items.length === 0 ? (
+        <p className="rounded-lg bg-nube/60 px-4 py-3 text-xs text-tinta-suave">
+          Aquí puedes desglosar cada tomo de una publicación (número, precio individual, estado o detalles) y marcar los vendidos con una <b>X roja</b> directamente sobre la imagen. Al guardar, la imagen marcada se actualiza tanto en la tienda como en Facebook.
+        </p>
+      ) : (
+        <div className="grid gap-5 lg:grid-cols-[17rem_1fr]">
+          {/* Vista previa interactiva de la portada limpia */}
+          <div className="space-y-2">
+            {coverUrl ? (
+              <>
+                <div
+                  ref={imgRef}
+                  onClick={clickEnImagen}
+                  className={`relative overflow-hidden rounded-xl border-2 bg-papel select-none ${
+                    ubicandoIdx !== null
+                      ? "cursor-crosshair border-alerta ring-2 ring-alerta/30"
+                      : "border-humo"
+                  }`}
+                >
+                  <img
+                    src={coverUrl}
+                    alt="Portada limpia para ubicar X"
+                    className="block w-full h-auto"
+                    draggable={false}
+                  />
+                  <svg
+                    className="pointer-events-none absolute inset-0 h-full w-full"
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                  >
+                    {items.map((it, idx) => {
+                      if (!it.is_sold || it.mark_x == null || it.mark_y == null) return null;
+                      const cx = it.mark_x * 100;
+                      const cy = it.mark_y * 100;
+                      const half = Math.max(3, (it.mark_size || 0.14) * 50);
+                      return (
+                        <g key={`${it.volume_label}-${idx}`}>
+                          <line
+                            x1={cx - half}
+                            y1={cy - half}
+                            x2={cx + half}
+                            y2={cy + half}
+                            stroke="rgba(0,0,0,0.8)"
+                            strokeWidth="3.6"
+                            strokeLinecap="round"
+                          />
+                          <line
+                            x1={cx - half}
+                            y1={cy + half}
+                            x2={cx + half}
+                            y2={cy - half}
+                            stroke="rgba(0,0,0,0.8)"
+                            strokeWidth="3.6"
+                            strokeLinecap="round"
+                          />
+                          <line
+                            x1={cx - half}
+                            y1={cy - half}
+                            x2={cx + half}
+                            y2={cy + half}
+                            stroke="#e11d48"
+                            strokeWidth="2.3"
+                            strokeLinecap="round"
+                          />
+                          <line
+                            x1={cx - half}
+                            y1={cy + half}
+                            x2={cx + half}
+                            y2={cy - half}
+                            stroke="#e11d48"
+                            strokeWidth="2.3"
+                            strokeLinecap="round"
+                          />
+                        </g>
+                      );
+                    })}
+                  </svg>
+                  {/* Etiquetas flotantes sobre cada X */}
+                  {items.map((it, idx) => {
+                    if (!it.is_sold || it.mark_x == null || it.mark_y == null) return null;
+                    return (
+                      <span
+                        key={`lbl-${idx}`}
+                        style={{ left: `${it.mark_x * 100}%`, top: `${it.mark_y * 100}%` }}
+                        className="pointer-events-none absolute -translate-x-1/2 translate-y-4 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-bold text-white whitespace-nowrap"
+                      >
+                        {it.volume_label}
+                      </span>
+                    );
+                  })}
+                </div>
+
+                {ubicandoIdx !== null && items[ubicandoIdx] ? (
+                  <p className="rounded-lg bg-alerta-tenue px-2.5 py-1.5 text-xs font-semibold text-alerta">
+                    Haz clic sobre «{items[ubicandoIdx].volume_label}» en la foto para ubicar la X.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-tinta-suave">
+                    Se muestra la portada limpia original. Marca un tomo como <b>Vendido</b> y haz clic sobre él para tacharlo con una <b>X</b>.
+                  </p>
+                )}
+
+                <label className="block space-y-1 text-[11px] text-tinta-suave">
+                  <span>Tamaño de la X: {Math.round(tamanoDefault * 100)}%</span>
+                  <input
+                    type="range"
+                    min={0.06}
+                    max={0.35}
+                    step={0.01}
+                    value={tamanoDefault}
+                    onChange={(e) => cambiarTamanoMarcas(Number(e.target.value))}
+                    className="w-full accent-alerta"
+                  />
+                </label>
+              </>
+            ) : (
+              <div className="rounded-xl border border-dashed border-humo bg-papel p-6 text-center text-xs text-tinta-suave">
+                Sube una portada para poder ubicar las X sobre los tomos vendidos.
+              </div>
+            )}
+          </div>
+
+          {/* Lista editable de tomos */}
+          <div className="space-y-2.5">
+            {items.map((it, idx) => (
+              <div
+                key={`tomo-${idx}`}
+                className={`rounded-xl border p-3 space-y-2 transition-colors ${
+                  ubicandoIdx === idx
+                    ? "border-alerta bg-alerta-tenue/40"
+                    : it.is_sold
+                      ? "border-alerta/40 bg-alerta-tenue/20"
+                      : "border-humo bg-superficie"
+                }`}
+              >
+                <div className="grid gap-2 sm:grid-cols-[1fr_7.5rem_9.5rem]">
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                      N° / Tomo
+                    </label>
+                    <input
+                      className="campo !py-1.5 !text-xs"
+                      maxLength={80}
+                      value={it.volume_label}
+                      onChange={(e) => actualizar(idx, { volume_label: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                      Precio (CLP)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step={100}
+                      className="campo !py-1.5 !text-xs"
+                      value={it.unit_price}
+                      onChange={(e) =>
+                        actualizar(idx, { unit_price: Math.max(0, Number(e.target.value) || 0) })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                      Estado
+                    </label>
+                    <select
+                      className="campo !py-1.5 !text-xs"
+                      value={it.condition}
+                      onChange={(e) => actualizar(idx, { condition: e.target.value })}
+                    >
+                      {ESTADOS_TOMO.map((est) => (
+                        <option key={est} value={est}>
+                          {est}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    className="campo !py-1.5 !text-xs flex-1 min-w-44"
+                    maxLength={300}
+                    placeholder="Detalles opcionales (ej. esquina doblada, sobrecubierta con roce)…"
+                    value={it.details ?? ""}
+                    onChange={(e) => actualizar(idx, { details: e.target.value || null })}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => alternarVendido(idx)}
+                    className={`rounded-full px-3 py-1.5 text-xs font-bold transition-colors ${
+                      it.is_sold
+                        ? "bg-alerta text-white hover:opacity-90"
+                        : "bg-exito-tenue text-exito hover:opacity-90"
+                    }`}
+                  >
+                    {it.is_sold ? "✕ Vendido" : "Disponible"}
+                  </button>
+                  {it.is_sold && coverUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setUbicandoIdx(ubicandoIdx === idx ? null : idx)}
+                      className="btn btn-secundario !py-1 !px-2.5 text-xs"
+                    >
+                      {ubicandoIdx === idx
+                        ? "Cancelar clic"
+                        : it.mark_x != null
+                          ? "📍 Mover X"
+                          : "📍 Ubicar X"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => eliminarTomo(idx)}
+                    title="Eliminar este tomo"
+                    className="rounded-lg bg-nube-hondo px-2 py-1 text-xs font-bold text-tinta-suave hover:bg-alerta-tenue hover:text-alerta"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </fieldset>
+  );
+}

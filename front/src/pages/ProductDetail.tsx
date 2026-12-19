@@ -21,6 +21,14 @@ interface Product {
   price: number;
   cover_url: string | null;
   extra_images?: string[];
+  lot_items?: {
+    id?: number;
+    volume_label: string;
+    unit_price: number;
+    condition: string;
+    details?: string | null;
+    is_sold: boolean;
+  }[];
   category: { name: string } | null;
   inventory_quantity: number;
   inventory_reserved: number;
@@ -234,6 +242,45 @@ export default function ProductDetail() {
             {producto.isbn && <Dato termino="ISBN" valor={producto.isbn} />}
             <Dato termino="SKU" valor={producto.sku} />
           </dl>
+
+          {producto.lot_items && producto.lot_items.length > 0 && (
+            <div className="panel-papel mt-6 p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-lg font-extrabold">Tomos incluidos en esta publicación</h2>
+                <span className="text-xs font-semibold text-tinta-suave">
+                  {producto.lot_items.filter((t) => !t.is_sold).length} de {producto.lot_items.length} disponibles
+                </span>
+              </div>
+              <ul className="divide-y divide-humo text-sm">
+                {producto.lot_items.map((t, idx) => (
+                  <li key={`${t.volume_label}-${t.id ?? idx}`} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                    <div className="min-w-0">
+                      <p className={`font-semibold ${t.is_sold ? "line-through text-tinta-suave" : "text-tinta"}`}>
+                        {t.volume_label}
+                      </p>
+                      <p className="text-xs text-tinta-suave">
+                        {t.details?.trim() ? `${t.condition}: ${t.details.trim()}` : t.condition}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      {Number(t.unit_price) > 0 && (
+                        <span className={`font-semibold ${t.is_sold ? "line-through text-tinta-suave" : "text-morado-texto"}`}>
+                          {clp(Number(t.unit_price))}
+                        </span>
+                      )}
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${
+                          t.is_sold ? "bg-alerta-tenue text-alerta" : "bg-exito-tenue text-exito"
+                        }`}
+                      >
+                        {t.is_sold ? "Vendido" : "Disponible"}
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {producto.description && (
             <div className="mt-8">

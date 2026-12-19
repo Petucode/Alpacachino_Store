@@ -28,6 +28,22 @@ class CategoryUpdate(BaseModel):
     is_active: Optional[bool] = None
 
 
+class LotItemIn(BaseModel):
+    volume_label: str = Field(min_length=1, max_length=80)
+    unit_price: Decimal = Field(default=Decimal("0"), ge=0)
+    condition: str = Field(default="Buen estado", max_length=40)
+    details: Optional[str] = Field(default=None, max_length=300)
+    is_sold: bool = False
+    mark_x: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    mark_y: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    mark_size: float = Field(default=0.14, ge=0.04, le=0.45)
+
+
+class LotItemOut(LotItemIn):
+    id: Optional[int] = None
+    position: int = 0
+
+
 class ProductCreate(BaseModel):
     sku: str = Field(min_length=1, max_length=40)
     title: str = Field(min_length=1, max_length=200)
@@ -40,6 +56,7 @@ class ProductCreate(BaseModel):
     category_id: Optional[uuid.UUID] = None
     stock: int = Field(default=0, ge=0)
     extra_images: list[str] = Field(default_factory=list)
+    lot_items: list[LotItemIn] = Field(default_factory=list)
     publish_facebook: bool = False
 
 
@@ -54,6 +71,8 @@ class ProductUpdate(BaseModel):
     category_id: Optional[uuid.UUID] = None
     is_active: Optional[bool] = None
     extra_images: Optional[list[str]] = None
+    lot_items: Optional[list[LotItemIn]] = None
+    render_sold_marks: bool = True
     sync_facebook: bool = True
 
 
@@ -67,6 +86,7 @@ class ProductOut(BaseModel):
     description: Optional[str]
     price: Decimal
     cover_url: Optional[str]
+    original_cover_url: Optional[str] = None
     category_id: Optional[uuid.UUID]
     category: Optional[CategoryOut]
     inventory_quantity: int = 0
@@ -74,6 +94,7 @@ class ProductOut(BaseModel):
     rating_avg: Optional[float] = None
     reviews_count: int = 0
     extra_images: list[str] = Field(default_factory=list)
+    lot_items: list[LotItemOut] = Field(default_factory=list)
     channels: dict[str, dict] = Field(default_factory=dict)
     is_active: bool
     created_at: datetime

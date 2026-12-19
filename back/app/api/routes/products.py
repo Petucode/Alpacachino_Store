@@ -19,6 +19,7 @@ from app.schemas.product import (
     CategoryCreate,
     CategoryOut,
     CategoryUpdate,
+    LotItemIn,
     ProductCreate,
     ProductOut,
     ProductPage,
@@ -109,12 +110,233 @@ def _replace_gallery(db: Session, product_id: uuid.UUID, urls: list[str], cover_
     return clean
 
 
+_LOT_ITEMS_DDL = """
+CREATE TABLE IF NOT EXISTS product_lot_items (
+    id serial PRIMARY KEY,
+    product_id uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    volume_label text NOT NULL,
+    unit_price numeric(12,2) NOT NULL DEFAULT 0,
+    condition text NOT NULL DEFAULT 'Buen estado',
+    details text,
+    is_sold boolean NOT NULL DEFAULT false,
+    mark_x double precision,
+    mark_y double precision,
+    mark_size double precision NOT NULL DEFAULT 0.14,
+    position integer NOT NULL DEFAULT 0,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ix_product_lot_items_pid ON product_lot_items(product_id, position);
+CREATE TABLE IF NOT EXISTS product_cover_originals (
+    product_id uuid PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+    original_cover_url text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+"""
+_lot_ddl_done = False
+
+
+def ensure_lot_items_table(db: Session) -> None:
+    global _lot_ddl_done
+    if _lot_ddl_done:
+        return
+    db.execute(text(_LOT_ITEMS_DDL))
+    db.execute(text("ALTER TABLE product_lot_items ENABLE ROW LEVEL SECURITY"))
+    db.execute(text("ALTER TABLE product_cover_originals ENABLE ROW LEVEL SECURITY"))
+    db.commit()
+    _lot_ddl_done = True
+
+
+def _lot_items_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[dict]]:
+    if not product_ids:
+        return {}
+    ensure_lot_items_table(db)
+    rows = db.execute(
+        text(
+            "SELECT id, product_id, volume_label, unit_price, condition, details, "
+            "       is_sold, mark_x, mark_y, mark_size, position "
+            "FROM product_lot_items "
+            "WHERE product_id = ANY(:pids) ORDER BY position ASC, id ASC"
+        ),
+        {"pids": product_ids},
+    ).all()
+    out: dict[uuid.UUID, list[dict]] = {}
+    for r in rows:
+        pid = r[1] if isinstance(r[1], uuid.UUID) else uuid.UUID(str(r[1]))
+        out.setdefault(pid, []).append(
+            {
+                "id": int(r[0]),
+                "volume_label": r[2],
+                "unit_price": float(r[3] or 0),
+                "condition": r[4] or "Buen estado",
+                "details": r[5],
+                "is_sold": bool(r[6]),
+                "mark_x": float(r[7]) if r[7] is not None else None,
+                "mark_y": float(r[8]) if r[8] is not None else None,
+                "mark_size": float(r[9]) if r[9] is not None else 0.14,
+                "position": int(r[10] or 0),
+            }
+        )
+    return out
+
+
+def _originals_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
+    if not product_ids:
+        return {}
+    ensure_lot_items_table(db)
+    rows = db.execute(
+        text("SELECT product_id, original_cover_url FROM product_cover_originals WHERE product_id = ANY(:pids)"),
+        {"pids": product_ids},
+    ).all()
+    out: dict[uuid.UUID, str] = {}
+    for pid_raw, url in rows:
+        pid = pid_raw if isinstance(pid_raw, uuid.UUID) else uuid.UUID(str(pid_raw))
+        out[pid] = url
+    return out
+
+
+def _save_original_cover(db: Session, product_id: uuid.UUID, url: str | None) -> None:
+    if not url or "-marked-" in url:
+        return
+    ensure_lot_items_table(db)
+    db.execute(
+        text(
+            "INSERT INTO product_cover_originals (product_id, original_cover_url, updated_at) "
+            "VALUES (:pid, :url, now()) "
+            "ON CONFLICT (product_id) DO UPDATE SET original_cover_url = EXCLUDED.original_cover_url, updated_at = now()"
+        ),
+        {"pid": product_id, "url": url},
+    )
+
+
+def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn]) -> list[dict]:
+    ensure_lot_items_table(db)
+    db.execute(text("DELETE FROM product_lot_items WHERE product_id = :pid"), {"pid": product_id})
+    saved: list[dict] = []
+    for pos, it in enumerate(items):
+        label = (it.volume_label or "").strip()
+        if not label:
+            continue
+        cond = (it.condition or "Buen estado").strip()[:40]
+        details = (it.details or "").strip() or None
+        mark_x = float(it.mark_x) if it.mark_x is not None else None
+        mark_y = float(it.mark_y) if it.mark_y is not None else None
+        mark_size = float(it.mark_size or 0.14)
+        row = db.execute(
+            text(
+                "INSERT INTO product_lot_items "
+                "(product_id, volume_label, unit_price, condition, details, is_sold, mark_x, mark_y, mark_size, position, updated_at) "
+                "VALUES (:pid, :label, :price, :cond, :details, :sold, :mx, :my, :ms, :pos, now()) "
+                "RETURNING id"
+            ),
+            {
+                "pid": product_id,
+                "label": label[:80],
+                "price": it.unit_price,
+                "cond": cond,
+                "details": details,
+                "sold": bool(it.is_sold),
+                "mx": mark_x,
+                "my": mark_y,
+                "ms": mark_size,
+                "pos": pos,
+            },
+        ).first()
+        saved.append(
+            {
+                "id": int(row[0]) if row else None,
+                "volume_label": label[:80],
+                "unit_price": float(it.unit_price or 0),
+                "condition": cond,
+                "details": details,
+                "is_sold": bool(it.is_sold),
+                "mark_x": mark_x,
+                "mark_y": mark_y,
+                "mark_size": mark_size,
+                "position": pos,
+            }
+        )
+    return saved
+
+
+def _render_marked_cover(original_url: str, sku: str, sold_items: list[dict]) -> str | None:
+    """Estampa una X roja nítida sobre la portada limpia para cada tomo vendido con coordenadas."""
+    if not original_url or not sold_items:
+        return None
+    if not settings.SUPABASE_URL or not settings.SUPABASE_SECRET_KEY:
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageOps
+
+        dl = httpx.get(original_url, timeout=15)
+        if dl.status_code != 200:
+            logger.warning("No se pudo descargar portada original para %s (%s)", sku, dl.status_code)
+            return None
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(dl.content))).convert("RGBA")
+        w, h = img.size
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        for it in sold_items:
+            mx = it.get("mark_x")
+            my = it.get("mark_y")
+            if mx is None or my is None:
+                continue
+            cx = float(mx) * w
+            cy = float(my) * h
+            ms = float(it.get("mark_size") or 0.14)
+            r = max(12.0, min(w, h) * ms * 0.5)
+            x1, y1 = cx - r, cy - r
+            x2, y2 = cx + r, cy + r
+
+            stroke_bg = max(7, int(r * 0.34))
+            stroke_fg = max(4, int(r * 0.22))
+            rb = stroke_bg / 2.0
+            rf = stroke_fg / 2.0
+
+            # Sombra / borde oscuro para contraste sobre cualquier portada
+            bg_col = (0, 0, 0, 200)
+            draw.line((x1, y1, x2, y2), fill=bg_col, width=stroke_bg)
+            draw.line((x1, y2, x2, y1), fill=bg_col, width=stroke_bg)
+            for px, py in ((x1, y1), (x2, y2), (x1, y2), (x2, y1)):
+                draw.ellipse((px - rb, py - rb, px + rb, py + rb), fill=bg_col)
+
+            # X roja brillante
+            fg_col = (225, 29, 72, 245)
+            draw.line((x1, y1, x2, y2), fill=fg_col, width=stroke_fg)
+            draw.line((x1, y2, x2, y1), fill=fg_col, width=stroke_fg)
+            for px, py in ((x1, y1), (x2, y2), (x1, y2), (x2, y1)):
+                draw.ellipse((px - rf, py - rf, px + rf, py + rf), fill=fg_col)
+
+        composed = Image.alpha_composite(img, overlay).convert("RGB")
+        buf = io.BytesIO()
+        composed.save(buf, format="WEBP", quality=88)
+
+        bucket = settings.SUPABASE_STORAGE_BUCKET
+        key = f"{sku}-marked-{uuid.uuid4().hex[:8]}.webp"
+        put_url = f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/{bucket}/{key}"
+        resp = httpx.post(
+            put_url,
+            content=buf.getvalue(),
+            headers={**_supabase_auth_headers(), "Content-Type": "image/webp", "x-upsert": "true"},
+            timeout=25,
+        )
+        if resp.status_code not in (200, 201):
+            logger.warning("No se pudo subir portada marcada %s (%s): %s", sku, resp.status_code, resp.text[:180])
+            return None
+        return f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/public/{bucket}/{key}"
+    except Exception:
+        logger.exception("Error renderizando X sobre portada de %s", sku)
+        return None
+
+
 def _product_out(
     p: Product,
     rating_avg: float | None = None,
     reviews_count: int = 0,
     extra_images: list[str] | None = None,
     channels: dict[str, dict] | None = None,
+    lot_items: list[dict] | None = None,
+    original_cover_url: str | None = None,
 ) -> ProductOut:
     inv = p.inventory
     return ProductOut(
@@ -127,6 +349,7 @@ def _product_out(
         description=p.description,
         price=p.price,
         cover_url=p.cover_url,
+        original_cover_url=original_cover_url or (p.cover_url if p.cover_url and "-marked-" not in p.cover_url else None),
         category_id=p.category_id,
         category=p.category,
         inventory_quantity=inv.quantity if inv else 0,
@@ -134,6 +357,7 @@ def _product_out(
         rating_avg=rating_avg,
         reviews_count=reviews_count,
         extra_images=extra_images or [],
+        lot_items=lot_items or [],
         channels=channels or {},
         is_active=p.is_active,
         created_at=p.created_at,
@@ -358,6 +582,8 @@ def list_products_admin(
     )
     ratings = _ratings_for(db, [p.id for p in items])
     gallery_map = _gallery_map_for(db, [p.id for p in items])
+    lot_map = _lot_items_map_for(db, [p.id for p in items])
+    orig_map = _originals_map_for(db, [p.id for p in items])
     chan_rows = _load_channel_rows(db, [p.sku for p in items])
 
     out_items = []
@@ -373,6 +599,8 @@ def list_products_admin(
                 *ratings.get(p.id, (None, 0)),
                 extra_images=gallery_map.get(p.id, []),
                 channels=ch_dict,
+                lot_items=lot_map.get(p.id, []),
+                original_cover_url=orig_map.get(p.id),
             )
         )
 
@@ -458,7 +686,9 @@ def get_product(sku_or_id: str, db: Session = Depends(get_db)):
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
     extra = _gallery_map_for(db, [product.id]).get(product.id, [])
-    return _product_out(product, *rating, extra_images=extra)
+    lot_items = _lot_items_map_for(db, [product.id]).get(product.id, [])
+    orig_url = _originals_map_for(db, [product.id]).get(product.id)
+    return _product_out(product, *rating, extra_images=extra, lot_items=lot_items, original_cover_url=orig_url)
 
 
 # ─── Admin routes ───
@@ -472,12 +702,24 @@ def create_product(
     if db.query(Product).filter(Product.sku == payload.sku).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "El SKU ya existe")
 
-    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "publish_facebook"}))
+    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "lot_items", "publish_facebook"}))
     db.add(product)
     db.flush()
 
     db.add(Inventory(product_id=product.id, quantity=payload.stock))
     extra_clean = _replace_gallery(db, product.id, payload.extra_images, product.cover_url) if payload.extra_images else []
+    saved_lot: list[dict] = []
+    orig_url: str | None = None
+    if product.cover_url:
+        _save_original_cover(db, product.id, product.cover_url)
+        orig_url = product.cover_url
+    if payload.lot_items:
+        saved_lot = _replace_lot_items(db, product.id, payload.lot_items)
+        sold_with_pos = [it for it in saved_lot if it["is_sold"] and it["mark_x"] is not None and it["mark_y"] is not None]
+        if sold_with_pos and orig_url:
+            marked = _render_marked_cover(orig_url, product.sku, sold_with_pos)
+            if marked:
+                product.cover_url = marked
     db.commit()
     db.refresh(product)
 
@@ -493,7 +735,7 @@ def create_product(
         except Exception:  # noqa: BLE001
             db.rollback()
 
-    return _product_out(product, extra_images=extra_clean)
+    return _product_out(product, extra_images=extra_clean, lot_items=saved_lot, original_cover_url=orig_url)
 
 
 @router.patch("/admin/{product_id}", response_model=ProductOut)
@@ -515,6 +757,8 @@ def update_product(
     data = payload.model_dump(exclude_unset=True)
     sync_facebook = data.pop("sync_facebook", True)
     extra_images_in = data.pop("extra_images", None)
+    lot_items_in = data.pop("lot_items", None)
+    render_sold_marks = data.pop("render_sold_marks", True)
     old_title = product.title
     old_price = int(product.price)
     old_cover = product.cover_url
@@ -522,6 +766,9 @@ def update_product(
 
     for key, value in data.items():
         setattr(product, key, value)
+
+    if "cover_url" in data and product.cover_url and product.cover_url != old_cover and "-marked-" not in product.cover_url:
+        _save_original_cover(db, product.id, product.cover_url)
 
     if "price" in data and int(product.price) != old_price:
         if "description" not in data or product.description == old_desc:
@@ -537,11 +784,32 @@ def update_product(
     else:
         new_gallery = _gallery_map_for(db, [product.id]).get(product.id, [])
 
+    lot_items_changed = False
+    orig_url = _originals_map_for(db, [product.id]).get(product.id)
+    if lot_items_in is not None:
+        if not orig_url and old_cover and "-marked-" not in old_cover:
+            _save_original_cover(db, product.id, old_cover)
+            orig_url = old_cover
+        parsed_lot = [LotItemIn(**it) if isinstance(it, dict) else it for it in lot_items_in]
+        saved_lot = _replace_lot_items(db, product.id, parsed_lot)
+        lot_items_changed = True
+        orig_for_render = orig_url or (product.cover_url if product.cover_url and "-marked-" not in product.cover_url else None)
+        sold_with_pos = [it for it in saved_lot if it["is_sold"] and it["mark_x"] is not None and it["mark_y"] is not None]
+        if render_sold_marks and sold_with_pos and orig_for_render:
+            marked = _render_marked_cover(orig_for_render, product.sku, sold_with_pos)
+            if marked:
+                product.cover_url = marked
+        elif not sold_with_pos and orig_url and product.cover_url and "-marked-" in product.cover_url:
+            product.cover_url = orig_url
+    else:
+        saved_lot = _lot_items_map_for(db, [product.id]).get(product.id, [])
+
     db.commit()
     db.refresh(product)
 
+    cover_changed = (old_cover != product.cover_url or gallery_changed)
     if sync_facebook and (
-        gallery_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url"))
+        cover_changed or lot_items_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url"))
     ):
         try:
             from app.api.routes.admin_channels import sync_product_edit_to_facebook
@@ -551,7 +819,7 @@ def update_product(
                 product,
                 old_title,
                 old_price,
-                cover_changed=(old_cover != product.cover_url or gallery_changed),
+                cover_changed=cover_changed,
                 extra_images=new_gallery,
             )
             db.commit()
@@ -559,7 +827,7 @@ def update_product(
             db.rollback()
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
-    return _product_out(product, *rating, extra_images=new_gallery)
+    return _product_out(product, *rating, extra_images=new_gallery, lot_items=saved_lot, original_cover_url=orig_url)
 
 
 @router.delete("/admin/{product_id}", status_code=204)
@@ -666,7 +934,16 @@ async def upload_cover(
             f"Supabase Storage respondió {response.status_code}: {response.text[:200]}",
         )
 
-    product.cover_url = f"{settings.SUPABASE_URL}/storage/v1/object/public/{bucket}/{path}"
+    new_clean_url = f"{settings.SUPABASE_URL}/storage/v1/object/public/{bucket}/{path}"
+    _save_original_cover(db, product.id, new_clean_url)
+    lot_items = _lot_items_map_for(db, [product.id]).get(product.id, [])
+    sold_with_pos = [it for it in lot_items if it["is_sold"] and it["mark_x"] is not None and it["mark_y"] is not None]
+    final_cover_url = new_clean_url
+    if sold_with_pos:
+        marked = _render_marked_cover(new_clean_url, product.sku, sold_with_pos)
+        if marked:
+            final_cover_url = marked
+    product.cover_url = final_cover_url
     db.commit()
     db.refresh(product)
 
@@ -682,7 +959,8 @@ async def upload_cover(
         db.rollback()
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
-    return _product_out(product, *rating)
+    extra = _gallery_map_for(db, [product.id]).get(product.id, [])
+    return _product_out(product, *rating, extra_images=extra, lot_items=lot_items, original_cover_url=new_clean_url)
 
 
 @router.post("/admin/categories", response_model=CategoryOut, status_code=201)
