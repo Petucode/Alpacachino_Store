@@ -720,11 +720,13 @@ function FormularioProducto({
 
       <EditorTomosLote
         tituloProducto={b.title}
+        editorialProducto={b.publisher}
         precioLote={Number(b.price) || 0}
         coverUrl={vistaPrevia ?? producto?.original_cover_url ?? (b.cover_url || null)}
         items={lotItems}
         onChange={setLotItems}
         onAplicarPrecioLote={(nuevoPrecio) => setB((prev) => ({ ...prev, price: String(Math.round(nuevoPrecio)) }))}
+        onAplicarEditorialLote={(nuevaEd) => setB((prev) => ({ ...prev, publisher: nuevaEd }))}
         onCopiarADescripcion={(texto) => {
           setB((prev) => {
             const actual = prev.description.trim();

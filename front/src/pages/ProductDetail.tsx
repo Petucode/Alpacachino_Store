@@ -24,6 +24,7 @@ interface Product {
   lot_items?: {
     id?: number;
     volume_label: string;
+    publisher?: string | null;
     unit_price: number;
     condition: string;
     details?: string | null;
@@ -255,9 +256,16 @@ export default function ProductDetail() {
                 {producto.lot_items.map((t, idx) => (
                   <li key={`${t.volume_label}-${t.id ?? idx}`} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
                     <div className="min-w-0">
-                      <p className={`font-semibold ${t.is_sold ? "line-through text-tinta-suave" : "text-tinta"}`}>
-                        {t.volume_label}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className={`font-semibold ${t.is_sold ? "line-through text-tinta-suave" : "text-tinta"}`}>
+                          {t.volume_label}
+                        </p>
+                        {t.publisher?.trim() && (
+                          <span className="rounded bg-nube-hondo px-1.5 py-0.5 text-[10px] font-semibold text-tinta-suave">
+                            {t.publisher.trim()}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-tinta-suave">
                         {t.details?.trim() ? `${t.condition}: ${t.details.trim()}` : t.condition}
                       </p>

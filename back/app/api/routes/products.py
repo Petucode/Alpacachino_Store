@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS product_lot_items (
     unit_price numeric(12,2) NOT NULL DEFAULT 0,
     condition text NOT NULL DEFAULT 'Buen estado',
     details text,
+    publisher text,
     is_sold boolean NOT NULL DEFAULT false,
     mark_x double precision,
     mark_y double precision,
@@ -140,6 +141,7 @@ def ensure_lot_items_table(db: Session) -> None:
     if _lot_ddl_done:
         return
     db.execute(text(_LOT_ITEMS_DDL))
+    db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS publisher text"))
     db.execute(text("ALTER TABLE product_lot_items ENABLE ROW LEVEL SECURITY"))
     db.execute(text("ALTER TABLE product_cover_originals ENABLE ROW LEVEL SECURITY"))
     db.commit()
@@ -153,7 +155,7 @@ def _lot_items_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.U
     rows = db.execute(
         text(
             "SELECT id, product_id, volume_label, unit_price, condition, details, "
-            "       is_sold, mark_x, mark_y, mark_size, position "
+            "       is_sold, mark_x, mark_y, mark_size, position, publisher "
             "FROM product_lot_items "
             "WHERE product_id = ANY(:pids) ORDER BY position ASC, id ASC"
         ),
@@ -174,6 +176,7 @@ def _lot_items_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.U
                 "mark_y": float(r[8]) if r[8] is not None else None,
                 "mark_size": float(r[9]) if r[9] is not None else 0.14,
                 "position": int(r[10] or 0),
+                "publisher": r[11],
             }
         )
     return out
@@ -208,6 +211,28 @@ def _save_original_cover(db: Session, product_id: uuid.UUID, url: str | None) ->
     )
 
 
+def _combine_lot_publishers(items: list[dict]) -> str | None:
+    """Combina las editoriales únicas de los tomos disponibles (o de todos si todos se vendieron)."""
+    pool = [it for it in items if not it.get("is_sold")] or items
+    seen: set[str] = set()
+    pubs: list[str] = []
+    for it in pool:
+        raw = str(it.get("publisher") or "").strip()
+        if not raw:
+            continue
+        key = raw.lower()
+        if key not in seen:
+            seen.add(key)
+            pubs.append(raw)
+    if not pubs:
+        return None
+    if len(pubs) == 1:
+        return pubs[0][:120]
+    if len(pubs) == 2:
+        return f"{pubs[0]} y {pubs[1]}"[:120]
+    return f"{', '.join(pubs[:-1])} y {pubs[-1]}"[:120]
+
+
 def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn]) -> list[dict]:
     ensure_lot_items_table(db)
     db.execute(text("DELETE FROM product_lot_items WHERE product_id = :pid"), {"pid": product_id})
@@ -216,6 +241,7 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
         label = (it.volume_label or "").strip()
         if not label:
             continue
+        pub = (it.publisher or "").strip()[:120] or None
         cond = (it.condition or "Buen estado").strip()[:40]
         details = (it.details or "").strip() or None
         mark_x = float(it.mark_x) if it.mark_x is not None else None
@@ -224,13 +250,14 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
         row = db.execute(
             text(
                 "INSERT INTO product_lot_items "
-                "(product_id, volume_label, unit_price, condition, details, is_sold, mark_x, mark_y, mark_size, position, updated_at) "
-                "VALUES (:pid, :label, :price, :cond, :details, :sold, :mx, :my, :ms, :pos, now()) "
+                "(product_id, volume_label, publisher, unit_price, condition, details, is_sold, mark_x, mark_y, mark_size, position, updated_at) "
+                "VALUES (:pid, :label, :pub, :price, :cond, :details, :sold, :mx, :my, :ms, :pos, now()) "
                 "RETURNING id"
             ),
             {
                 "pid": product_id,
                 "label": label[:80],
+                "pub": pub,
                 "price": it.unit_price,
                 "cond": cond,
                 "details": details,
@@ -245,6 +272,7 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
             {
                 "id": int(row[0]) if row else None,
                 "volume_label": label[:80],
+                "publisher": pub,
                 "unit_price": float(it.unit_price or 0),
                 "condition": cond,
                 "details": details,
@@ -718,6 +746,9 @@ def create_product(
         orig_url = product.cover_url
     if payload.lot_items:
         saved_lot = _replace_lot_items(db, product.id, payload.lot_items)
+        combined_pub = _combine_lot_publishers(saved_lot)
+        if combined_pub and len({(it.get("publisher") or "").strip().lower() for it in saved_lot if (it.get("publisher") or "").strip()}) >= 2:
+            product.publisher = combined_pub
         sold_with_pos = [it for it in saved_lot if it["is_sold"] and it["mark_x"] is not None and it["mark_y"] is not None]
         if sold_with_pos and orig_url:
             marked = _render_marked_cover(orig_url, product.sku, sold_with_pos)
@@ -809,6 +840,9 @@ def update_product(
         parsed_lot = [LotItemIn(**it) if isinstance(it, dict) else it for it in lot_items_in]
         saved_lot = _replace_lot_items(db, product.id, parsed_lot)
         lot_items_changed = True
+        combined_pub = _combine_lot_publishers(saved_lot)
+        if combined_pub and len({(it.get("publisher") or "").strip().lower() for it in saved_lot if (it.get("publisher") or "").strip()}) >= 2:
+            product.publisher = combined_pub
         orig_for_render = orig_url or (product.cover_url if product.cover_url and "-marked-" not in product.cover_url else None)
         sold_with_pos = [it for it in saved_lot if it["is_sold"] and it["mark_x"] is not None and it["mark_y"] is not None]
         if render_sold_marks and sold_with_pos and orig_for_render:

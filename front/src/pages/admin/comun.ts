@@ -47,6 +47,7 @@ export interface ResumenProductosAdmin {
 export interface TomoLote {
   id?: number;
   volume_label: string;
+  publisher?: string | null;
   unit_price: number;
   condition: string;
   details: string | null;

@@ -4,51 +4,155 @@ import type { TomoLote } from "./comun";
 
 const ESTADOS_TOMO = ["Nuevo", "Como nuevo", "Buen estado", "Con detalles"];
 
+const EDITORIALES_SUGERIDAS = [
+  "Ivrea Arg",
+  "Ivrea Esp",
+  "Panini Mex",
+  "Panini Arg",
+  "Panini Esp",
+  "Norma",
+  "Planeta",
+  "ECC",
+  "Milky Way",
+  "Ovni Press",
+  "VIZ Media",
+  "Unlimited",
+  "Seven Seas",
+  "Glenat",
+  "Kamite",
+  "Salvat",
+  "DeBolsillo",
+];
+
 function sugerirPrecioUnitario(total: number, cantidad: number): number {
   if (!Number.isFinite(total) || total <= 0 || cantidad <= 0) return 0;
   return Math.max(500, Math.round(total / cantidad / 500) * 500);
 }
 
-function detectarTomosDesdeTitulo(titulo: string, precioLote: number): TomoLote[] {
-  const labels: string[] = [];
-  const t = titulo || "";
+function editorialesUnicas(items: TomoLote[]): string[] {
+  const pool = items.filter((i) => !i.is_sold);
+  const src = pool.length > 0 ? pool : items;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const it of src) {
+    const raw = (it.publisher ?? "").trim();
+    if (!raw) continue;
+    const key = raw.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(raw);
+    }
+  }
+  return out;
+}
 
-  // 1. Rangos "Tomos 1 al 10" / "Tomos 1 a 5"
-  const mRango = t.match(/\b(?:tomos?|vols?\.?|vol[uú]menes?)\s*(\d{1,3})\s+(?:al|a|hasta)\s+(\d{1,3})\b/i);
+function combinarEditoriales(items: TomoLote[]): string {
+  const pubs = editorialesUnicas(items);
+  if (pubs.length === 0) return "";
+  if (pubs.length === 1) return pubs[0];
+  if (pubs.length === 2) return `${pubs[0]} y ${pubs[1]}`;
+  return `${pubs.slice(0, -1).join(", ")} y ${pubs[pubs.length - 1]}`;
+}
+
+function extraerNumerosDeSegmento(seg: string): { pref: string; nums: string[] } | null {
+  const pref = /\bvols?\.?\b/i.test(seg) ? "Vol" : "Tomo";
+  const mRango = seg.match(/(\d{1,3})\s+(?:al|a|hasta)\s+(\d{1,3})/i);
   if (mRango) {
     const a = Number(mRango[1]);
     const b = Number(mRango[2]);
     if (a > 0 && b >= a && b - a <= 40) {
-      for (let i = a; i <= b; i++) labels.push(`Tomo ${i}`);
+      const nums: string[] = [];
+      for (let i = a; i <= b; i++) nums.push(String(i));
+      return { pref, nums };
+    }
+  }
+  const nums = Array.from(new Set(seg.match(/\d{1,3}/g) ?? [])).filter((n) => Number(n) > 0 && Number(n) < 300).slice(0, 40);
+  if (nums.length > 0) return { pref, nums };
+  return null;
+}
+
+function normalizarNombreEditorial(raw: string): string {
+  const low = raw.trim().toLowerCase();
+  const match = EDITORIALES_SUGERIDAS.find((e) => e.toLowerCase() === low);
+  if (match) return match;
+  if (low === "ivrea") return "Ivrea Arg";
+  if (low === "viz") return "VIZ Media";
+  if (low === "ovni") return "Ovni Press";
+  if (low === "panini") return "Panini";
+  return raw.trim();
+}
+
+function detectarTomosDesdeTitulo(titulo: string, precioLote: number, editorialProducto: string): TomoLote[] {
+  const t = titulo || "";
+  const defaultPub = (editorialProducto || "").trim() || null;
+  const detectados: { label: string; publisher: string | null }[] = [];
+
+  // 1. Patrón "1 al 17 (Norma) y 18 al 20 (Panini Mex)"
+  const pubParenRx = /((?:tomos?|vols?\.?\s*)?\d{1,3}(?:\s*(?:al|a|hasta|-|,|y)\s*\d{1,3})*)\s*\(([^)]{2,30})\)/gi;
+  for (const m of t.matchAll(pubParenRx)) {
+    const parsed = extraerNumerosDeSegmento(m[1]);
+    const pub = normalizarNombreEditorial(m[2]);
+    if (parsed && pub) {
+      for (const n of parsed.nums) {
+        detectados.push({ label: `${parsed.pref} ${n}`, publisher: pub });
+      }
     }
   }
 
-  // 2. Listas separadas por guiones o comas: "Tomos 1-2-3-4" o "Tomos 1, 2, 5"
-  if (labels.length === 0) {
+  // 2. Patrón "Ivrea Tomos 15-16 y VIZ Vol 1" / "ECC Tomos 1-2-3-5 e Ivrea Tomo 11"
+  if (detectados.length === 0) {
+    const pubBeforeRx =
+      /\b(Ivrea(?:\s+(?:Arg|Esp))?|Panini(?:\s+(?:Mex|Arg|Esp))?|Norma|Planeta(?:\s+C[oó]mic)?|ECC|Milky\s+Way|Ovni\s+Press|VIZ(?:\s+Media)?|Unlimited|Seven\s+Seas|Glenat|Kamite|Salvat|DeBolsillo)\s+(?:tomos?|vols?\.?|n[uú]meros?)\s*(\d{1,3}(?:\s*(?:al|a|hasta|-|,)\s*\d{1,3})*)/gi;
+    for (const m of t.matchAll(pubBeforeRx)) {
+      const pub = normalizarNombreEditorial(m[1]);
+      const parsed = extraerNumerosDeSegmento(m[2]);
+      if (parsed && pub) {
+        const pref = /\bvols?\.?\b/i.test(m[0]) ? "Vol" : "Tomo";
+        for (const n of parsed.nums) {
+          detectados.push({ label: `${pref} ${n}`, publisher: pub });
+        }
+      }
+    }
+  }
+
+  // 3. Rangos simples: "Tomos 1 al 10"
+  if (detectados.length === 0) {
+    const mRango = t.match(/\b(?:tomos?|vols?\.?|vol[uú]menes?)\s*(\d{1,3})\s+(?:al|a|hasta)\s+(\d{1,3})\b/i);
+    if (mRango) {
+      const a = Number(mRango[1]);
+      const b = Number(mRango[2]);
+      if (a > 0 && b >= a && b - a <= 40) {
+        for (let i = a; i <= b; i++) detectados.push({ label: `Tomo ${i}`, publisher: defaultPub });
+      }
+    }
+  }
+
+  // 4. Lista simple: "Tomos 1-2-3-4" o "Tomos 1, 2, 5"
+  if (detectados.length === 0) {
     const mLista = t.match(/\b(?:tomos?|vols?\.?|n[uú]meros?)\s*([\d]+(?:\s*(?:[-,]|y)\s*\d+)+)\b/i);
     if (mLista) {
       const nums = Array.from(new Set(mLista[1].match(/\d+/g) ?? [])).slice(0, 40);
-      for (const n of nums) labels.push(`Tomo ${n}`);
+      for (const n of nums) detectados.push({ label: `Tomo ${n}`, publisher: defaultPub });
     }
   }
 
-  // 3. Tomo o Vol individual: "Tomo 2" / "Vol 1"
-  if (labels.length === 0) {
+  // 5. Tomo / Vol individual
+  if (detectados.length === 0) {
     const mUno = t.match(/\b(tomo|vol\.?)\s*(\d{1,3})\b/i);
     if (mUno) {
       const pref = mUno[1].toLowerCase().startsWith("vol") ? "Vol" : "Tomo";
-      labels.push(`${pref} ${mUno[2]}`);
+      detectados.push({ label: `${pref} ${mUno[2]}`, publisher: defaultPub });
     }
   }
 
-  // 4. Fallback si no encuentra números: 1 entrada genérica editable
-  if (labels.length === 0) {
-    labels.push("Tomo único");
+  if (detectados.length === 0) {
+    detectados.push({ label: "Tomo único", publisher: defaultPub });
   }
 
-  const unit = sugerirPrecioUnitario(precioLote, labels.length);
-  return labels.map((label, position) => ({
-    volume_label: label,
+  const unit = sugerirPrecioUnitario(precioLote, detectados.length);
+  return detectados.map((d, position) => ({
+    volume_label: d.label,
+    publisher: d.publisher,
     unit_price: unit,
     condition: "Buen estado",
     details: null,
@@ -61,9 +165,13 @@ function detectarTomosDesdeTitulo(titulo: string, precioLote: number): TomoLote[
 }
 
 function construirTextoDescripcion(items: TomoLote[], precioLote: number): string {
+  const pubs = editorialesUnicas(items);
+  const mostrarPubEnCadaLinea = pubs.length >= 2;
   const lineas: string[] = ["Detalle por tomo:"];
   for (const it of items) {
     const nombre = it.volume_label.trim() || "Tomo";
+    const pub = (it.publisher ?? "").trim();
+    const pubStr = pub && (mostrarPubEnCadaLinea || pub) ? ` (${pub})` : "";
     const precio = it.unit_price > 0 ? ` — ${clp(it.unit_price)}` : "";
     const estado = it.is_sold
       ? " (VENDIDO)"
@@ -72,7 +180,10 @@ function construirTextoDescripcion(items: TomoLote[], precioLote: number): strin
         : it.condition && it.condition !== "Buen estado"
           ? ` (${it.condition})`
           : "";
-    lineas.push(`• ${nombre}${precio}${estado}`);
+    lineas.push(`• ${nombre}${pubStr}${precio}${estado}`);
+  }
+  if (pubs.length >= 2) {
+    lineas.push(`Editoriales: ${combinarEditoriales(items)}`);
   }
   const disp = items.filter((i) => !i.is_sold).length;
   if (precioLote > 0 && disp > 1) {
@@ -83,19 +194,23 @@ function construirTextoDescripcion(items: TomoLote[], precioLote: number): strin
 
 export default function EditorTomosLote({
   tituloProducto,
+  editorialProducto,
   precioLote,
   coverUrl,
   items,
   onChange,
   onAplicarPrecioLote,
+  onAplicarEditorialLote,
   onCopiarADescripcion,
 }: {
   tituloProducto: string;
+  editorialProducto: string;
   precioLote: number;
   coverUrl: string | null;
   items: TomoLote[];
   onChange: (next: TomoLote[]) => void;
   onAplicarPrecioLote: (nuevoPrecio: number) => void;
+  onAplicarEditorialLote: (nuevaEditorial: string) => void;
   onCopiarADescripcion: (texto: string) => void;
 }) {
   const [ubicandoIdx, setUbicandoIdx] = useState<number | null>(null);
@@ -105,31 +220,48 @@ export default function EditorTomosLote({
   const disponibles = items.filter((i) => !i.is_sold);
   const vendidos = items.filter((i) => i.is_sold);
   const sumaDisponibles = disponibles.reduce((acc, i) => acc + (Number(i.unit_price) || 0), 0);
+  const pubsUnicas = editorialesUnicas(items);
+  const editorialCombinada = combinarEditoriales(items);
+
+  const aplicarCambios = (next: TomoLote[], syncPubSiMultiple = true) => {
+    onChange(next);
+    if (syncPubSiMultiple) {
+      const pubs = editorialesUnicas(next);
+      if (pubs.length >= 2) {
+        onAplicarEditorialLote(combinarEditoriales(next));
+      }
+    }
+  };
 
   const actualizar = (idx: number, patch: Partial<TomoLote>) => {
-    onChange(items.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
+    const next = items.map((it, i) => (i === idx ? { ...it, ...patch } : it));
+    aplicarCambios(next, "publisher" in patch || "is_sold" in patch);
   };
 
   const agregarTomo = () => {
     const nextNum = items.length + 1;
-    onChange([
-      ...items,
-      {
-        volume_label: `Tomo ${nextNum}`,
-        unit_price: 0,
-        condition: "Buen estado",
-        details: null,
-        is_sold: false,
-        mark_x: null,
-        mark_y: null,
-        mark_size: tamanoDefault,
-        position: items.length,
-      },
-    ]);
+    aplicarCambios(
+      [
+        ...items,
+        {
+          volume_label: `Tomo ${nextNum}`,
+          publisher: (editorialProducto || "").trim() || null,
+          unit_price: 0,
+          condition: "Buen estado",
+          details: null,
+          is_sold: false,
+          mark_x: null,
+          mark_y: null,
+          mark_size: tamanoDefault,
+          position: items.length,
+        },
+      ],
+      false
+    );
   };
 
   const eliminarTomo = (idx: number) => {
-    onChange(items.filter((_, i) => i !== idx));
+    aplicarCambios(items.filter((_, i) => i !== idx), true);
     if (ubicandoIdx === idx) setUbicandoIdx(null);
     else if (ubicandoIdx !== null && ubicandoIdx > idx) setUbicandoIdx(ubicandoIdx - 1);
   };
@@ -173,8 +305,14 @@ export default function EditorTomosLote({
   return (
     <fieldset className="rounded-xl border border-humo p-4 space-y-4">
       <legend className="px-2 text-sm font-medium text-tinta-suave">
-        Tomos individuales del lote / Tachado con X en la imagen
+        Tomos individuales del lote / Editorial por tomo / Tachado con X en la imagen
       </legend>
+
+      <datalist id="editoriales-sugeridas-alpacachino">
+        {EDITORIALES_SUGERIDAS.map((ed) => (
+          <option key={ed} value={ed} />
+        ))}
+      </datalist>
 
       {/* Barra superior de acciones y resumen */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -183,8 +321,8 @@ export default function EditorTomosLote({
             type="button"
             className="btn btn-secundario !py-1.5 !px-3 text-xs"
             onClick={() => {
-              const detectados = detectarTomosDesdeTitulo(tituloProducto, precioLote);
-              onChange(detectados);
+              const detectados = detectarTomosDesdeTitulo(tituloProducto, precioLote, editorialProducto);
+              aplicarCambios(detectados, true);
               setUbicandoIdx(null);
             }}
           >
@@ -218,6 +356,11 @@ export default function EditorTomosLote({
                 {vendidos.length} vendidos
               </span>
             )}
+            {pubsUnicas.length >= 2 && (
+              <span className="rounded-full bg-morado-tenue px-2.5 py-1 font-semibold text-morado-texto">
+                🏢 Editoriales del lote: {editorialCombinada}
+              </span>
+            )}
             <span className="text-tinta-suave">
               Suma disponibles: <b className="text-tinta">{clp(sumaDisponibles)}</b>
             </span>
@@ -230,13 +373,22 @@ export default function EditorTomosLote({
                 Usar suma como valor del lote
               </button>
             )}
+            {editorialCombinada && editorialCombinada !== editorialProducto.trim() && (
+              <button
+                type="button"
+                className="rounded-full border border-humo bg-nube px-2.5 py-1 text-[11px] font-semibold text-tinta hover:border-morado"
+                onClick={() => onAplicarEditorialLote(editorialCombinada)}
+              >
+                Usar «{editorialCombinada}» en el lote
+              </button>
+            )}
           </div>
         )}
       </div>
 
       {items.length === 0 ? (
         <p className="rounded-lg bg-nube/60 px-4 py-3 text-xs text-tinta-suave">
-          Aquí puedes desglosar cada tomo de una publicación (número, precio individual, estado o detalles) y marcar los vendidos con una <b>X roja</b> directamente sobre la imagen. Al guardar, la imagen marcada se actualiza tanto en la tienda como en Facebook.
+          Aquí puedes desglosar cada tomo de una publicación (número, <b>editorial propia si el lote mezcla editoriales</b>, precio individual, estado o detalles) y marcar los vendidos con una <b>X roja</b> directamente sobre la imagen. Al guardar, todo se actualiza en la tienda, Facebook e Instagram.
         </p>
       ) : (
         <div className="grid gap-5 lg:grid-cols-[17rem_1fr]">
@@ -369,7 +521,7 @@ export default function EditorTomosLote({
                       : "border-humo bg-superficie"
                 }`}
               >
-                <div className="grid gap-2 sm:grid-cols-[1fr_7.5rem_9.5rem]">
+                <div className="grid gap-2 sm:grid-cols-[1fr_10rem_7rem_8.5rem]">
                   <div>
                     <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
                       N° / Tomo
@@ -379,6 +531,19 @@ export default function EditorTomosLote({
                       maxLength={80}
                       value={it.volume_label}
                       onChange={(e) => actualizar(idx, { volume_label: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                      Editorial
+                    </label>
+                    <input
+                      list="editoriales-sugeridas-alpacachino"
+                      className="campo !py-1.5 !text-xs"
+                      maxLength={120}
+                      placeholder="Ej. Ivrea Arg, Norma…"
+                      value={it.publisher ?? ""}
+                      onChange={(e) => actualizar(idx, { publisher: e.target.value || null })}
                     />
                   </div>
                   <div>

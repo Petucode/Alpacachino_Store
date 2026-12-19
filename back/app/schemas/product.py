@@ -30,6 +30,7 @@ class CategoryUpdate(BaseModel):
 
 class LotItemIn(BaseModel):
     volume_label: str = Field(min_length=1, max_length=80)
+    publisher: Optional[str] = Field(default=None, max_length=120)
     unit_price: Decimal = Field(default=Decimal("0"), ge=0)
     condition: str = Field(default="Buen estado", max_length=40)
     details: Optional[str] = Field(default=None, max_length=300)

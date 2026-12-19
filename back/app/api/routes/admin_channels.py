@@ -149,10 +149,12 @@ def _caption_for(product: Product, db: Session | None = None) -> str:
                 lines = ["Detalle por tomo:"]
                 for it in lots:
                     lbl = (it.get("volume_label") or "Tomo").strip()
+                    pub = (it.get("publisher") or "").strip()
                     up = int(round(float(it.get("unit_price") or 0)))
                     cond = (it.get("condition") or "Buen estado").strip()
                     det = (it.get("details") or "").strip()
                     sold = bool(it.get("is_sold"))
+                    pub_str = f" ({pub})" if pub else ""
                     p_str = f" — ${up:,}".replace(",", ".") if up > 0 else ""
                     if sold:
                         st_str = " (VENDIDO)"
@@ -162,7 +164,7 @@ def _caption_for(product: Product, db: Session | None = None) -> str:
                         st_str = f" ({cond})"
                     else:
                         st_str = ""
-                    lines.append(f"• {lbl}{p_str}{st_str}")
+                    lines.append(f"• {lbl}{pub_str}{p_str}{st_str}")
                 lot_block = "\n".join(lines)
         except Exception:
             lot_block = ""
