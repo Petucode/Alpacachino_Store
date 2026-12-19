@@ -3,8 +3,9 @@ import { clp } from "../../lib/format";
 import type { TomoLote } from "./comun";
 
 const ESTADOS_TOMO = ["Nuevo", "Como nuevo", "Buen estado", "Con detalles"];
+const IDIOMAS_TOMO = ["Español", "Inglés", "Japonés"];
 
-const EDITORIALES_SUGERIDAS = [
+const EDITORIALES_MANGA = [
   "Ivrea Arg",
   "Ivrea Esp",
   "Panini Mex",
@@ -16,13 +17,52 @@ const EDITORIALES_SUGERIDAS = [
   "Milky Way",
   "Ovni Press",
   "VIZ Media",
-  "Unlimited",
   "Seven Seas",
+  "Kodansha",
+  "Yen Press",
   "Glenat",
   "Kamite",
+  "Distrito Manga",
+  "Arechi",
+  "Kemuri",
+  "Tomodomo",
+];
+
+const EDITORIALES_COMIC = [
+  "Image Comics",
+  "DC Comics",
+  "Marvel",
+  "Vertigo",
+  "Dark Horse",
+  "IDW",
+  "BOOM! Studios",
+  "Valiant",
+  "Unlimited",
   "Salvat",
   "DeBolsillo",
+  "Astiberri",
+  "La Cúpula",
+  "Yermo",
+  "Sins Entido",
+  "Gadir",
+  "Nadir",
+  "Ominiky",
+  "Deux",
 ];
+
+const TODAS_EDITORIALES = [...EDITORIALES_MANGA, ...EDITORIALES_COMIC];
+const EDITORIALES_INGLES = new Set([
+  "viz media",
+  "seven seas",
+  "image comics",
+  "kodansha",
+  "yen press",
+  "dark horse",
+  "idw",
+  "boom! studios",
+]);
+
+const OTRA_EDITORIAL_KEY = "__OTRA__";
 
 function sugerirPrecioUnitario(total: number, cantidad: number): number {
   if (!Number.isFinite(total) || total <= 0 || cantidad <= 0) return 0;
@@ -66,20 +106,34 @@ function extraerNumerosDeSegmento(seg: string): { pref: string; nums: string[] }
       return { pref, nums };
     }
   }
-  const nums = Array.from(new Set(seg.match(/\d{1,3}/g) ?? [])).filter((n) => Number(n) > 0 && Number(n) < 300).slice(0, 40);
+  const nums = Array.from(new Set(seg.match(/\d{1,3}/g) ?? []))
+    .filter((n) => Number(n) > 0 && Number(n) < 300)
+    .slice(0, 40);
   if (nums.length > 0) return { pref, nums };
   return null;
 }
 
 function normalizarNombreEditorial(raw: string): string {
   const low = raw.trim().toLowerCase();
-  const match = EDITORIALES_SUGERIDAS.find((e) => e.toLowerCase() === low);
+  const match = TODAS_EDITORIALES.find((e) => e.toLowerCase() === low);
   if (match) return match;
   if (low === "ivrea") return "Ivrea Arg";
   if (low === "viz") return "VIZ Media";
+  if (low === "image") return "Image Comics";
+  if (low === "dc") return "DC Comics";
+  if (low === "boom" || low === "boom studios") return "BOOM! Studios";
   if (low === "ovni") return "Ovni Press";
+  if (low === "planeta comic" || low === "planeta cómic") return "Planeta";
   if (low === "panini") return "Panini";
   return raw.trim();
+}
+
+function detectarIdioma(titulo: string, publisher: string | null): string {
+  const tLow = (titulo || "").toLowerCase();
+  if (/\b(?:en\s+japon[eé]s|japon[eé]s|japanese)\b/.test(tLow)) return "Japonés";
+  if (/\b(?:en\s+ingl[eé]s|ingl[eé]s|english)\b/.test(tLow)) return "Inglés";
+  if (publisher && EDITORIALES_INGLES.has(publisher.trim().toLowerCase())) return "Inglés";
+  return "Español";
 }
 
 function detectarTomosDesdeTitulo(titulo: string, precioLote: number, editorialProducto: string): TomoLote[] {
@@ -99,10 +153,10 @@ function detectarTomosDesdeTitulo(titulo: string, precioLote: number, editorialP
     }
   }
 
-  // 2. Patrón "Ivrea Tomos 15-16 y VIZ Vol 1" / "ECC Tomos 1-2-3-5 e Ivrea Tomo 11"
+  // 2. Patrón "Ivrea Tomos 15-16 y VIZ Vol 1" / "ECC Tomos 1-2-3-5 e Ivrea Tomo 11" / "Image Comics Vol 1"
   if (detectados.length === 0) {
     const pubBeforeRx =
-      /\b(Ivrea(?:\s+(?:Arg|Esp))?|Panini(?:\s+(?:Mex|Arg|Esp))?|Norma|Planeta(?:\s+C[oó]mic)?|ECC|Milky\s+Way|Ovni\s+Press|VIZ(?:\s+Media)?|Unlimited|Seven\s+Seas|Glenat|Kamite|Salvat|DeBolsillo)\s+(?:tomos?|vols?\.?|n[uú]meros?)\s*(\d{1,3}(?:\s*(?:al|a|hasta|-|,)\s*\d{1,3})*)/gi;
+      /\b(Ivrea(?:\s+(?:Arg|Esp))?|Panini(?:\s+(?:Mex|Arg|Esp))?|Norma|Planeta(?:\s+C[oó]mic)?|ECC|Milky\s+Way|Ovni\s+Press|VIZ(?:\s+Media)?|Seven\s+Seas|Kodansha|Yen\s+Press|Image(?:\s+Comics)?|DC(?:\s+Comics)?|Marvel|Vertigo|Dark\s+Horse|IDW|BOOM!?\s+Studios?|Valiant|Unlimited|Salvat|DeBolsillo|Glenat|Kamite|Astiberri|Yermo|Deux)\s+(?:tomos?|vols?\.?|n[uú]meros?)\s*(\d{1,3}(?:\s*(?:al|a|hasta|-|,)\s*\d{1,3})*)/gi;
     for (const m of t.matchAll(pubBeforeRx)) {
       const pub = normalizarNombreEditorial(m[1]);
       const parsed = extraerNumerosDeSegmento(m[2]);
@@ -153,6 +207,7 @@ function detectarTomosDesdeTitulo(titulo: string, precioLote: number, editorialP
   return detectados.map((d, position) => ({
     volume_label: d.label,
     publisher: d.publisher,
+    language: detectarIdioma(titulo, d.publisher),
     unit_price: unit,
     condition: "Buen estado",
     details: null,
@@ -166,12 +221,13 @@ function detectarTomosDesdeTitulo(titulo: string, precioLote: number, editorialP
 
 function construirTextoDescripcion(items: TomoLote[], precioLote: number): string {
   const pubs = editorialesUnicas(items);
-  const mostrarPubEnCadaLinea = pubs.length >= 2;
   const lineas: string[] = ["Detalle por tomo:"];
   for (const it of items) {
     const nombre = it.volume_label.trim() || "Tomo";
     const pub = (it.publisher ?? "").trim();
-    const pubStr = pub && (mostrarPubEnCadaLinea || pub) ? ` (${pub})` : "";
+    const lang = (it.language ?? "Español").trim();
+    const meta = [pub, lang && lang !== "Español" ? lang : ""].filter(Boolean);
+    const metaStr = meta.length > 0 ? ` (${meta.join(" · ")})` : "";
     const precio = it.unit_price > 0 ? ` — ${clp(it.unit_price)}` : "";
     const estado = it.is_sold
       ? " (VENDIDO)"
@@ -180,7 +236,7 @@ function construirTextoDescripcion(items: TomoLote[], precioLote: number): strin
         : it.condition && it.condition !== "Buen estado"
           ? ` (${it.condition})`
           : "";
-    lineas.push(`• ${nombre}${pubStr}${precio}${estado}`);
+    lineas.push(`• ${nombre}${metaStr}${precio}${estado}`);
   }
   if (pubs.length >= 2) {
     lineas.push(`Editoriales: ${combinarEditoriales(items)}`);
@@ -190,6 +246,11 @@ function construirTextoDescripcion(items: TomoLote[], precioLote: number): strin
     lineas.push(`Valor lote (${disp} disponibles): ${clp(precioLote)}`);
   }
   return lineas.join("\n");
+}
+
+function esEditorialConocida(val: string | null | undefined): boolean {
+  if (!val || !val.trim()) return true;
+  return TODAS_EDITORIALES.includes(val.trim());
 }
 
 export default function EditorTomosLote({
@@ -215,6 +276,7 @@ export default function EditorTomosLote({
 }) {
   const [ubicandoIdx, setUbicandoIdx] = useState<number | null>(null);
   const [tamanoDefault, setTamanoDefault] = useState(0.14);
+  const [customPubIdx, setCustomPubIdx] = useState<Set<number>>(new Set());
   const imgRef = useRef<HTMLDivElement>(null);
 
   const disponibles = items.filter((i) => !i.is_sold);
@@ -240,12 +302,14 @@ export default function EditorTomosLote({
 
   const agregarTomo = () => {
     const nextNum = items.length + 1;
+    const defPub = (editorialProducto || "").trim() || null;
     aplicarCambios(
       [
         ...items,
         {
           volume_label: `Tomo ${nextNum}`,
-          publisher: (editorialProducto || "").trim() || null,
+          publisher: defPub,
+          language: detectarIdioma(tituloProducto, defPub),
           unit_price: 0,
           condition: "Buen estado",
           details: null,
@@ -261,7 +325,18 @@ export default function EditorTomosLote({
   };
 
   const eliminarTomo = (idx: number) => {
-    aplicarCambios(items.filter((_, i) => i !== idx), true);
+    aplicarCambios(
+      items.filter((_, i) => i !== idx),
+      true
+    );
+    setCustomPubIdx((prev) => {
+      const next = new Set<number>();
+      for (const k of prev) {
+        if (k < idx) next.add(k);
+        else if (k > idx) next.add(k - 1);
+      }
+      return next;
+    });
     if (ubicandoIdx === idx) setUbicandoIdx(null);
     else if (ubicandoIdx !== null && ubicandoIdx > idx) setUbicandoIdx(ubicandoIdx - 1);
   };
@@ -276,6 +351,26 @@ export default function EditorTomosLote({
     } else if (!nuevoEstado && ubicandoIdx === idx) {
       setUbicandoIdx(null);
     }
+  };
+
+  const cambiarSelectEditorial = (idx: number, value: string) => {
+    if (value === OTRA_EDITORIAL_KEY) {
+      setCustomPubIdx((prev) => new Set(prev).add(idx));
+      actualizar(idx, { publisher: "" });
+      return;
+    }
+    setCustomPubIdx((prev) => {
+      const next = new Set(prev);
+      next.delete(idx);
+      return next;
+    });
+    const newPub = value || null;
+    const patch: Partial<TomoLote> = { publisher: newPub };
+    // Auto-sugerir idioma inglés si elige editorial en inglés y estaba en Español
+    if (newPub && EDITORIALES_INGLES.has(newPub.toLowerCase()) && (!items[idx]?.language || items[idx]?.language === "Español")) {
+      patch.language = "Inglés";
+    }
+    actualizar(idx, patch);
   };
 
   const clickEnImagen = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -305,14 +400,8 @@ export default function EditorTomosLote({
   return (
     <fieldset className="rounded-xl border border-humo p-4 space-y-4">
       <legend className="px-2 text-sm font-medium text-tinta-suave">
-        Tomos individuales del lote / Editorial por tomo / Tachado con X en la imagen
+        Tomos individuales / Editorial (Manga y Cómics) / Idioma / Tachado con X
       </legend>
-
-      <datalist id="editoriales-sugeridas-alpacachino">
-        {EDITORIALES_SUGERIDAS.map((ed) => (
-          <option key={ed} value={ed} />
-        ))}
-      </datalist>
 
       {/* Barra superior de acciones y resumen */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -322,6 +411,7 @@ export default function EditorTomosLote({
             className="btn btn-secundario !py-1.5 !px-3 text-xs"
             onClick={() => {
               const detectados = detectarTomosDesdeTitulo(tituloProducto, precioLote, editorialProducto);
+              setCustomPubIdx(new Set());
               aplicarCambios(detectados, true);
               setUbicandoIdx(null);
             }}
@@ -388,7 +478,7 @@ export default function EditorTomosLote({
 
       {items.length === 0 ? (
         <p className="rounded-lg bg-nube/60 px-4 py-3 text-xs text-tinta-suave">
-          Aquí puedes desglosar cada tomo de una publicación (número, <b>editorial propia si el lote mezcla editoriales</b>, precio individual, estado o detalles) y marcar los vendidos con una <b>X roja</b> directamente sobre la imagen. Al guardar, todo se actualiza en la tienda, Facebook e Instagram.
+          Aquí puedes desglosar cada tomo (número, <b>editorial de manga o cómic u otra personalizada</b>, <b>idioma Español/Inglés/Japonés</b>, precio individual, estado o detalles) y marcar los vendidos con una <b>X roja</b> directamente sobre la imagen.
         </p>
       ) : (
         <div className="grid gap-5 lg:grid-cols-[17rem_1fr]">
@@ -423,47 +513,14 @@ export default function EditorTomosLote({
                       const half = Math.max(3, (it.mark_size || 0.14) * 50);
                       return (
                         <g key={`${it.volume_label}-${idx}`}>
-                          <line
-                            x1={cx - half}
-                            y1={cy - half}
-                            x2={cx + half}
-                            y2={cy + half}
-                            stroke="rgba(0,0,0,0.8)"
-                            strokeWidth="3.6"
-                            strokeLinecap="round"
-                          />
-                          <line
-                            x1={cx - half}
-                            y1={cy + half}
-                            x2={cx + half}
-                            y2={cy - half}
-                            stroke="rgba(0,0,0,0.8)"
-                            strokeWidth="3.6"
-                            strokeLinecap="round"
-                          />
-                          <line
-                            x1={cx - half}
-                            y1={cy - half}
-                            x2={cx + half}
-                            y2={cy + half}
-                            stroke="#e11d48"
-                            strokeWidth="2.3"
-                            strokeLinecap="round"
-                          />
-                          <line
-                            x1={cx - half}
-                            y1={cy + half}
-                            x2={cx + half}
-                            y2={cy - half}
-                            stroke="#e11d48"
-                            strokeWidth="2.3"
-                            strokeLinecap="round"
-                          />
+                          <line x1={cx - half} y1={cy - half} x2={cx + half} y2={cy + half} stroke="rgba(0,0,0,0.8)" strokeWidth="3.6" strokeLinecap="round" />
+                          <line x1={cx - half} y1={cy + half} x2={cx + half} y2={cy - half} stroke="rgba(0,0,0,0.8)" strokeWidth="3.6" strokeLinecap="round" />
+                          <line x1={cx - half} y1={cy - half} x2={cx + half} y2={cy + half} stroke="#e11d48" strokeWidth="2.3" strokeLinecap="round" />
+                          <line x1={cx - half} y1={cy + half} x2={cx + half} y2={cy - half} stroke="#e11d48" strokeWidth="2.3" strokeLinecap="round" />
                         </g>
                       );
                     })}
                   </svg>
-                  {/* Etiquetas flotantes sobre cada X */}
                   {items.map((it, idx) => {
                     if (!it.is_sold || it.mark_x == null || it.mark_y == null) return null;
                     return (
@@ -510,118 +567,161 @@ export default function EditorTomosLote({
 
           {/* Lista editable de tomos */}
           <div className="space-y-2.5">
-            {items.map((it, idx) => (
-              <div
-                key={`tomo-${idx}`}
-                className={`rounded-xl border p-3 space-y-2 transition-colors ${
-                  ubicandoIdx === idx
-                    ? "border-alerta bg-alerta-tenue/40"
-                    : it.is_sold
-                      ? "border-alerta/40 bg-alerta-tenue/20"
-                      : "border-humo bg-superficie"
-                }`}
-              >
-                <div className="grid gap-2 sm:grid-cols-[1fr_10rem_7rem_8.5rem]">
-                  <div>
-                    <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
-                      N° / Tomo
-                    </label>
-                    <input
-                      className="campo !py-1.5 !text-xs"
-                      maxLength={80}
-                      value={it.volume_label}
-                      onChange={(e) => actualizar(idx, { volume_label: e.target.value })}
-                    />
+            {items.map((it, idx) => {
+              const modoOtra = customPubIdx.has(idx) || !esEditorialConocida(it.publisher);
+              const selectValue = modoOtra ? OTRA_EDITORIAL_KEY : (it.publisher ?? "");
+              return (
+                <div
+                  key={`tomo-${idx}`}
+                  className={`rounded-xl border p-3 space-y-2 transition-colors ${
+                    ubicandoIdx === idx
+                      ? "border-alerta bg-alerta-tenue/40"
+                      : it.is_sold
+                        ? "border-alerta/40 bg-alerta-tenue/20"
+                        : "border-humo bg-superficie"
+                  }`}
+                >
+                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-[1fr_11rem_7rem_6.5rem_8rem]">
+                    <div>
+                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                        N° / Tomo
+                      </label>
+                      <input
+                        className="campo !py-1.5 !text-xs"
+                        maxLength={80}
+                        value={it.volume_label}
+                        onChange={(e) => actualizar(idx, { volume_label: e.target.value })}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                        Editorial
+                      </label>
+                      <select
+                        className="campo !py-1.5 !text-xs"
+                        value={selectValue}
+                        onChange={(e) => cambiarSelectEditorial(idx, e.target.value)}
+                      >
+                        <option value="">Sin especificar</option>
+                        <optgroup label="Manga">
+                          {EDITORIALES_MANGA.map((ed) => (
+                            <option key={ed} value={ed}>
+                              {ed}
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="Cómics / Novela Gráfica">
+                          {EDITORIALES_COMIC.map((ed) => (
+                            <option key={ed} value={ed}>
+                              {ed}
+                            </option>
+                          ))}
+                        </optgroup>
+                        <option value={OTRA_EDITORIAL_KEY}>✏️ Otra (escribir…)</option>
+                      </select>
+                      {modoOtra && (
+                        <input
+                          className="campo !py-1 !text-xs"
+                          maxLength={120}
+                          placeholder="Escribe la editorial…"
+                          value={it.publisher ?? ""}
+                          onChange={(e) => actualizar(idx, { publisher: e.target.value })}
+                        />
+                      )}
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                        Idioma
+                      </label>
+                      <select
+                        className="campo !py-1.5 !text-xs"
+                        value={it.language ?? "Español"}
+                        onChange={(e) => actualizar(idx, { language: e.target.value })}
+                      >
+                        {IDIOMAS_TOMO.map((lang) => (
+                          <option key={lang} value={lang}>
+                            {lang}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                        Precio (CLP)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={100}
+                        className="campo !py-1.5 !text-xs"
+                        value={it.unit_price}
+                        onChange={(e) =>
+                          actualizar(idx, { unit_price: Math.max(0, Number(e.target.value) || 0) })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                        Estado
+                      </label>
+                      <select
+                        className="campo !py-1.5 !text-xs"
+                        value={it.condition}
+                        onChange={(e) => actualizar(idx, { condition: e.target.value })}
+                      >
+                        {ESTADOS_TOMO.map((est) => (
+                          <option key={est} value={est}>
+                            {est}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
-                      Editorial
-                    </label>
-                    <input
-                      list="editoriales-sugeridas-alpacachino"
-                      className="campo !py-1.5 !text-xs"
-                      maxLength={120}
-                      placeholder="Ej. Ivrea Arg, Norma…"
-                      value={it.publisher ?? ""}
-                      onChange={(e) => actualizar(idx, { publisher: e.target.value || null })}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
-                      Precio (CLP)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      step={100}
-                      className="campo !py-1.5 !text-xs"
-                      value={it.unit_price}
-                      onChange={(e) =>
-                        actualizar(idx, { unit_price: Math.max(0, Number(e.target.value) || 0) })
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
-                      Estado
-                    </label>
-                    <select
-                      className="campo !py-1.5 !text-xs"
-                      value={it.condition}
-                      onChange={(e) => actualizar(idx, { condition: e.target.value })}
-                    >
-                      {ESTADOS_TOMO.map((est) => (
-                        <option key={est} value={est}>
-                          {est}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    className="campo !py-1.5 !text-xs flex-1 min-w-44"
-                    maxLength={300}
-                    placeholder="Detalles opcionales (ej. esquina doblada, sobrecubierta con roce)…"
-                    value={it.details ?? ""}
-                    onChange={(e) => actualizar(idx, { details: e.target.value || null })}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => alternarVendido(idx)}
-                    className={`rounded-full px-3 py-1.5 text-xs font-bold transition-colors ${
-                      it.is_sold
-                        ? "bg-alerta text-white hover:opacity-90"
-                        : "bg-exito-tenue text-exito hover:opacity-90"
-                    }`}
-                  >
-                    {it.is_sold ? "✕ Vendido" : "Disponible"}
-                  </button>
-                  {it.is_sold && coverUrl && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      className="campo !py-1.5 !text-xs flex-1 min-w-44"
+                      maxLength={300}
+                      placeholder="Detalles opcionales (ej. esquina doblada, sobrecubierta con roce)…"
+                      value={it.details ?? ""}
+                      onChange={(e) => actualizar(idx, { details: e.target.value || null })}
+                    />
                     <button
                       type="button"
-                      onClick={() => setUbicandoIdx(ubicandoIdx === idx ? null : idx)}
-                      className="btn btn-secundario !py-1 !px-2.5 text-xs"
+                      onClick={() => alternarVendido(idx)}
+                      className={`rounded-full px-3 py-1.5 text-xs font-bold transition-colors ${
+                        it.is_sold
+                          ? "bg-alerta text-white hover:opacity-90"
+                          : "bg-exito-tenue text-exito hover:opacity-90"
+                      }`}
                     >
-                      {ubicandoIdx === idx
-                        ? "Cancelar clic"
-                        : it.mark_x != null
-                          ? "📍 Mover X"
-                          : "📍 Ubicar X"}
+                      {it.is_sold ? "✕ Vendido" : "Disponible"}
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => eliminarTomo(idx)}
-                    title="Eliminar este tomo"
-                    className="rounded-lg bg-nube-hondo px-2 py-1 text-xs font-bold text-tinta-suave hover:bg-alerta-tenue hover:text-alerta"
-                  >
-                    ✕
-                  </button>
+                    {it.is_sold && coverUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setUbicandoIdx(ubicandoIdx === idx ? null : idx)}
+                        className="btn btn-secundario !py-1 !px-2.5 text-xs"
+                      >
+                        {ubicandoIdx === idx
+                          ? "Cancelar clic"
+                          : it.mark_x != null
+                            ? "📍 Mover X"
+                            : "📍 Ubicar X"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => eliminarTomo(idx)}
+                      title="Eliminar este tomo"
+                      className="rounded-lg bg-nube-hondo px-2 py-1 text-xs font-bold text-tinta-suave hover:bg-alerta-tenue hover:text-alerta"
+                    >
+                      ✕
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

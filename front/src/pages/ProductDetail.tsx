@@ -25,6 +25,7 @@ interface Product {
     id?: number;
     volume_label: string;
     publisher?: string | null;
+    language?: string | null;
     unit_price: number;
     condition: string;
     details?: string | null;
@@ -263,6 +264,17 @@ export default function ProductDetail() {
                         {t.publisher?.trim() && (
                           <span className="rounded bg-nube-hondo px-1.5 py-0.5 text-[10px] font-semibold text-tinta-suave">
                             {t.publisher.trim()}
+                          </span>
+                        )}
+                        {t.language?.trim() && (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              t.language === "Español"
+                                ? "bg-nube-hondo text-tinta-suave"
+                                : "bg-morado-tenue text-morado-texto"
+                            }`}
+                          >
+                            {t.language.trim()}
                           </span>
                         )}
                       </div>

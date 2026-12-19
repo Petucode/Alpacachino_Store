@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS product_lot_items (
     condition text NOT NULL DEFAULT 'Buen estado',
     details text,
     publisher text,
+    language text NOT NULL DEFAULT 'Español',
     is_sold boolean NOT NULL DEFAULT false,
     mark_x double precision,
     mark_y double precision,
@@ -142,6 +143,7 @@ def ensure_lot_items_table(db: Session) -> None:
         return
     db.execute(text(_LOT_ITEMS_DDL))
     db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS publisher text"))
+    db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS language text NOT NULL DEFAULT 'Español'"))
     db.execute(text("ALTER TABLE product_lot_items ENABLE ROW LEVEL SECURITY"))
     db.execute(text("ALTER TABLE product_cover_originals ENABLE ROW LEVEL SECURITY"))
     db.commit()
@@ -155,7 +157,7 @@ def _lot_items_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.U
     rows = db.execute(
         text(
             "SELECT id, product_id, volume_label, unit_price, condition, details, "
-            "       is_sold, mark_x, mark_y, mark_size, position, publisher "
+            "       is_sold, mark_x, mark_y, mark_size, position, publisher, COALESCE(language, 'Español') "
             "FROM product_lot_items "
             "WHERE product_id = ANY(:pids) ORDER BY position ASC, id ASC"
         ),
@@ -177,6 +179,7 @@ def _lot_items_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.U
                 "mark_size": float(r[9]) if r[9] is not None else 0.14,
                 "position": int(r[10] or 0),
                 "publisher": r[11],
+                "language": r[12] or "Español",
             }
         )
     return out
@@ -242,6 +245,7 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
         if not label:
             continue
         pub = (it.publisher or "").strip()[:120] or None
+        lang = (it.language or "Español").strip()[:30] or "Español"
         cond = (it.condition or "Buen estado").strip()[:40]
         details = (it.details or "").strip() or None
         mark_x = float(it.mark_x) if it.mark_x is not None else None
@@ -250,14 +254,15 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
         row = db.execute(
             text(
                 "INSERT INTO product_lot_items "
-                "(product_id, volume_label, publisher, unit_price, condition, details, is_sold, mark_x, mark_y, mark_size, position, updated_at) "
-                "VALUES (:pid, :label, :pub, :price, :cond, :details, :sold, :mx, :my, :ms, :pos, now()) "
+                "(product_id, volume_label, publisher, language, unit_price, condition, details, is_sold, mark_x, mark_y, mark_size, position, updated_at) "
+                "VALUES (:pid, :label, :pub, :lang, :price, :cond, :details, :sold, :mx, :my, :ms, :pos, now()) "
                 "RETURNING id"
             ),
             {
                 "pid": product_id,
                 "label": label[:80],
                 "pub": pub,
+                "lang": lang,
                 "price": it.unit_price,
                 "cond": cond,
                 "details": details,
@@ -273,6 +278,7 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
                 "id": int(row[0]) if row else None,
                 "volume_label": label[:80],
                 "publisher": pub,
+                "language": lang,
                 "unit_price": float(it.unit_price or 0),
                 "condition": cond,
                 "details": details,

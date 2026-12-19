@@ -150,11 +150,13 @@ def _caption_for(product: Product, db: Session | None = None) -> str:
                 for it in lots:
                     lbl = (it.get("volume_label") or "Tomo").strip()
                     pub = (it.get("publisher") or "").strip()
+                    lang = (it.get("language") or "Español").strip()
                     up = int(round(float(it.get("unit_price") or 0)))
                     cond = (it.get("condition") or "Buen estado").strip()
                     det = (it.get("details") or "").strip()
                     sold = bool(it.get("is_sold"))
-                    pub_str = f" ({pub})" if pub else ""
+                    meta = [x for x in (pub, lang if lang and lang.lower() != "español" else "") if x]
+                    pub_str = f" ({' · '.join(meta)})" if meta else ""
                     p_str = f" — ${up:,}".replace(",", ".") if up > 0 else ""
                     if sold:
                         st_str = " (VENDIDO)"
