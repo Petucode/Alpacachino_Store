@@ -37,6 +37,9 @@ export interface ResumenProductosAdmin {
   queued_facebook: number;
   not_on_facebook: number;
   on_instagram: number;
+  store_total_amount?: number;
+  marketplace_total_amount?: number;
+  instagram_total_amount?: number;
   total_fb_clicks?: number;
   total_fb_saves?: number;
   total_fb_shares?: number;

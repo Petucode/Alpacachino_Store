@@ -222,7 +222,7 @@ export default function ProductosTab() {
       {/* Resumen superior Tienda vs Facebook / Instagram (clicable para filtrar) */}
       {summary && (
         <div className="space-y-3">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             {[
               {
                 key: "all" as FiltroFB,
@@ -279,6 +279,37 @@ export default function ProductosTab() {
                 </button>
               );
             })}
+          </div>
+
+          {/* Monto total publicado por canal (mostrados por separado, sin sumar entre sí) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="panel p-3.5 border border-morado/25 bg-morado-tenue/15">
+              <p className="text-xs font-semibold text-tinta-suave">🛍️ Monto publicado · Página Web</p>
+              <p className="font-display text-2xl font-extrabold text-morado-texto mt-0.5">
+                {clp(summary.store_total_amount ?? 0)}
+              </p>
+              <p className="text-[11px] text-tinta-suave mt-0.5">
+                {summary.total_active} productos activos
+              </p>
+            </div>
+            <div className="panel p-3.5 border border-[#1877F2]/25 bg-[#1877F2]/5">
+              <p className="text-xs font-semibold text-tinta-suave">📘 Monto publicado · FB Marketplace</p>
+              <p className="font-display text-2xl font-extrabold text-[#1877F2] mt-0.5">
+                {clp(summary.marketplace_total_amount ?? 0)}
+              </p>
+              <p className="text-[11px] text-tinta-suave mt-0.5">
+                {summary.on_facebook} publicados en Marketplace
+              </p>
+            </div>
+            <div className="panel p-3.5 border border-pink-500/25 bg-pink-500/5">
+              <p className="text-xs font-semibold text-tinta-suave">📸 Monto publicado · Instagram</p>
+              <p className="font-display text-2xl font-extrabold text-pink-600 mt-0.5">
+                {clp(summary.instagram_total_amount ?? 0)}
+              </p>
+              <p className="text-[11px] text-tinta-suave mt-0.5">
+                {summary.on_instagram} publicados en Instagram
+              </p>
+            </div>
           </div>
 
           {/* Barra de rendimiento acumulado en Facebook Marketplace */}

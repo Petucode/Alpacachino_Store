@@ -569,12 +569,55 @@ def list_products_admin(
     except Exception:
         pass
 
+    store_total_amount = int(
+        round(
+            float(
+                db.execute(text("SELECT COALESCE(SUM(price), 0) FROM products WHERE is_active = true")).scalar() or 0
+            )
+        )
+    )
+    marketplace_total_amount = int(
+        round(
+            float(
+                db.execute(
+                    text(
+                        "SELECT COALESCE(SUM(p.price), 0) FROM products p "
+                        "WHERE p.is_active = true AND EXISTS ("
+                        "  SELECT 1 FROM product_channel_posts c "
+                        "  WHERE c.sku = p.sku AND c.channel = 'marketplace' AND c.status = 'published'"
+                        ")"
+                    )
+                ).scalar()
+                or 0
+            )
+        )
+    )
+    instagram_total_amount = int(
+        round(
+            float(
+                db.execute(
+                    text(
+                        "SELECT COALESCE(SUM(p.price), 0) FROM products p "
+                        "WHERE p.is_active = true AND EXISTS ("
+                        "  SELECT 1 FROM product_channel_posts c "
+                        "  WHERE c.sku = p.sku AND c.channel = 'instagram' AND c.status = 'published'"
+                        ")"
+                    )
+                ).scalar()
+                or 0
+            )
+        )
+    )
+
     summary = {
         "total_active": total_active,
         "on_facebook": len(fb_published_skus),
         "queued_facebook": len(set(fb_queued_skus) - set(fb_published_skus)),
         "not_on_facebook": max(0, total_active - len(fb_published_skus)),
         "on_instagram": len(ig_published_skus),
+        "store_total_amount": store_total_amount,
+        "marketplace_total_amount": marketplace_total_amount,
+        "instagram_total_amount": instagram_total_amount,
         "total_fb_clicks": sum_clicks,
         "total_fb_saves": sum_saves,
         "total_fb_shares": sum_shares,
