@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 from typing import Optional
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -209,6 +211,8 @@ CREATE TABLE IF NOT EXISTS blue_express_shipments (
     declared_value integer NOT NULL DEFAULT 0,
     order_reference text,
     quoted_price integer NOT NULL,
+    coupon_code text,
+    discount_amount integer NOT NULL DEFAULT 0,
     estimated_days text,
     tracking_number text,
     status text NOT NULL DEFAULT 'cotizado',
@@ -218,8 +222,34 @@ CREATE TABLE IF NOT EXISTS blue_express_shipments (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS ix_bluex_shipments_created ON blue_express_shipments(created_at DESC);
+CREATE TABLE IF NOT EXISTS blue_express_coupons (
+    id serial PRIMARY KEY,
+    code text UNIQUE NOT NULL,
+    description text,
+    discount_type text NOT NULL DEFAULT 'percent',
+    discount_value integer NOT NULL DEFAULT 0,
+    max_discount integer,
+    min_quote_amount integer NOT NULL DEFAULT 0,
+    applies_to text NOT NULL DEFAULT 'all',
+    is_active boolean NOT NULL DEFAULT true,
+    expires_at timestamptz,
+    max_uses integer,
+    used_count integer NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
 """
 _ddl_done = False
+
+_SELECT_SHIPMENT_COLS = """
+    id, code, origin_region, origin_commune, sender_name, sender_rut, sender_phone, sender_email, sender_address,
+    dest_region, dest_commune, delivery_type, pickup_point_name,
+    recipient_name, recipient_rut, recipient_phone, recipient_email,
+    dest_street, dest_number, dest_apartment, dest_reference,
+    size_code, effective_size, weight_kg, length_cm, width_cm, height_cm, volumetric_weight_kg,
+    service_type, content_description, declared_value, order_reference,
+    quoted_price, estimated_days, tracking_number, status, created_by_admin, notes, created_at, updated_at,
+    coupon_code, COALESCE(discount_amount, 0)
+"""
 
 
 def ensure_shipments_table(db: Session) -> None:
@@ -227,9 +257,84 @@ def ensure_shipments_table(db: Session) -> None:
     if _ddl_done:
         return
     db.execute(text(_SHIPMENTS_DDL))
+    db.execute(text("ALTER TABLE blue_express_shipments ADD COLUMN IF NOT EXISTS coupon_code text"))
+    db.execute(text("ALTER TABLE blue_express_shipments ADD COLUMN IF NOT EXISTS discount_amount integer NOT NULL DEFAULT 0"))
     db.execute(text("ALTER TABLE blue_express_shipments ENABLE ROW LEVEL SECURITY"))
+    db.execute(text("ALTER TABLE blue_express_coupons ENABLE ROW LEVEL SECURITY"))
+
+    cnt = db.execute(text("SELECT COUNT(*) FROM blue_express_coupons")).scalar() or 0
+    if cnt == 0:
+        db.execute(
+            text(
+                """
+                INSERT INTO blue_express_coupons (code, description, discount_type, discount_value, max_discount, min_quote_amount, applies_to, is_active)
+                VALUES
+                    ('BLUEX10', '10% de descuento en envíos Blue Express', 'percent', 10, 3000, 0, 'all', true),
+                    ('PUNTOBLUE', '$500 de descuento retirando en Punto Blue / Copec', 'fixed', 500, NULL, 2500, 'punto_blue', true)
+                ON CONFLICT (code) DO NOTHING
+                """
+            )
+        )
     db.commit()
     _ddl_done = True
+
+
+def _validate_coupon(db: Session, raw_code: str | None, subtotal_price: int, delivery_type: str) -> dict:
+    code = (raw_code or "").strip().upper()
+    if not code:
+        return {"code": "", "valid": False, "message": "Ingresa un código de cupón.", "discount_amount": 0}
+    ensure_shipments_table(db)
+    row = db.execute(
+        text(
+            "SELECT id, code, description, discount_type, discount_value, max_discount, "
+            "       min_quote_amount, applies_to, is_active, expires_at, max_uses, used_count "
+            "FROM blue_express_coupons WHERE UPPER(code) = :c LIMIT 1"
+        ),
+        {"c": code},
+    ).first()
+    if not row:
+        return {"code": code, "valid": False, "message": f"El cupón «{code}» no existe.", "discount_amount": 0}
+
+    cid, ccode, desc, dtype, dval, max_disc, min_amt, applies, active, expires_at, max_uses, used_cnt = row
+    if not active:
+        return {"code": ccode, "valid": False, "message": f"El cupón «{ccode}» está desactivado.", "discount_amount": 0}
+    if expires_at is not None:
+        exp_utc = expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=timezone.utc)
+        if exp_utc <= datetime.now(timezone.utc):
+            return {"code": ccode, "valid": False, "message": f"El cupón «{ccode}» está vencido.", "discount_amount": 0}
+    if max_uses is not None and int(used_cnt or 0) >= int(max_uses):
+        return {"code": ccode, "valid": False, "message": f"El cupón «{ccode}» alcanzó su límite de usos.", "discount_amount": 0}
+    if applies in ("punto_blue", "domicilio") and applies != delivery_type:
+        lbl = "Punto Blue / Copec" if applies == "punto_blue" else "Entrega a Domicilio"
+        return {"code": ccode, "valid": False, "message": f"El cupón «{ccode}» solo aplica para {lbl}.", "discount_amount": 0}
+    if int(min_amt or 0) > subtotal_price:
+        return {
+            "code": ccode,
+            "valid": False,
+            "message": f"El cupón «{ccode}» requiere un envío mínimo de ${int(min_amt):,}.".replace(",", "."),
+            "discount_amount": 0,
+        }
+
+    if dtype == "free_shipping":
+        disc = int(subtotal_price)
+    elif dtype == "percent":
+        disc = int(round(subtotal_price * (max(0, min(100, int(dval or 0))) / 100.0)))
+        if max_disc is not None and int(max_disc) > 0:
+            disc = min(disc, int(max_disc))
+    else:
+        disc = max(0, int(dval or 0))
+    disc = min(disc, max(0, int(subtotal_price)))
+
+    return {
+        "id": int(cid),
+        "code": ccode,
+        "valid": True,
+        "message": f"Cupón «{ccode}» aplicado (-${disc:,}).".replace(",", "."),
+        "description": desc,
+        "discount_type": dtype,
+        "discount_value": int(dval or 0),
+        "discount_amount": disc,
+    }
 
 
 def _resolve_zone(origin_region: str, dest_region: str) -> str:
@@ -318,6 +423,32 @@ class BlueXQuoteIn(BaseModel):
     length_cm: float = Field(default=25, ge=1, le=200)
     width_cm: float = Field(default=20, ge=1, le=200)
     height_cm: float = Field(default=8, ge=1, le=200)
+    coupon_code: Optional[str] = Field(default=None, max_length=40)
+
+
+class BlueXCouponIn(BaseModel):
+    code: str = Field(min_length=2, max_length=40)
+    description: Optional[str] = Field(default=None, max_length=200)
+    discount_type: str = Field(default="percent")  # percent | fixed | free_shipping
+    discount_value: int = Field(default=0, ge=0, le=500000)
+    max_discount: Optional[int] = Field(default=None, ge=0, le=500000)
+    min_quote_amount: int = Field(default=0, ge=0, le=500000)
+    applies_to: str = Field(default="all")         # all | punto_blue | domicilio
+    is_active: bool = True
+    expires_at: Optional[str] = None
+    max_uses: Optional[int] = Field(default=None, ge=1, le=100000)
+
+
+class BlueXCouponPatch(BaseModel):
+    description: Optional[str] = Field(default=None, max_length=200)
+    discount_type: Optional[str] = None
+    discount_value: Optional[int] = Field(default=None, ge=0, le=500000)
+    max_discount: Optional[int] = Field(default=None, ge=0, le=500000)
+    min_quote_amount: Optional[int] = Field(default=None, ge=0, le=500000)
+    applies_to: Optional[str] = None
+    is_active: Optional[bool] = None
+    expires_at: Optional[str] = None
+    max_uses: Optional[int] = Field(default=None, ge=1, le=100000)
 
 
 class BlueXShipmentCreate(BlueXQuoteIn):
@@ -391,6 +522,26 @@ def _row_to_dict(r) -> dict:
         "notes": r[37],
         "created_at": r[38].isoformat() if r[38] else None,
         "updated_at": r[39].isoformat() if r[39] else None,
+        "coupon_code": r[40] if len(r) > 40 else None,
+        "discount_amount": int(r[41] or 0) if len(r) > 41 else 0,
+    }
+
+
+def _coupon_row_to_dict(r) -> dict:
+    return {
+        "id": int(r[0]),
+        "code": r[1],
+        "description": r[2],
+        "discount_type": r[3],
+        "discount_value": int(r[4] or 0),
+        "max_discount": int(r[5]) if r[5] is not None else None,
+        "min_quote_amount": int(r[6] or 0),
+        "applies_to": r[7] or "all",
+        "is_active": bool(r[8]),
+        "expires_at": r[9].isoformat() if r[9] else None,
+        "max_uses": int(r[10]) if r[10] is not None else None,
+        "used_count": int(r[11] or 0),
+        "created_at": r[12].isoformat() if r[12] else None,
     }
 
 
@@ -407,11 +558,26 @@ def _insert_shipment(db: Session, payload: BlueXShipmentCreate, *, is_admin: boo
         payload.width_cm,
         payload.height_cm,
     )
+    subtotal_price = q["quoted_price"]
+    discount_amount = 0
+    applied_coupon_code: str | None = None
+    coupon_info = None
+    if payload.coupon_code and payload.coupon_code.strip():
+        coupon_info = _validate_coupon(db, payload.coupon_code, subtotal_price, q["delivery_type"])
+        if coupon_info.get("valid"):
+            discount_amount = int(coupon_info.get("discount_amount") or 0)
+            applied_coupon_code = coupon_info.get("code")
+    final_price = max(0, subtotal_price - discount_amount)
+    q["subtotal_price"] = subtotal_price
+    q["discount_amount"] = discount_amount
+    q["quoted_price"] = final_price
+    q["coupon"] = coupon_info
+
     code = f"BX-{uuid.uuid4().hex[:6].upper()}"
     status = "generado" if is_admin else "cotizado"
     row = db.execute(
         text(
-            """
+            f"""
             INSERT INTO blue_express_shipments (
                 code, origin_region, origin_commune, sender_name, sender_rut, sender_phone, sender_email, sender_address,
                 dest_region, dest_commune, delivery_type, pickup_point_name,
@@ -419,7 +585,7 @@ def _insert_shipment(db: Session, payload: BlueXShipmentCreate, *, is_admin: boo
                 dest_street, dest_number, dest_apartment, dest_reference,
                 size_code, effective_size, weight_kg, length_cm, width_cm, height_cm, volumetric_weight_kg,
                 service_type, content_description, declared_value, order_reference,
-                quoted_price, estimated_days, tracking_number, status, created_by_admin, notes
+                quoted_price, coupon_code, discount_amount, estimated_days, tracking_number, status, created_by_admin, notes
             )
             VALUES (
                 :code, :o_reg, :o_com, :s_name, :s_rut, :s_phone, :s_email, :s_addr,
@@ -428,15 +594,9 @@ def _insert_shipment(db: Session, payload: BlueXShipmentCreate, *, is_admin: boo
                 :street, :num, :apt, :ref,
                 :sz, :eff_sz, :wt, :l, :w, :h, :vol_wt,
                 :svc, :content, :decl_val, :ord_ref,
-                :q_price, :est_days, :trk, :st, :by_admin, :notes
+                :q_price, :c_code, :d_amt, :est_days, :trk, :st, :by_admin, :notes
             )
-            RETURNING id, code, origin_region, origin_commune, sender_name, sender_rut, sender_phone, sender_email, sender_address,
-                      dest_region, dest_commune, delivery_type, pickup_point_name,
-                      recipient_name, recipient_rut, recipient_phone, recipient_email,
-                      dest_street, dest_number, dest_apartment, dest_reference,
-                      size_code, effective_size, weight_kg, length_cm, width_cm, height_cm, volumetric_weight_kg,
-                      service_type, content_description, declared_value, order_reference,
-                      quoted_price, estimated_days, tracking_number, status, created_by_admin, notes, created_at, updated_at
+            RETURNING {_SELECT_SHIPMENT_COLS}
             """
         ),
         {
@@ -471,7 +631,9 @@ def _insert_shipment(db: Session, payload: BlueXShipmentCreate, *, is_admin: boo
             "content": (payload.content_description or "Mangas / Cómics").strip(),
             "decl_val": int(payload.declared_value or 0),
             "ord_ref": (payload.order_reference or "").strip() or None,
-            "q_price": q["quoted_price"],
+            "q_price": final_price,
+            "c_code": applied_coupon_code,
+            "d_amt": discount_amount,
             "est_days": q["estimated_days"],
             "trk": (payload.tracking_number or "").strip() or None,
             "st": status,
@@ -479,6 +641,11 @@ def _insert_shipment(db: Session, payload: BlueXShipmentCreate, *, is_admin: boo
             "notes": (payload.notes or "").strip() or None,
         },
     ).first()
+    if applied_coupon_code:
+        db.execute(
+            text("UPDATE blue_express_coupons SET used_count = used_count + 1 WHERE UPPER(code) = :c"),
+            {"c": applied_coupon_code},
+        )
     db.commit()
     return {"shipment": _row_to_dict(row), "quote": q}
 
@@ -498,9 +665,45 @@ def bluex_meta():
     }
 
 
+@router.get("/points")
+def bluex_nearby_points(
+    commune: str = Query(..., min_length=2, max_length=80),
+    region: str = Query("Región Metropolitana", max_length=80),
+    q: Optional[str] = Query(None, max_length=120),
+):
+    """Busca puntos Blue Express / Copec cercanos usando OpenStreetMap Nominatim (sin API key)."""
+    term = f"Copec {q.strip()} {commune}, {region}, Chile" if (q and q.strip()) else f"Copec {commune}, {region}, Chile"
+    map_query = f"Blue Express Copec {q.strip() + ' ' if q and q.strip() else ''}{commune}, {region}, Chile"
+    items: list[dict] = []
+    try:
+        r = httpx.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": term, "format": "jsonv2", "limit": 6, "countrycodes": "cl"},
+            headers={"User-Agent": "AlpacachinoStore/1.0 (https://alpacachino-store.vercel.app)"},
+            timeout=6.0,
+        )
+        if r.status_code == 200:
+            for it in r.json()[:6]:
+                disp = str(it.get("display_name") or "")
+                parts = [p.strip() for p in disp.split(",") if p.strip()]
+                name = str(it.get("name") or "").strip() or (parts[0] if parts else f"Copec {commune}")
+                addr = ", ".join(parts[:3]) if parts else disp
+                items.append(
+                    {
+                        "name": name,
+                        "address": addr,
+                        "lat": float(it.get("lat") or 0),
+                        "lon": float(it.get("lon") or 0),
+                    }
+                )
+    except Exception:
+        items = []
+    return {"items": items, "map_query": map_query}
+
+
 @router.post("/quote")
-def bluex_quote(payload: BlueXQuoteIn):
-    return _compute_quote(
+def bluex_quote(payload: BlueXQuoteIn, db: Session = Depends(get_db)):
+    q = _compute_quote(
         payload.origin_region,
         payload.dest_region,
         payload.delivery_type,
@@ -511,6 +714,18 @@ def bluex_quote(payload: BlueXQuoteIn):
         payload.width_cm,
         payload.height_cm,
     )
+    subtotal_price = q["quoted_price"]
+    discount_amount = 0
+    coupon_info = None
+    if payload.coupon_code and payload.coupon_code.strip():
+        coupon_info = _validate_coupon(db, payload.coupon_code, subtotal_price, q["delivery_type"])
+        if coupon_info.get("valid"):
+            discount_amount = int(coupon_info.get("discount_amount") or 0)
+    q["subtotal_price"] = subtotal_price
+    q["discount_amount"] = discount_amount
+    q["quoted_price"] = max(0, subtotal_price - discount_amount)
+    q["coupon"] = coupon_info
+    return q
 
 
 @router.post("/shipments", status_code=201)
@@ -553,13 +768,7 @@ def list_admin_shipments(
     rows = db.execute(
         text(
             f"""
-            SELECT id, code, origin_region, origin_commune, sender_name, sender_rut, sender_phone, sender_email, sender_address,
-                   dest_region, dest_commune, delivery_type, pickup_point_name,
-                   recipient_name, recipient_rut, recipient_phone, recipient_email,
-                   dest_street, dest_number, dest_apartment, dest_reference,
-                   size_code, effective_size, weight_kg, length_cm, width_cm, height_cm, volumetric_weight_kg,
-                   service_type, content_description, declared_value, order_reference,
-                   quoted_price, estimated_days, tracking_number, status, created_by_admin, notes, created_at, updated_at
+            SELECT {_SELECT_SHIPMENT_COLS}
             FROM blue_express_shipments
             WHERE {where_sql}
             ORDER BY created_at DESC
@@ -603,13 +812,7 @@ def update_admin_shipment(
             UPDATE blue_express_shipments
             SET {", ".join(sets)}
             WHERE id = :id
-            RETURNING id, code, origin_region, origin_commune, sender_name, sender_rut, sender_phone, sender_email, sender_address,
-                      dest_region, dest_commune, delivery_type, pickup_point_name,
-                      recipient_name, recipient_rut, recipient_phone, recipient_email,
-                      dest_street, dest_number, dest_apartment, dest_reference,
-                      size_code, effective_size, weight_kg, length_cm, width_cm, height_cm, volumetric_weight_kg,
-                      service_type, content_description, declared_value, order_reference,
-                      quoted_price, estimated_days, tracking_number, status, created_by_admin, notes, created_at, updated_at
+            RETURNING {_SELECT_SHIPMENT_COLS}
             """
         ),
         params,
@@ -630,4 +833,124 @@ def delete_admin_shipment(
     res = db.execute(text("DELETE FROM blue_express_shipments WHERE id = :id"), {"id": shipment_id})
     if res.rowcount == 0:
         raise HTTPException(404, "Envío no encontrado.")
+    db.commit()
+
+
+# ── Cupones de descuento Blue Express (Admin) ────────────────────────────────
+
+@router.get("/admin/coupons")
+def list_bluex_coupons(db: Session = Depends(get_db), _=Depends(require_admin)):
+    ensure_shipments_table(db)
+    rows = db.execute(
+        text(
+            "SELECT id, code, description, discount_type, discount_value, max_discount, "
+            "       min_quote_amount, applies_to, is_active, expires_at, max_uses, used_count, created_at "
+            "FROM blue_express_coupons ORDER BY created_at DESC, id DESC"
+        )
+    ).all()
+    return {"items": [_coupon_row_to_dict(r) for r in rows]}
+
+
+@router.post("/admin/coupons", status_code=201)
+def create_bluex_coupon(payload: BlueXCouponIn, db: Session = Depends(get_db), _=Depends(require_admin)):
+    ensure_shipments_table(db)
+    code = payload.code.strip().upper()
+    if payload.discount_type not in ("percent", "fixed", "free_shipping"):
+        raise HTTPException(422, "Tipo de descuento inválido.")
+    if payload.applies_to not in ("all", "punto_blue", "domicilio"):
+        raise HTTPException(422, "Modalidad inválida.")
+    exists = db.execute(text("SELECT 1 FROM blue_express_coupons WHERE UPPER(code) = :c"), {"c": code}).first()
+    if exists:
+        raise HTTPException(409, f"Ya existe un cupón con código «{code}».")
+    exp_val = payload.expires_at.strip() if (payload.expires_at and payload.expires_at.strip()) else None
+    row = db.execute(
+        text(
+            """
+            INSERT INTO blue_express_coupons (
+                code, description, discount_type, discount_value, max_discount,
+                min_quote_amount, applies_to, is_active, expires_at, max_uses
+            )
+            VALUES (:code, :desc, :dt, :dv, :md, :ma, :ap, :ac, :exp::timestamptz, :mu)
+            RETURNING id, code, description, discount_type, discount_value, max_discount,
+                      min_quote_amount, applies_to, is_active, expires_at, max_uses, used_count, created_at
+            """
+        ),
+        {
+            "code": code,
+            "desc": (payload.description or "").strip() or None,
+            "dt": payload.discount_type,
+            "dv": int(payload.discount_value or 0),
+            "md": payload.max_discount,
+            "ma": int(payload.min_quote_amount or 0),
+            "ap": payload.applies_to,
+            "ac": bool(payload.is_active),
+            "exp": exp_val,
+            "mu": payload.max_uses,
+        },
+    ).first()
+    db.commit()
+    return _coupon_row_to_dict(row)
+
+
+@router.patch("/admin/coupons/{coupon_id}")
+def update_bluex_coupon(coupon_id: int, payload: BlueXCouponPatch, db: Session = Depends(get_db), _=Depends(require_admin)):
+    ensure_shipments_table(db)
+    sets = []
+    params: dict = {"id": coupon_id}
+    if payload.description is not None:
+        sets.append("description = :desc")
+        params["desc"] = payload.description.strip() or None
+    if payload.discount_type is not None:
+        if payload.discount_type not in ("percent", "fixed", "free_shipping"):
+            raise HTTPException(422, "Tipo de descuento inválido.")
+        sets.append("discount_type = :dt")
+        params["dt"] = payload.discount_type
+    if payload.discount_value is not None:
+        sets.append("discount_value = :dv")
+        params["dv"] = int(payload.discount_value)
+    if payload.max_discount is not None:
+        sets.append("max_discount = :md")
+        params["md"] = int(payload.max_discount)
+    if payload.min_quote_amount is not None:
+        sets.append("min_quote_amount = :ma")
+        params["ma"] = int(payload.min_quote_amount)
+    if payload.applies_to is not None:
+        if payload.applies_to not in ("all", "punto_blue", "domicilio"):
+            raise HTTPException(422, "Modalidad inválida.")
+        sets.append("applies_to = :ap")
+        params["ap"] = payload.applies_to
+    if payload.is_active is not None:
+        sets.append("is_active = :ac")
+        params["ac"] = bool(payload.is_active)
+    if payload.expires_at is not None:
+        sets.append("expires_at = :exp::timestamptz")
+        params["exp"] = payload.expires_at.strip() or None
+    if payload.max_uses is not None:
+        sets.append("max_uses = :mu")
+        params["mu"] = int(payload.max_uses)
+    if not sets:
+        raise HTTPException(422, "Sin cambios.")
+
+    row = db.execute(
+        text(
+            f"""
+            UPDATE blue_express_coupons SET {", ".join(sets)} WHERE id = :id
+            RETURNING id, code, description, discount_type, discount_value, max_discount,
+                      min_quote_amount, applies_to, is_active, expires_at, max_uses, used_count, created_at
+            """
+        ),
+        params,
+    ).first()
+    if not row:
+        raise HTTPException(404, "Cupón no encontrado.")
+    db.commit()
+    return _coupon_row_to_dict(row)
+
+
+@router.delete("/admin/coupons/{coupon_id}", status_code=204)
+def delete_bluex_coupon(coupon_id: int, db: Session = Depends(get_db), _=Depends(require_admin)):
+    ensure_shipments_table(db)
+    res = db.execute(text("DELETE FROM blue_express_coupons WHERE id = :id"), {"id": coupon_id})
+    if res.rowcount == 0:
+        raise HTTPException(404, "Cupón no encontrado.")
     db.commit()

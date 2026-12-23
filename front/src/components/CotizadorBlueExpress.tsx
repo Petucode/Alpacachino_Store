@@ -29,6 +29,23 @@ export interface BlueXMeta {
   default_origin: { region: string; commune: string };
 }
 
+export interface BlueXCouponFeedback {
+  code: string;
+  valid: boolean;
+  message: string;
+  description?: string | null;
+  discount_type?: string;
+  discount_value?: number;
+  discount_amount: number;
+}
+
+export interface BlueXPointItem {
+  name: string;
+  address: string;
+  lat: number;
+  lon: number;
+}
+
 export interface BlueXQuoteResult {
   zone: string;
   selected_size: string;
@@ -42,7 +59,10 @@ export interface BlueXQuoteResult {
   delivery_type: "domicilio" | "punto_blue";
   price_punto_blue: number;
   price_domicilio: number;
+  subtotal_price?: number;
+  discount_amount?: number;
   quoted_price: number;
+  coupon?: BlueXCouponFeedback | null;
   estimated_days: string;
   reference_note: string;
 }
@@ -81,6 +101,8 @@ export interface BlueXShipment {
   declared_value: number;
   order_reference: string | null;
   quoted_price: number;
+  coupon_code?: string | null;
+  discount_amount?: number;
   estimated_days: string | null;
   tracking_number: string | null;
   status: string;
@@ -111,6 +133,9 @@ export function formatearFichaBlueExpress(s: Partial<BlueXShipment> & { quoted_p
     `Valor declarado: ${clp(Number(s.declared_value || 0))}`,
     s.order_reference ? `Ref. Pedido/SKU: ${s.order_reference}` : "",
     `--- Cotización ---`,
+    s.coupon_code && (s.discount_amount ?? 0) > 0
+      ? `Cupón aplicado: ${s.coupon_code} (-${clp(Number(s.discount_amount || 0))})`
+      : "",
     `Tarifa estimada: ${clp(Number(s.quoted_price || 0))} (${s.estimated_days || "según destino"})`,
     s.tracking_number ? `N° Seguimiento / OT: ${s.tracking_number}` : "",
   ]
@@ -180,7 +205,7 @@ export function imprimirEtiquetaBlueExpress(s: Partial<BlueXShipment>) {
     </div>
     <div class="sec">
       <div class="lbl">Contenido</div>
-      <div>${s.content_description || "Mangas / Cómics"} · Tarifa est.: <b>${clp(Number(s.quoted_price || 0))}</b></div>
+      <div>${s.content_description || "Mangas / Cómics"} · Tarifa est.: <b>${clp(Number(s.quoted_price || 0))}</b>${s.coupon_code && (s.discount_amount ?? 0) > 0 ? ` (Cupón ${s.coupon_code}: -${clp(Number(s.discount_amount || 0))})` : ""}</div>
       ${s.tracking_number ? `<div style="margin-top:6px;">OT / Seguimiento Blue Express: <b style="font-size:15px;">${s.tracking_number}</b></div>` : ""}
     </div>
   </div>
@@ -247,6 +272,14 @@ export default function CotizadorBlueExpress({
   const [trackingNumber, setTrackingNumber] = useState("");
   const [notes, setNotes] = useState("");
 
+  const [couponInput, setCouponInput] = useState("");
+  const [appliedCoupon, setAppliedCoupon] = useState("");
+  const [validatingCoupon, setValidatingCoupon] = useState(false);
+
+  const [nearbyPoints, setNearbyPoints] = useState<BlueXPointItem[]>([]);
+  const [buscandoPuntos, setBuscandoPuntos] = useState(false);
+  const [mapQuery, setMapQuery] = useState("Blue Express Copec Santiago, Región Metropolitana, Chile");
+
   const [quote, setQuote] = useState<BlueXQuoteResult | null>(null);
   const [cotizando, setCotizando] = useState(false);
   const [guardando, setGuardando] = useState(false);
@@ -262,7 +295,36 @@ export default function CotizadorBlueExpress({
     [regions, destRegion]
   );
 
-  // Cotizar automáticamente en vivo cuando cambia trayecto, talla, peso o medidas
+  // Actualizar mapa interactivo Blue Express / dirección con debounce (500ms)
+  useEffect(() => {
+    const timer = window.setTimeout(async () => {
+      if (deliveryType === "punto_blue") {
+        const qTerm = pickupPointName.trim();
+        const mq = `Blue Express Copec ${qTerm ? `${qTerm} ` : ""}${destCommune}, ${destRegion}, Chile`;
+        setMapQuery(mq);
+        setBuscandoPuntos(true);
+        try {
+          const res = await api.get("/shipping/bluex/points", {
+            params: { commune: destCommune, region: destRegion, ...(qTerm ? { q: qTerm } : {}) },
+          });
+          const d = res.data as { items: BlueXPointItem[]; map_query?: string };
+          setNearbyPoints(d.items ?? []);
+          if (d.map_query) setMapQuery(d.map_query);
+        } catch {
+          setNearbyPoints([]);
+        } finally {
+          setBuscandoPuntos(false);
+        }
+      } else {
+        setNearbyPoints([]);
+        const addr = [destStreet.trim(), destNumber.trim()].filter(Boolean).join(" ");
+        setMapQuery(`${addr ? `${addr}, ` : ""}${destCommune}, ${destRegion}, Chile`);
+      }
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [deliveryType, pickupPointName, destStreet, destNumber, destCommune, destRegion]);
+
+  // Cotizar automáticamente en vivo cuando cambia trayecto, talla, peso, medidas o cupón
   useEffect(() => {
     const timer = window.setTimeout(async () => {
       setCotizando(true);
@@ -279,6 +341,7 @@ export default function CotizadorBlueExpress({
           length_cm: Math.max(1, Number(lengthCm) || 15),
           width_cm: Math.max(1, Number(widthCm) || 12),
           height_cm: Math.max(1, Number(heightCm) || 8),
+          ...(appliedCoupon ? { coupon_code: appliedCoupon } : {}),
         });
         setQuote(res.data as BlueXQuoteResult);
       } catch {
@@ -288,7 +351,42 @@ export default function CotizadorBlueExpress({
       }
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [originRegion, originCommune, destRegion, destCommune, deliveryType, serviceType, sizeCode, weightKg, lengthCm, widthCm, heightCm]);
+  }, [originRegion, originCommune, destRegion, destCommune, deliveryType, serviceType, sizeCode, weightKg, lengthCm, widthCm, heightCm, appliedCoupon]);
+
+  const validarCupon = async () => {
+    const code = couponInput.trim().toUpperCase();
+    if (!code) {
+      setAppliedCoupon("");
+      return;
+    }
+    setValidatingCoupon(true);
+    try {
+      const res = await api.post("/shipping/bluex/quote", {
+        origin_region: originRegion,
+        origin_commune: originCommune,
+        dest_region: destRegion,
+        dest_commune: destCommune,
+        delivery_type: deliveryType,
+        service_type: serviceType,
+        size_code: sizeCode,
+        weight_kg: Math.max(0.05, Number(weightKg) || 0.5),
+        length_cm: Math.max(1, Number(lengthCm) || 15),
+        width_cm: Math.max(1, Number(widthCm) || 12),
+        height_cm: Math.max(1, Number(heightCm) || 8),
+        coupon_code: code,
+      });
+      const qRes = res.data as BlueXQuoteResult;
+      setQuote(qRes);
+      if (qRes.coupon?.valid) {
+        setAppliedCoupon(qRes.coupon.code);
+        setCouponInput(qRes.coupon.code);
+      } else {
+        setAppliedCoupon("");
+      }
+    } finally {
+      setValidatingCoupon(false);
+    }
+  };
 
   const elegirTalla = (s: BlueXSizeMeta) => {
     setSizeCode(s.code);
@@ -344,6 +442,7 @@ export default function CotizadorBlueExpress({
     content_description: contentDescription || "Mangas / Cómics",
     declared_value: Math.max(0, Math.round(Number(declaredValue) || 0)),
     order_reference: orderReference || null,
+    coupon_code: quote?.coupon?.valid ? quote.coupon.code : null,
     tracking_number: modo === "admin" ? trackingNumber || null : null,
     notes: notes || null,
   });
@@ -523,6 +622,65 @@ export default function CotizadorBlueExpress({
                 />
               </div>
             )}
+          </div>
+
+          {/* Mapa interactivo Blue Express / Dirección */}
+          <div className="rounded-xl border border-[#1877F2]/30 bg-[#1877F2]/5 p-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-bold text-tinta">
+                🗺️ {deliveryType === "punto_blue"
+                  ? `Mapa de Puntos Blue Express / Copec en ${destCommune}`
+                  : `Ubicación en mapa · ${destStreet.trim() ? `${destStreet} ${destNumber}, ` : ""}${destCommune}`}
+              </p>
+              <a
+                href="https://www.blue.cl/puntos-blue-express/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] font-bold text-[#1877F2] hover:underline"
+              >
+                Abrir mapa oficial Blue Express ↗
+              </a>
+            </div>
+
+            {deliveryType === "punto_blue" && (
+              <div className="space-y-1.5">
+                {buscandoPuntos && (
+                  <p className="text-[11px] text-tinta-suave">Buscando sucursales Copec / Blue Express cercanas…</p>
+                )}
+                {!buscandoPuntos && nearbyPoints.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {nearbyPoints.map((pt, idx) => (
+                      <button
+                        key={`${pt.lat}-${pt.lon}-${idx}`}
+                        type="button"
+                        onClick={() => {
+                          setPickupPointName(pt.address);
+                          setMapQuery(`${pt.address}, Chile`);
+                        }}
+                        className="rounded-full border border-[#1877F2]/30 bg-superficie px-2.5 py-1 text-[11px] font-medium text-tinta hover:border-[#1877F2] hover:bg-[#1877F2]/10 transition-colors"
+                      >
+                        📍 {pt.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="overflow-hidden rounded-lg border border-humo bg-superficie">
+              <iframe
+                title="Mapa Blue Express"
+                src={`https://maps.google.com/maps?q=${encodeURIComponent(mapQuery)}&t=&z=14&ie=UTF8&iwloc=&output=embed`}
+                className="w-full h-64 border-0"
+                loading="lazy"
+                referrerPolicy="no-referrer-when-downgrade"
+              />
+            </div>
+            <p className="text-[11px] text-tinta-suave">
+              {deliveryType === "punto_blue"
+                ? "Haz clic en un punto sugerido para autocompletarlo o escribe la calle/comuna para buscar tu Punto Blue / Copec más cercano."
+                : "Al escribir la calle y número en «Datos del destinatario», el mapa se actualiza automáticamente para verificar la ubicación."}
+            </p>
           </div>
         </fieldset>
 
@@ -724,12 +882,72 @@ export default function CotizadorBlueExpress({
       <aside className="panel p-5 space-y-4 lg:sticky lg:top-24 border-2 border-[#1877F2]/30">
         <div>
           <p className="text-xs font-bold uppercase tracking-wide text-[#1877F2]">Cotización Blue Express</p>
-          <p className="mt-1 font-display text-4xl font-extrabold text-tinta">
+          {quote?.coupon?.valid && (quote.discount_amount ?? 0) > 0 && (
+            <p className="mt-1 text-sm font-semibold text-tinta-suave line-through">
+              {clp(quote.subtotal_price ?? quote.quoted_price + (quote.discount_amount ?? 0))}
+            </p>
+          )}
+          <p className="mt-0.5 font-display text-4xl font-extrabold text-tinta">
             {quote ? clp(quote.quoted_price) : "…"}
           </p>
+          {quote?.coupon?.valid && (quote.discount_amount ?? 0) > 0 && (
+            <p className="mt-1 text-xs font-bold text-exito">
+              ✓ Ahorro {clp(quote.discount_amount ?? 0)} con cupón {quote.coupon.code}
+            </p>
+          )}
           <p className="text-xs text-tinta-suave mt-1">
             {cotizando ? "Calculando…" : quote?.estimated_days ? `Entrega estimada: ${quote.estimated_days}` : ""}
           </p>
+        </div>
+
+        {/* Validador de cupones Blue Express */}
+        <div className="space-y-2 border-t border-humo pt-3">
+          <label className="block text-xs font-bold text-tinta">🎟️ Cupón de descuento Blue Express</label>
+          <div className="flex gap-1.5">
+            <input
+              className="campo !py-1.5 !text-xs uppercase flex-1"
+              placeholder="Ej. BLUEX10 o PUNTOBLUE"
+              value={couponInput}
+              onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void validarCupon();
+                }
+              }}
+            />
+            {appliedCoupon ? (
+              <button
+                type="button"
+                className="btn btn-secundario !py-1.5 !px-3 text-xs"
+                onClick={() => {
+                  setAppliedCoupon("");
+                  setCouponInput("");
+                }}
+              >
+                Quitar
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={validatingCoupon || !couponInput.trim()}
+                className="btn btn-secundario !py-1.5 !px-3 text-xs font-bold"
+                onClick={() => void validarCupon()}
+              >
+                {validatingCoupon ? "…" : "Validar"}
+              </button>
+            )}
+          </div>
+          {quote?.coupon && (
+            <p
+              className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold ${
+                quote.coupon.valid ? "bg-exito-tenue text-exito" : "bg-alerta-tenue text-alerta"
+              }`}
+            >
+              {quote.coupon.valid ? "✓ " : "✗ "}
+              {quote.coupon.message}
+            </p>
+          )}
         </div>
 
         {quote && (
