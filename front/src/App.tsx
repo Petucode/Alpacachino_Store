@@ -7,6 +7,7 @@ import { useAuth } from "./store/auth";
 
 import Home from "./pages/Home";
 import Catalog from "./pages/Catalog";
+import Envios from "./pages/Envios";
 import ProductDetail from "./pages/ProductDetail";
 import Cart from "./pages/Cart";
 import Checkout from "./pages/Checkout";
@@ -52,6 +53,7 @@ export default function App() {
           <Route element={<Layout />}>
             <Route path="/" element={<Home />} />
             <Route path="/catalogo" element={<Catalog />} />
+            <Route path="/envios" element={<Envios />} />
             <Route path="/producto/:sku" element={<ProductDetail />} />
             <Route path="/carrito" element={<Cart />} />
             <Route path="/checkout" element={<Checkout />} />

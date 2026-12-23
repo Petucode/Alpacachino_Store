@@ -6,6 +6,7 @@ import { useAuth } from "../store/auth";
 import { Paginacion, textoEstado } from "../components/ui";
 import { clp, fechaHora } from "../lib/format";
 import CategoriasTab from "./admin/CategoriasTab";
+import EnviosBlueExpressTab from "./admin/EnviosBlueExpressTab";
 import IntegracionesTab from "./admin/IntegracionesTab";
 import ModeracionTab from "./admin/ModeracionTab";
 import ProductosTab from "./admin/ProductosTab";
@@ -89,6 +90,7 @@ type Tab =
   | "categorias"
   | "inventario"
   | "pedidos"
+  | "envios"
   | "moderacion"
   | "usuarios"
   | "integraciones";
@@ -139,6 +141,7 @@ export default function Admin() {
     { id: "categorias", label: "Categorías" },
     { id: "inventario", label: "Inventario" },
     { id: "pedidos", label: "Pedidos" },
+    { id: "envios", label: "Envíos Blue Express" },
     { id: "moderacion", label: "Moderación" },
     { id: "usuarios", label: "Usuarios" },
     { id: "integraciones", label: "Integraciones" },
@@ -172,6 +175,7 @@ export default function Admin() {
         {tab === "categorias" && <CategoriasTab />}
         {tab === "inventario" && <InventoryTab />}
         {tab === "pedidos" && <OrdersTab />}
+        {tab === "envios" && <EnviosBlueExpressTab />}
         {tab === "moderacion" && <ModeracionTab />}
         {tab === "usuarios" && <UsersTab />}
         {tab === "integraciones" && <IntegracionesTab />}
