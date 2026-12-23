@@ -70,6 +70,10 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
 
   const igQueued = ig?.status === "queued" || ig?.status === "edit_queued";
   const igDeleting = ig?.status === "delete_queued";
+  const igDeleted = ig?.status === "deleted";
+  const fbSold = mp?.status === "sold";
+  const fbSoldQueued = mp?.status === "sold_queued";
+  const fbSoldFailed = mp?.status === "sold_failed";
 
   const igBadge = (() => {
     if (ig?.status === "published") {
@@ -102,7 +106,17 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
           title="Eliminándose de Instagram"
           className="inline-flex items-center gap-1 rounded-full bg-alerta-tenue text-alerta px-2 py-0.5 text-[11px] font-bold"
         >
-          🗑 IG
+          🗑 IG…
+        </span>
+      );
+    }
+    if (igDeleted) {
+      return (
+        <span
+          title="Publicación eliminada de Instagram"
+          className="inline-flex items-center gap-1 rounded-full bg-nube-hondo text-tinta-suave px-2 py-0.5 text-[11px] font-semibold"
+        >
+          🗑 Borrado IG
         </span>
       );
     }
@@ -118,7 +132,31 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
 
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
-      {fbPublished ? (
+      {fbSold ? (
+        <a
+          href={directUrl || mp?.url || "https://www.facebook.com/marketplace/profile/1146411844/"}
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Marcado como vendido en Facebook Marketplace"
+          className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 text-emerald-700 px-2 py-0.5 text-[11px] font-bold hover:bg-emerald-500/25 transition-colors"
+        >
+          🏷️ Vendido FB
+        </a>
+      ) : fbSoldQueued ? (
+        <span
+          title="Marcándose como vendido en Facebook Marketplace (bot PC)"
+          className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 text-amber-700 px-2 py-0.5 text-[11px] font-bold"
+        >
+          ⏳ Vendiendo FB
+        </span>
+      ) : fbSoldFailed ? (
+        <span
+          title={mp?.note || "No se pudo marcar como vendido automáticamente en Marketplace"}
+          className="inline-flex items-center gap-1 rounded-full bg-alerta-tenue text-alerta px-2 py-0.5 text-[11px] font-bold"
+        >
+          ⚠️ Venta FB
+        </span>
+      ) : fbPublished ? (
         <a
           href={directUrl || "https://www.facebook.com/marketplace/profile/1146411844/"}
           target="_blank"
@@ -195,6 +233,38 @@ export default function ProductosTab() {
         : api.patch(`/products/admin/${p.id}`, { is_active: true }),
     onSuccess: refrescar,
     onError: (e) => setAviso({ tono: "error", texto: mensajeError(e, "No se pudo cambiar el estado.") }),
+  });
+
+  const marcarVendido = useMutation({
+    mutationFn: async (p: ProductoAdmin) => {
+      const res = await api.post(`/products/admin/${p.id}/mark-sold`);
+      return res.data as {
+        ok: boolean;
+        sku: string;
+        title: string;
+        channels?: {
+          marketplace?: Array<{ sku: string; status: string }>;
+          instagram?: Array<{ sku: string; status: string }>;
+          pc_online?: boolean;
+        };
+      };
+    },
+    onSuccess: (res) => {
+      refrescar();
+      const partes = ["desactivado en la tienda web (stock 0)"];
+      if ((res.channels?.marketplace?.length ?? 0) > 0) {
+        partes.push("en cola para marcar como VENDIDO en Facebook Marketplace");
+      }
+      if ((res.channels?.instagram?.length ?? 0) > 0) {
+        partes.push("en cola para ELIMINARSE de Instagram");
+      }
+      const estadoPc = res.channels?.pc_online ? "" : " (se ejecutará apenas se conecte el puente del PC)";
+      setAviso({
+        tono: res.channels?.pc_online ? "ok" : "atencion",
+        texto: `🏷️ «${res.title}» (${res.sku}): ${partes.join(", ")}${estadoPc}.`,
+      });
+    },
+    onError: (e) => setAviso({ tono: "error", texto: mensajeError(e, "No se pudo marcar el producto como vendido.") }),
   });
 
   const totalPaginas = data ? Math.max(1, Math.ceil(data.total / data.size)) : 1;
@@ -445,6 +515,23 @@ export default function ProductosTab() {
                       <button className="btn btn-secundario !px-3 !py-1.5" onClick={() => setFormulario(p)}>
                         Editar
                       </button>
+                      {p.is_active && (
+                        <button
+                          className="btn !border !border-emerald-600/30 !bg-emerald-500/10 !px-3 !py-1.5 !text-emerald-700 hover:!bg-emerald-500/20"
+                          disabled={marcarVendido.isPending}
+                          onClick={() => {
+                            const ok = window.confirm(
+                              `¿Marcar «${p.title}» (${p.sku}) como VENDIDO?\n\n` +
+                                "• Tienda web: se desactiva y su stock queda en 0.\n" +
+                                "• Facebook Marketplace: se marcará como vendido.\n" +
+                                "• Instagram: se eliminará la publicación."
+                            );
+                            if (ok) marcarVendido.mutate(p);
+                          }}
+                        >
+                          🏷️ Vendido
+                        </button>
+                      )}
                       <button
                         className="btn btn-secundario !px-3 !py-1.5"
                         disabled={cambiarActivo.isPending}

@@ -1852,6 +1852,14 @@ function ChannelBadge({ info, fallbackUrl }: { info: ChannelInfo | null; fallbac
       return <span className="text-alerta font-semibold" title={info.note ?? ""}>⚠ Error edición</span>;
     case "delete_queued":
       return <span className="text-amber-600 font-semibold">🗑 Borrando…</span>;
+    case "deleted":
+      return <span className="text-tinta-suave font-semibold" title={info.note ?? ""}>🗑 Borrado</span>;
+    case "sold_queued":
+      return <span className="text-amber-600 font-semibold" title="Marcando como vendido en Marketplace desde el PC">⏳ Marcando vendido</span>;
+    case "sold":
+      return link("🏷️ Vendido", "text-emerald-700");
+    case "sold_failed":
+      return <span className="text-alerta font-semibold" title={info.note ?? ""}>⚠️ Error vendido</span>;
     case "manual_delete":
       return link("⚠ Borrar a mano", "text-alerta");
     case "delete_failed":

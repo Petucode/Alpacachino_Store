@@ -713,6 +713,93 @@ def channels_delete(
     return {"ok": True, **retire_skus(db, body.skus, chans)}
 
 
+def mark_skus_sold(db: Session, items: list[dict]) -> dict:
+    """Marca productos como vendidos en Marketplace (bot PC) y los elimina de Instagram (bot PC) y Página FB."""
+    from app.api.routes.admin import _enqueue_bridge_command
+
+    ensure_channel_table(db)
+    skus = [str(it.get("sku") or "").strip() for it in items if it.get("sku")]
+    rows = _load_channel_rows(db, skus)
+    out: dict = {"marketplace": [], "instagram": [], "facebook_page": [], "pc_online": False, "failed": []}
+
+    for it in items:
+        sku = str(it.get("sku") or "").strip()
+        title = str(it.get("title") or "").strip()
+        if not sku:
+            continue
+
+        # 1. Facebook Marketplace -> marcar como vendido
+        mp_info = rows.get((sku, "marketplace"))
+        if mp_info and mp_info.get("status") not in ("sold", "deleted"):
+            try:
+                pc_on = _enqueue_bridge_command(
+                    db,
+                    "MP_MARK_SOLD",
+                    {
+                        "sku": sku,
+                        "title": title,
+                        "url": mp_info.get("url"),
+                        "external_id": mp_info.get("external_id"),
+                    },
+                )
+                if pc_on:
+                    out["pc_online"] = True
+                _upsert(
+                    db,
+                    sku,
+                    "marketplace",
+                    external_id=mp_info.get("external_id"),
+                    url=mp_info.get("url"),
+                    status="sold_queued",
+                    note="Marcando como vendido en Marketplace (bot PC)",
+                )
+                out["marketplace"].append({"sku": sku, "status": "sold_queued"})
+            except Exception as exc:  # noqa: BLE001
+                out["failed"].append({"sku": sku, "channel": "marketplace", "error": str(exc)[:200]})
+
+        # 2. Instagram -> eliminar publicación
+        ig_info = rows.get((sku, "instagram"))
+        if ig_info and ig_info.get("status") not in ("deleted", "delete_queued"):
+            try:
+                pc_on = _enqueue_bridge_command(
+                    db,
+                    "IG_DELETE",
+                    {"sku": sku, "url": ig_info.get("url")},
+                )
+                if pc_on:
+                    out["pc_online"] = True
+                _upsert(
+                    db,
+                    sku,
+                    "instagram",
+                    external_id=ig_info.get("external_id"),
+                    url=ig_info.get("url"),
+                    status="delete_queued",
+                    note="Eliminación por venta en cola del bot IG del PC",
+                )
+                out["instagram"].append({"sku": sku, "status": "delete_queued"})
+            except Exception as exc:  # noqa: BLE001
+                out["failed"].append({"sku": sku, "channel": "instagram", "error": str(exc)[:200]})
+
+        # 3. Página de Facebook (best-effort vía Graph API)
+        fp_info = rows.get((sku, "facebook_page"))
+        if fp_info and fp_info.get("status") == "published" and fp_info.get("external_id"):
+            try:
+                tok = _integration(db, PlatformType.FACEBOOK).credential_3
+                if tok:
+                    with httpx.Client(timeout=15) as c:
+                        r = c.delete(f"{sm.GRAPH_BASE}/{fp_info['external_id']}", params={"access_token": tok})
+                    data = r.json()
+                    if data.get("success") or r.status_code == 200:
+                        _upsert(db, sku, "facebook_page", external_id=None, url=None, status="deleted", note="Eliminado por venta")
+                        out["facebook_page"].append({"sku": sku, "status": "deleted"})
+            except Exception:  # noqa: BLE001
+                pass
+
+    db.commit()
+    return out
+
+
 # ── Escanear publicaciones existentes (IG / Página FB) y vincularlas a productos ──
 
 def _caption_info(caption: str) -> tuple[str, str] | None:

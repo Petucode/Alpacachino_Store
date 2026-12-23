@@ -973,6 +973,52 @@ def delete_product(
         db.rollback()
 
 
+@router.post("/admin/{product_id}/mark-sold")
+def mark_product_sold(
+    product_id: str,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Marca un producto como vendido: desactiva en web (stock 0), marca vendido en Marketplace y elimina en Instagram."""
+    try:
+        pid = uuid.UUID(product_id)
+    except ValueError:
+        raise HTTPException(400, "ID inválido")
+
+    product = db.get(Product, pid)
+    if not product:
+        raise HTTPException(404, "Producto no encontrado")
+
+    product.is_active = False
+    if product.inventory:
+        product.inventory.quantity = 0
+    ensure_lot_items_table(db)
+    db.execute(
+        text("UPDATE product_lot_items SET is_sold = true, updated_at = now() WHERE product_id = :pid"),
+        {"pid": product.id},
+    )
+    sku_sold = product.sku
+    title_sold = product.title
+    db.commit()
+
+    ch_res: dict = {"marketplace": [], "instagram": [], "facebook_page": [], "pc_online": False, "failed": []}
+    try:
+        from app.api.routes.admin_channels import mark_skus_sold
+
+        ch_res = mark_skus_sold(db, [{"sku": sku_sold, "title": title_sold}])
+    except Exception as exc:  # noqa: BLE001 - nunca bloquear la venta en tienda
+        db.rollback()
+        ch_res["failed"].append({"sku": sku_sold, "channel": "sync", "error": str(exc)[:200]})
+
+    return {
+        "ok": True,
+        "id": str(product.id),
+        "sku": sku_sold,
+        "title": title_sold,
+        "channels": ch_res,
+    }
+
+
 @router.post("/admin/{product_id}/cover", response_model=ProductOut)
 async def upload_cover(
     product_id: str,
