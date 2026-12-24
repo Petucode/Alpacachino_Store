@@ -608,7 +608,7 @@ def channels_publish(
     products = db.scalars(base.order_by(Product.sku)).all()
     existing = _load_channel_rows(db, [p.sku for p in products])
 
-    report = {"published": [], "failed": [], "queued_marketplace": 0, "queued_instagram": 0, "remaining": 0}
+    report = {"published": [], "failed": [], "queued_marketplace": 0, "queued_instagram": 0, "queued_facebook_page": 0, "remaining": 0}
     budget = max(1, min(body.batch_size, 10))
 
     for ch in chans:
@@ -638,6 +638,18 @@ def channels_publish(
             for p in todo:
                 _upsert(db, p.sku, "instagram", external_id=None, url=None, status="queued", note="En cola del bot IG del PC")
             report["queued_instagram"] += len(skus)
+            continue
+
+        if ch == "facebook_page":
+            if not todo:
+                continue
+            from app.api.routes.admin import _enqueue_bridge_command
+
+            skus = [p.sku for p in todo]
+            _enqueue_bridge_command(db, "FP_ENQUEUE", {"skus": skus})
+            for p in todo:
+                _upsert(db, p.sku, "facebook_page", external_id=None, url=None, status="queued", note="En cola del bot Página FB del PC")
+            report["queued_facebook_page"] += len(skus)
             continue
 
         for p in todo[:budget]:
@@ -672,16 +684,29 @@ def retire_skus(db: Session, skus: list[str], channels: list[str]) -> dict:
             if not info or info["status"] in ("deleted",):
                 continue
             try:
-                if ch == "facebook_page" and info.get("external_id"):
-                    tok = _integration(db, PlatformType.FACEBOOK).credential_3
-                    with httpx.Client(timeout=15) as c:
-                        r = c.delete(f"{sm.GRAPH_BASE}/{info['external_id']}", params={"access_token": tok})
-                    data = r.json()
-                    if data.get("success") or r.status_code == 200:
-                        _upsert(db, sku, ch, external_id=None, url=None, status="deleted")
-                        out["deleted"].append({"sku": sku, "channel": ch})
-                    else:
-                        raise ValueError(str(data)[:200])
+                if ch == "facebook_page":
+                    deleted_via_api = False
+                    if info.get("external_id"):
+                        try:
+                            tok = _integration(db, PlatformType.FACEBOOK).credential_3
+                            if tok:
+                                with httpx.Client(timeout=15) as c:
+                                    r = c.delete(f"{sm.GRAPH_BASE}/{info['external_id']}", params={"access_token": tok})
+                                data = r.json()
+                                if data.get("success") or r.status_code == 200:
+                                    _upsert(db, sku, ch, external_id=None, url=None, status="deleted")
+                                    out["deleted"].append({"sku": sku, "channel": ch})
+                                    deleted_via_api = True
+                        except Exception:  # noqa: BLE001
+                            deleted_via_api = False
+                    if not deleted_via_api and info.get("status") != "delete_queued":
+                        from app.api.routes.admin import _enqueue_bridge_command
+
+                        _enqueue_bridge_command(db, "FP_DELETE", {"sku": sku, "url": info.get("url")})
+                        _upsert(db, sku, ch, external_id=info.get("external_id"), url=info.get("url"), status="delete_queued",
+                                note="Eliminación en cola del bot Página FB del PC")
+                        out["queued_facebook_page"] = out.get("queued_facebook_page", [])
+                        out["queued_facebook_page"].append({"sku": sku, "channel": ch, "url": info.get("url")})
                 elif ch == "instagram":
                     from app.api.routes.admin import _enqueue_bridge_command
 
@@ -781,20 +806,44 @@ def mark_skus_sold(db: Session, items: list[dict]) -> dict:
             except Exception as exc:  # noqa: BLE001
                 out["failed"].append({"sku": sku, "channel": "instagram", "error": str(exc)[:200]})
 
-        # 3. Página de Facebook (best-effort vía Graph API)
+        # 3. Página de Facebook (best-effort vía Graph API, fallback a bot Selenium del PC)
         fp_info = rows.get((sku, "facebook_page"))
-        if fp_info and fp_info.get("status") == "published" and fp_info.get("external_id"):
-            try:
-                tok = _integration(db, PlatformType.FACEBOOK).credential_3
-                if tok:
-                    with httpx.Client(timeout=15) as c:
-                        r = c.delete(f"{sm.GRAPH_BASE}/{fp_info['external_id']}", params={"access_token": tok})
-                    data = r.json()
-                    if data.get("success") or r.status_code == 200:
-                        _upsert(db, sku, "facebook_page", external_id=None, url=None, status="deleted", note="Eliminado por venta")
-                        out["facebook_page"].append({"sku": sku, "status": "deleted"})
-            except Exception:  # noqa: BLE001
-                pass
+        if fp_info and fp_info.get("status") not in ("deleted", "delete_queued"):
+            deleted_fp = False
+            if fp_info.get("external_id"):
+                try:
+                    tok = _integration(db, PlatformType.FACEBOOK).credential_3
+                    if tok:
+                        with httpx.Client(timeout=15) as c:
+                            r = c.delete(f"{sm.GRAPH_BASE}/{fp_info['external_id']}", params={"access_token": tok})
+                        data = r.json()
+                        if data.get("success") or r.status_code == 200:
+                            _upsert(db, sku, "facebook_page", external_id=None, url=None, status="deleted", note="Eliminado por venta")
+                            out["facebook_page"].append({"sku": sku, "status": "deleted"})
+                            deleted_fp = True
+                except Exception:  # noqa: BLE001
+                    deleted_fp = False
+            if not deleted_fp:
+                try:
+                    pc_on = _enqueue_bridge_command(
+                        db,
+                        "FP_DELETE",
+                        {"sku": sku, "url": fp_info.get("url")},
+                    )
+                    if pc_on:
+                        out["pc_online"] = True
+                    _upsert(
+                        db,
+                        sku,
+                        "facebook_page",
+                        external_id=fp_info.get("external_id"),
+                        url=fp_info.get("url"),
+                        status="delete_queued",
+                        note="Eliminación por venta en cola del bot Página FB del PC",
+                    )
+                    out["facebook_page"].append({"sku": sku, "status": "delete_queued"})
+                except Exception as exc:  # noqa: BLE001
+                    out["failed"].append({"sku": sku, "channel": "facebook_page", "error": str(exc)[:200]})
 
     db.commit()
     return out
@@ -875,6 +924,20 @@ def channels_scan_existing(
                 "linked": 0,
                 "unmatched": [],
                 "message": "La API de Meta está bloqueada; el escaneo de @alpacachino_store se envió al bot local del PC.",
+            }
+        if source == "facebook_page":
+            from app.api.routes.admin import _enqueue_bridge_command
+
+            pc_online = _enqueue_bridge_command(db, "FP_SCAN", {"source": "facebook_page"})
+            db.commit()
+            return {
+                "ok": True,
+                "queued_pc": True,
+                "pc_online": pc_online,
+                "scanned": 0,
+                "linked": 0,
+                "unmatched": [],
+                "message": "La API de Meta está bloqueada; el escaneo de la Página de Facebook se envió al bot local del PC.",
             }
         raise HTTPException(502, str(exc)) from exc
 

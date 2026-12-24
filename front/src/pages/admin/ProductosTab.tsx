@@ -130,6 +130,57 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
     );
   })();
 
+  const fpQueued = fp?.status === "queued" || fp?.status === "edit_queued";
+  const fpDeleting = fp?.status === "delete_queued";
+  const fpDeleted = fp?.status === "deleted";
+
+  const fpBadge = (() => {
+    if (fp?.status === "published") {
+      return (
+        <a
+          href={fp.url || "https://www.facebook.com/profile.php?id=61595944425685"}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={fp.url ? "Abrir publicación en Página de Facebook" : "Abrir Página de Facebook Alpacachino Store"}
+          className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 text-indigo-700 px-2 py-0.5 text-[11px] font-bold hover:bg-indigo-500/25 transition-colors"
+        >
+          Pág. FB ↗
+        </a>
+      );
+    }
+    if (fpQueued) {
+      return (
+        <span
+          title="En cola para publicarse en Página de Facebook"
+          className="inline-flex items-center gap-1 rounded-full bg-indigo-500/10 text-indigo-700 px-2 py-0.5 text-[11px] font-bold"
+        >
+          ⏳ Pág. FB
+        </span>
+      );
+    }
+    if (fpDeleting) {
+      return (
+        <span
+          title="Eliminándose de Página de Facebook"
+          className="inline-flex items-center gap-1 rounded-full bg-alerta-tenue text-alerta px-2 py-0.5 text-[11px] font-bold"
+        >
+          🗑 Pág. FB…
+        </span>
+      );
+    }
+    if (fpDeleted) {
+      return (
+        <span
+          title="Eliminado de Página de Facebook"
+          className="inline-flex items-center gap-1 rounded-full bg-nube-hondo text-tinta-suave px-2 py-0.5 text-[11px] font-semibold"
+        >
+          🗑 Borrado Pág. FB
+        </span>
+      );
+    }
+    return null;
+  })();
+
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
       {fbSold ? (
@@ -187,6 +238,7 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
         </span>
       )}
 
+      {fpBadge}
       {igBadge}
     </span>
   );
@@ -198,8 +250,14 @@ export default function ProductosTab() {
   const [fbFilter, setFbFilter] = useState<FiltroFB>("all");
   const [pagina, setPagina] = useState(1);
   const [aviso, setAviso] = useState<{ tono: "ok" | "error" | "atencion"; texto: string } | null>(null);
+  const [vendiendoId, setVendiendoId] = useState<string | null>(null);
+  const [sincronizandoVendidos, setSincronizandoVendidos] = useState(false);
   // null = formulario cerrado; "nuevo" = crear; si no, el id del producto en edición.
   const [formulario, setFormulario] = useState<null | "nuevo" | ProductoAdmin>(null);
+
+  const notificar = (tono: "ok" | "error" | "atencion", texto: string) => {
+    setAviso({ tono, texto });
+  };
 
   const { data, isLoading, error } = useQuery({
     queryKey: ["admin-productos", q, fbFilter, pagina],
@@ -237,6 +295,7 @@ export default function ProductosTab() {
 
   const marcarVendido = useMutation({
     mutationFn: async (p: ProductoAdmin) => {
+      setVendiendoId(p.id);
       const res = await api.post(`/products/admin/${p.id}/mark-sold`);
       return res.data as {
         ok: boolean;
@@ -245,11 +304,13 @@ export default function ProductosTab() {
         channels?: {
           marketplace?: Array<{ sku: string; status: string }>;
           instagram?: Array<{ sku: string; status: string }>;
+          facebook_page?: Array<{ sku: string; status: string }>;
           pc_online?: boolean;
         };
       };
     },
     onSuccess: (res) => {
+      setVendiendoId(null);
       refrescar();
       const partes = ["desactivado en la tienda web (stock 0)"];
       if ((res.channels?.marketplace?.length ?? 0) > 0) {
@@ -258,14 +319,36 @@ export default function ProductosTab() {
       if ((res.channels?.instagram?.length ?? 0) > 0) {
         partes.push("en cola para ELIMINARSE de Instagram");
       }
+      if ((res.channels?.facebook_page?.length ?? 0) > 0) {
+        partes.push("en cola para ELIMINARSE de Página FB");
+      }
       const estadoPc = res.channels?.pc_online ? "" : " (se ejecutará apenas se conecte el puente del PC)";
-      setAviso({
-        tono: res.channels?.pc_online ? "ok" : "atencion",
-        texto: `🏷️ «${res.title}» (${res.sku}): ${partes.join(", ")}${estadoPc}.`,
-      });
+      notificar(
+        res.channels?.pc_online ? "ok" : "atencion",
+        `🏷️ «${res.title}» (${res.sku}): ${partes.join(", ")}${estadoPc}.`
+      );
     },
-    onError: (e) => setAviso({ tono: "error", texto: mensajeError(e, "No se pudo marcar el producto como vendido.") }),
+    onError: (e) => {
+      setVendiendoId(null);
+      notificar("error", mensajeError(e, "No se pudo marcar el producto como vendido."));
+    },
   });
+
+  const sincronizarVendidosDesdeFB = async () => {
+    setSincronizandoVendidos(true);
+    try {
+      await api.post("/admin/integrations/marketplace-bot/command", { type: "SYNC_SOLD_FROM_FB", payload: {} });
+      notificar(
+        "ok",
+        "Escaneo de productos vendidos en Facebook Marketplace iniciado en el PC. Los que estén vendidos se desactivarán en la web y se eliminarán de Instagram y Página FB."
+      );
+      setTimeout(() => refrescar(), 8000);
+    } catch (err) {
+      notificar("error", mensajeError(err, "No se pudo iniciar la sincronización de vendidos desde Facebook."));
+    } finally {
+      setSincronizandoVendidos(false);
+    }
+  };
 
   const totalPaginas = data ? Math.max(1, Math.ceil(data.total / data.size)) : 1;
   const summary = data?.summary;
@@ -399,14 +482,24 @@ export default function ProductosTab() {
                 🔗 {summary.fb_urls_linked ?? 0} / {summary.on_facebook} enlaces directos
               </span>
             </div>
-            <button
-              type="button"
-              className="btn btn-secundario !py-1.5 !px-3 text-xs font-semibold"
-              disabled={sincronizandoMetricas}
-              onClick={() => void pedirCosechaMetricas()}
-            >
-              {sincronizandoMetricas ? "Solicitando…" : "🔄 Sincronizar enlaces y métricas FB"}
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="btn btn-secundario !py-1.5 !px-3 text-xs font-semibold"
+                disabled={sincronizandoMetricas}
+                onClick={() => void pedirCosechaMetricas()}
+              >
+                {sincronizandoMetricas ? "Solicitando…" : "🔄 Sincronizar enlaces y métricas FB"}
+              </button>
+              <button
+                type="button"
+                className="btn !border !border-emerald-600/35 !bg-emerald-500/10 !py-1.5 !px-3 text-xs font-semibold !text-emerald-800 hover:!bg-emerald-500/20"
+                disabled={sincronizandoVendidos}
+                onClick={() => void sincronizarVendidosDesdeFB()}
+              >
+                {sincronizandoVendidos ? "Enviando…" : "🔄 Sincronizar vendidos desde FB"}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -524,12 +617,12 @@ export default function ProductosTab() {
                               `¿Marcar «${p.title}» (${p.sku}) como VENDIDO?\n\n` +
                                 "• Tienda web: se desactiva y su stock queda en 0.\n" +
                                 "• Facebook Marketplace: se marcará como vendido.\n" +
-                                "• Instagram: se eliminará la publicación."
+                                "• Instagram y Página FB: se eliminará la publicación."
                             );
                             if (ok) marcarVendido.mutate(p);
                           }}
                         >
-                          🏷️ Vendido
+                          {vendiendoId === p.id ? "⏳ Vendiendo…" : "🏷️ Vendido"}
                         </button>
                       )}
                       <button
@@ -549,6 +642,22 @@ export default function ProductosTab() {
       )}
 
       <Paginacion pagina={pagina} totalPaginas={totalPaginas} onCambio={setPagina} />
+
+      {aviso && (
+        <div className="fixed bottom-4 right-4 z-50 max-w-md shadow-xl">
+          <div className="relative">
+            <Aviso tono={aviso.tono}>{aviso.texto}</Aviso>
+            <button
+              type="button"
+              aria-label="Cerrar aviso"
+              onClick={() => setAviso(null)}
+              className="absolute right-2 top-2 rounded px-1.5 py-0.5 text-xs font-bold opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
