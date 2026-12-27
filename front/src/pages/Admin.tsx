@@ -9,6 +9,7 @@ import CategoriasTab from "./admin/CategoriasTab";
 import EnviosBlueExpressTab from "./admin/EnviosBlueExpressTab";
 import IntegracionesTab from "./admin/IntegracionesTab";
 import ModeracionTab from "./admin/ModeracionTab";
+import MonitoreoTab from "./admin/MonitoreoTab";
 import ProductosTab from "./admin/ProductosTab";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
@@ -93,7 +94,8 @@ type Tab =
   | "envios"
   | "moderacion"
   | "usuarios"
-  | "integraciones";
+  | "integraciones"
+  | "monitoreo";
 
 const ORDER_STATUSES = [
   "pending",
@@ -145,6 +147,7 @@ export default function Admin() {
     { id: "moderacion", label: "Moderación" },
     { id: "usuarios", label: "Usuarios" },
     { id: "integraciones", label: "Integraciones" },
+    { id: "monitoreo", label: "Monitoreo" },
   ];
 
   return (
@@ -179,6 +182,7 @@ export default function Admin() {
         {tab === "moderacion" && <ModeracionTab />}
         {tab === "usuarios" && <UsersTab />}
         {tab === "integraciones" && <IntegracionesTab />}
+        {tab === "monitoreo" && <MonitoreoTab />}
       </div>
     </div>
   );

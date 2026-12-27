@@ -860,7 +860,12 @@ def send_marketplace_bot_remote_command(
     """Encola un comando remoto en Supabase para que el PC local lo ejecute en < 2.5 segundos."""
     allowed = {
         "SKIP_WAIT", "PAUSE", "RESUME", "START_DAEMON", "STOP_DAEMON",
-        "UPDATE_CONFIG", "CAPTURE_FRAME", "INGEST_NEW_BATCH", "EDIT_POST", "MP_EDIT", "HARVEST_INSIGHTS",
+        "UPDATE_CONFIG", "CAPTURE_FRAME", "INGEST_NEW_BATCH", "EDIT_POST", "MP_EDIT",
+        "HARVEST_INSIGHTS", "SYNC_SOLD_FROM_FB",
+        "IG_START", "IG_STOP", "IG_PAUSE", "IG_RESUME", "IG_SKIP_WAIT",
+        "IG_CAPTURE_FRAME", "IG_UPDATE_CONFIG", "IG_ENQUEUE_MISSING", "IG_SCAN",
+        "FP_START", "FP_STOP", "FP_PAUSE", "FP_RESUME", "FP_SKIP_WAIT",
+        "FP_CAPTURE_FRAME", "FP_UPDATE_CONFIG", "FP_ENQUEUE_MISSING", "FP_SCAN",
     }
     cmd_type = body.type.strip().upper()
     if cmd_type not in allowed:
