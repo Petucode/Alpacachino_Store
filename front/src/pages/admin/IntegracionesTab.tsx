@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { Aviso, Cargando, ErrorCarga } from "../../components/ui";
 import { mensajeError } from "./comun";
-import GoogleDrivePanel from "./GoogleDrivePanel";
+import GoogleDrivePanel, { GoogleDriveIntegrationCard } from "./GoogleDrivePanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -209,6 +209,7 @@ export default function IntegracionesTab() {
   const queryClient = useQueryClient();
   const [aviso, setAviso] = useState<{ tono: "ok" | "error"; texto: string } | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal | null>(null);
+  const [driveConfigTick, setDriveConfigTick] = useState(0);
 
   // Formulario de configuración
   const [formValues, setFormValues] = useState<Record<string, string>>({
@@ -421,13 +422,17 @@ export default function IntegracionesTab() {
       <ChannelsMatrixPanel onNotify={(tono, texto) => setAviso({ tono, texto })} />
 
       {/* Respaldo en Tiempo Real con Google Drive */}
-      <GoogleDrivePanel onNotify={(tono, texto) => setAviso({ tono, texto })} />
+      <GoogleDrivePanel openConfigTick={driveConfigTick} onNotify={(tono, texto) => setAviso({ tono, texto })} />
 
       {/* Centro de Sincronización Masiva: Catálogo Web + Portadas WebP + Marketplace */}
       <CatalogSyncHub onNotify={(tono, texto) => setAviso({ tono, texto })} />
 
       {/* Grid de tarjetas */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <GoogleDriveIntegrationCard
+          onOpenConfig={() => setDriveConfigTick((n) => n + 1)}
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
         {PLATFORMS.map((platform) => {
           const integration = integracionesMap.get(platform.id);
           const isConnected = integration?.is_connected ?? false;

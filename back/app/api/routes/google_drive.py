@@ -1,10 +1,14 @@
 """Integración y respaldo en tiempo real con Google Drive (AlpacachinoStore).
 
-Soporta 3 modos de operación sin gastar créditos de IA:
-  - ``apps_script`` (Recomendado 24/7): Google Apps Script Web App conectado a la
-    carpeta ``Imagenes_Alpacachino``. Funciona desde Render incluso con el PC apagado.
-  - ``oauth2``: API REST Google Drive v3 directa con refresh_token persistente.
-  - ``pc_bridge``: Encola tareas ``DRIVE_SYNC_PRODUCT`` / ``DRIVE_SYNC_ALL`` al PC local.
+Principio: **La web manda**.
+  - Mantiene las carpetas de `Imagenes_Alpacachino` (ID `1LSRHjn-3HJlfHHVZ6iJ8hqKu6gn2Iq5j`)
+    en sincronía con los productos activos de la tienda web.
+  - Empareja productos `ALP-XXXX` y `MP-*` con sus carpetas numeradas existentes (`<num>_*`)
+    extrayendo el número desde `SKU` o desde `/carpetas/<num>/` en `cover_url`.
+  - Cuando un producto se vende o desactiva, mueve su carpeta automáticamente a la subcarpeta
+    `Vendidos` dentro de `Imagenes_Alpacachino` (y lo devuelve si se reactiva).
+  - Permite conciliar **Web ↔ Drive** en 1 clic: vincula carpetas existentes, limpia
+    duplicados `MP-*` redundantes, mueve vendidos a `Vendidos` y sube solo lo faltante o cambiado.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import require_admin
@@ -36,6 +40,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin/integrations/google-drive", tags=["google-drive"])
 
 DEFAULT_DRIVE_FOLDER_ID = "1LSRHjn-3HJlfHHVZ6iJ8hqKu6gn2Iq5j"
+VENDIDOS_FOLDER_NAME = "Vendidos"
 
 _DRIVE_DDL = """
 CREATE TABLE IF NOT EXISTS google_drive_sync_config (
@@ -49,6 +54,8 @@ CREATE TABLE IF NOT EXISTS google_drive_sync_config (
     oauth_refresh_token text,
     realtime_enabled boolean NOT NULL DEFAULT true,
     auto_backup_catalog boolean NOT NULL DEFAULT true,
+    vendidos_folder_id text,
+    last_reconcile_json text,
     last_sync_at timestamptz,
     last_sync_status text,
     last_error text,
@@ -74,17 +81,21 @@ CREATE INDEX IF NOT EXISTS ix_gdrive_prod_status ON google_drive_product_sync(st
 
 _ddl_done = False
 _sync_all_lock = threading.Lock()
+_sync_cancel_event = threading.Event()
 _SYNC_ALL_STATE: dict = {
     "running": False,
+    "job_type": None,  # "sync_all" | "reconcile"
     "total": 0,
     "done": 0,
     "synced": 0,
     "errors": 0,
     "current_sku": None,
+    "phase": None,
     "started_at": None,
     "finished_at": None,
     "last_error": None,
     "excel_backed_up": False,
+    "cancelled": False,
 }
 
 
@@ -93,6 +104,8 @@ def ensure_drive_tables(db: Session) -> None:
     if _ddl_done:
         return
     db.execute(text(_DRIVE_DDL))
+    db.execute(text("ALTER TABLE google_drive_sync_config ADD COLUMN IF NOT EXISTS vendidos_folder_id text"))
+    db.execute(text("ALTER TABLE google_drive_sync_config ADD COLUMN IF NOT EXISTS last_reconcile_json text"))
     db.execute(text("ALTER TABLE google_drive_sync_config ENABLE ROW LEVEL SECURITY"))
     db.execute(text("ALTER TABLE google_drive_product_sync ENABLE ROW LEVEL SECURITY"))
     row = db.execute(text("SELECT id FROM google_drive_sync_config WHERE id = 1")).first()
@@ -116,7 +129,8 @@ def _get_config(db: Session) -> dict:
             "SELECT folder_id, mode, webhook_url, webhook_secret, "
             "       oauth_client_id, oauth_client_secret, oauth_refresh_token, "
             "       realtime_enabled, auto_backup_catalog, "
-            "       last_sync_at, last_sync_status, last_error, updated_at "
+            "       last_sync_at, last_sync_status, last_error, updated_at, "
+            "       vendidos_folder_id, last_reconcile_json "
             "FROM google_drive_sync_config WHERE id = 1"
         )
     ).first()
@@ -144,6 +158,8 @@ def _get_config(db: Session) -> dict:
             "last_sync_status": None,
             "last_error": None,
             "updated_at": None,
+            "vendidos_folder_id": None,
+            "last_reconcile_json": None,
         }
     return {
         "folder_id": row[0] or DEFAULT_DRIVE_FOLDER_ID,
@@ -159,6 +175,8 @@ def _get_config(db: Session) -> dict:
         "last_sync_status": row[10],
         "last_error": row[11],
         "updated_at": row[12].isoformat() if row[12] else None,
+        "vendidos_folder_id": row[13],
+        "last_reconcile_json": row[14],
     }
 
 
@@ -186,13 +204,20 @@ def _sanitize_folder_name(raw: str, max_len: int = 58) -> str:
     return cleaned or "Producto_Alpacachino"
 
 
-def _sku_numeric_id(sku: str) -> str | None:
-    m = re.match(r"^ALP-0*(\d+)$", str(sku or "").strip(), flags=re.IGNORECASE)
-    return m.group(1) if m else None
+def _product_catalog_num(sku: str, cover_url: str | None = None) -> str | None:
+    """Devuelve el número de carpeta canónico (`10`, `206`, ...) para ALP-XXXX o MP-*."""
+    m_alp = re.match(r"^ALP-0*(\d+)$", str(sku or "").strip(), flags=re.IGNORECASE)
+    if m_alp:
+        return m_alp.group(1)
+    if cover_url:
+        m_cov = re.search(r"/carpetas/(\d+)/", str(cover_url))
+        if m_cov:
+            return str(int(m_cov.group(1)))
+    return None
 
 
-def _default_folder_name(sku: str, title: str) -> str:
-    num = _sku_numeric_id(sku)
+def _default_folder_name(sku: str, title: str, cover_url: str | None = None) -> str:
+    num = _product_catalog_num(sku, cover_url)
     prefix = num if num else sku
     return _sanitize_folder_name(f"{prefix}_{title}", max_len=58)
 
@@ -233,21 +258,26 @@ def _build_ficha_text(product: Product, gallery_urls: list[str], orig_url: str |
 
 
 def render_apps_script_code(folder_id: str, secret: str) -> str:
-    """Genera el código Google Apps Script listo para pegar (24/7 sin PC)."""
+    """Genera el código Google Apps Script v2 listo para pegar (24/7 sin PC, soporta Vendidos y Conciliación)."""
     return f"""/**
- * Alpacachino Store — Puente Automático Google Drive (Tiempo Real 24/7)
- * =====================================================================
- * Instrucciones (1 sola vez, ~2 minutos):
- *   1. Ve a https://script.google.com/home/start y crea un "Nuevo proyecto".
- *   2. Borra todo el contenido de Code.gs y pega este archivo completo.
- *   3. Haz clic en "Implementar" -> "Nueva implementación" -> tipo "Aplicación web".
+ * Alpacachino Store — Puente Automático Google Drive v2 (Tiempo Real 24/7)
+ * ========================================================================
+ * Soporta: respaldo incremental, conciliación Web <-> Drive, limpieza de
+ * duplicados MP-* y movimiento automático de vendidos a la carpeta "Vendidos".
+ *
+ * Pasos (1 sola vez, ~2 minutos, usando alpacachino.store@gmail.com):
+ *   1. Ve a https://script.google.com/home/start y crea/abre tu proyecto.
+ *   2. Borra todo Code.gs y pega este código completo.
+ *   3. Si es primera vez: Implementar -> Nueva implementación -> Aplicación web.
+ *      Si estás actualizando a v2: Implementar -> Gestionar implementaciones
+ *      -> editar (lápiz) -> Nueva versión -> Implementar (mantiene la misma URL).
  *      - Ejecutar como: "Yo"
  *      - Quién tiene acceso: "Cualquier persona"
- *   4. Autoriza el acceso a Drive y copia la URL que termina en /exec.
- *   5. Pégala en Alpacachino Store -> Admin -> Integraciones -> Google Drive.
+ *   4. Pega la URL /exec en Admin -> Integraciones -> Google Drive.
  */
 const ROOT_FOLDER_ID = '{folder_id}';
 const SECRET = '{secret}';
+const VENDIDOS_NAME = 'Vendidos';
 
 function jsonResp(obj) {{
   return ContentService
@@ -255,30 +285,68 @@ function jsonResp(obj) {{
     .setMimeType(ContentService.MimeType.JSON);
 }}
 
+function getOrCreateVendidos(root, createIfMissing) {{
+  const it = root.getFoldersByName(VENDIDOS_NAME);
+  if (it.hasNext()) return it.next();
+  if (!createIfMissing) return null;
+  return root.createFolder(VENDIDOS_NAME);
+}}
+
+function findFolderIn(parent, opts) {{
+  const prefixes = [];
+  if (opts.catalog_num) prefixes.push(String(opts.catalog_num) + '_');
+  if (opts.sku) prefixes.push(String(opts.sku) + '_');
+  const wantedName = opts.folder_name || '';
+
+  const it = parent.getFolders();
+  let exactMatch = null;
+  let prefixMatch = null;
+  while (it.hasNext()) {{
+    const f = it.next();
+    const nm = f.getName();
+    if (nm === VENDIDOS_NAME) continue;
+    if (wantedName && nm === wantedName) {{ exactMatch = f; break; }}
+    if (opts.sku && nm === opts.sku) {{ exactMatch = f; break; }}
+    for (let i = 0; i < prefixes.length; i++) {{
+      if (nm.indexOf(prefixes[i]) === 0) {{
+        // Preferir carpeta numerada (<num>_*) antes que MP-*
+        if (!prefixMatch || (i === 0 && opts.catalog_num)) prefixMatch = f;
+        break;
+      }}
+    }}
+  }}
+  return exactMatch || prefixMatch;
+}}
+
 function findOrCreateSubfolder(root, opts) {{
   // 1) Por ID guardado
   if (opts.existing_folder_id) {{
     try {{
       const f = DriveApp.getFolderById(opts.existing_folder_id);
-      if (!f.isTrashed()) return f;
+      if (!f.isTrashed()) {{
+        if (opts.ensure_active) {{
+          try {{ f.moveTo(root); }} catch (e) {{}}
+        }}
+        return f;
+      }}
     }} catch (e) {{}}
   }}
-  // 2) Buscar coincidencias en raíz sin duplicar (<num>_* o <SKU>_* o nombre exacto)
-  const prefixes = [];
-  if (opts.catalog_num) prefixes.push(String(opts.catalog_num) + '_');
-  if (opts.sku) prefixes.push(String(opts.sku) + '_');
-  const wantedName = opts.folder_name || (opts.sku + '_Producto');
+  // 2) Buscar en raíz (priorizando <catalog_num>_* para no duplicar MP-*)
+  const inRoot = findFolderIn(root, opts);
+  if (inRoot) return inRoot;
 
-  const it = root.getFolders();
-  while (it.hasNext()) {{
-    const f = it.next();
-    const nm = f.getName();
-    if (nm === wantedName || nm === opts.sku) return f;
-    for (let i = 0; i < prefixes.length; i++) {{
-      if (nm.indexOf(prefixes[i]) === 0) return f;
+  // 3) Si se pide asegurar activo, revisar si estaba en Vendidos y regresarlo
+  if (opts.ensure_active) {{
+    const vend = getOrCreateVendidos(root, false);
+    if (vend) {{
+      const inVend = findFolderIn(vend, opts);
+      if (inVend) {{
+        try {{ inVend.moveTo(root); }} catch (e) {{}}
+        return inVend;
+      }}
     }}
   }}
-  return root.createFolder(wantedName);
+  return root.createFolder(opts.folder_name || (opts.sku + '_Producto'));
 }}
 
 function upsertFiles(folder, files) {{
@@ -290,7 +358,6 @@ function upsertFiles(folder, files) {{
     const bytes = Utilities.base64Decode(item.content_base64);
     const blob = Utilities.newBlob(bytes, mime, fname);
 
-    // Eliminar versiones previas con el mismo nombre para no duplicar
     const existing = folder.getFilesByName(fname);
     while (existing.hasNext()) {{
       existing.next().setTrashed(true);
@@ -314,13 +381,53 @@ function doPost(e) {{
     if (action === 'ping') {{
       let count = 0;
       const it = root.getFolders();
-      while (it.hasNext()) {{ it.next(); count++; }}
+      while (it.hasNext()) {{
+        const f = it.next();
+        if (f.getName() !== VENDIDOS_NAME) count++;
+      }}
+      const vend = getOrCreateVendidos(root, false);
+      let vendCount = 0;
+      if (vend) {{
+        const vit = vend.getFolders();
+        while (vit.hasNext()) {{ vit.next(); vendCount++; }}
+      }}
       return jsonResp({{
         ok: true,
+        version: 2,
         folder_id: root.getId(),
         folder_name: root.getName(),
         folder_url: root.getUrl(),
         subfolders_count: count,
+        vendidos_folder_id: vend ? vend.getId() : null,
+        vendidos_folder_url: vend ? vend.getUrl() : null,
+        vendidos_count: vendCount,
+      }});
+    }}
+
+    if (action === 'list_all_folders') {{
+      const active = [];
+      const it = root.getFolders();
+      while (it.hasNext()) {{
+        const f = it.next();
+        const nm = f.getName();
+        if (nm === VENDIDOS_NAME || nm === '_Catalogo_y_Herramientas') continue;
+        active.push({{ id: f.getId(), name: nm, url: f.getUrl() }});
+      }}
+      const vend = getOrCreateVendidos(root, false);
+      const sold = [];
+      if (vend) {{
+        const vit = vend.getFolders();
+        while (vit.hasNext()) {{
+          const f = vit.next();
+          sold.push({{ id: f.getId(), name: f.getName(), url: f.getUrl() }});
+        }}
+      }}
+      return jsonResp({{
+        ok: true,
+        active_folders: active,
+        sold_folders: sold,
+        vendidos_folder_id: vend ? vend.getId() : null,
+        vendidos_folder_url: vend ? vend.getUrl() : null,
       }});
     }}
 
@@ -340,12 +447,92 @@ function doPost(e) {{
       return jsonResp({{ ok: true, items: items }});
     }}
 
+    if (action === 'move_to_sold') {{
+      const vend = getOrCreateVendidos(root, true);
+      let sub = null;
+      if (body.existing_folder_id) {{
+        try {{
+          const f = DriveApp.getFolderById(body.existing_folder_id);
+          if (!f.isTrashed()) sub = f;
+        }} catch (e) {{}}
+      }}
+      if (!sub) {{
+        sub = findFolderIn(root, {{ catalog_num: body.catalog_num, sku: body.sku, folder_name: body.folder_name }});
+      }}
+      if (!sub) {{
+        sub = findFolderIn(vend, {{ catalog_num: body.catalog_num, sku: body.sku, folder_name: body.folder_name }});
+      }}
+      if (!sub) {{
+        return jsonResp({{
+          ok: true,
+          moved: false,
+          not_found: true,
+          vendidos_folder_id: vend.getId(),
+          vendidos_folder_url: vend.getUrl(),
+        }});
+      }}
+      sub.moveTo(vend);
+      if (body.files && body.files.length > 0) {{
+        upsertFiles(sub, body.files);
+      }}
+      return jsonResp({{
+        ok: true,
+        moved: true,
+        folder_id: sub.getId(),
+        folder_name: sub.getName(),
+        folder_url: sub.getUrl(),
+        vendidos_folder_id: vend.getId(),
+        vendidos_folder_url: vend.getUrl(),
+      }});
+    }}
+
+    if (action === 'move_to_active') {{
+      const vend = getOrCreateVendidos(root, false);
+      let sub = null;
+      if (body.existing_folder_id) {{
+        try {{
+          const f = DriveApp.getFolderById(body.existing_folder_id);
+          if (!f.isTrashed()) sub = f;
+        }} catch (e) {{}}
+      }}
+      if (!sub && vend) {{
+        sub = findFolderIn(vend, {{ catalog_num: body.catalog_num, sku: body.sku, folder_name: body.folder_name }});
+      }}
+      if (!sub) {{
+        return jsonResp({{ ok: true, moved: false, not_found: true }});
+      }}
+      sub.moveTo(root);
+      return jsonResp({{
+        ok: true,
+        moved: true,
+        folder_id: sub.getId(),
+        folder_name: sub.getName(),
+        folder_url: sub.getUrl(),
+      }});
+    }}
+
+    if (action === 'trash_folders') {{
+      const ids = body.folder_ids || [];
+      let trashed = 0;
+      for (let i = 0; i < ids.length; i++) {{
+        try {{
+          const f = DriveApp.getFolderById(ids[i]);
+          if (f.getId() !== root.getId() && f.getName() !== VENDIDOS_NAME && !f.isTrashed()) {{
+            f.setTrashed(true);
+            trashed++;
+          }}
+        }} catch (e) {{}}
+      }}
+      return jsonResp({{ ok: true, trashed: trashed }});
+    }}
+
     if (action === 'upsert_product') {{
       const sub = findOrCreateSubfolder(root, {{
         existing_folder_id: body.existing_folder_id || null,
         catalog_num: body.catalog_num || null,
         sku: body.sku || '',
         folder_name: body.folder_name || '',
+        ensure_active: body.ensure_active !== false,
       }});
       const ids = upsertFiles(sub, body.files || []);
       const coverId = ids['foto_principal.webp'] || ids['foto_principal.jpg'] || ids['foto_principal.png'] || null;
@@ -387,7 +574,7 @@ def _post_apps_script(webhook_url: str, payload: dict) -> dict:
     url = (webhook_url or "").strip()
     if not url.startswith("http"):
         raise ValueError("URL de Apps Script no configurada.")
-    resp = httpx.post(url, json=payload, follow_redirects=True, timeout=50)
+    resp = httpx.post(url, json=payload, follow_redirects=True, timeout=60)
     txt = resp.text or ""
     low_head = txt[:300].lower()
     if (
@@ -436,6 +623,33 @@ def _oauth2_req(access_token: str, method: str, url: str, **kwargs) -> dict:
     return resp.json()
 
 
+def _oauth2_get_or_create_vendidos(token: str, root_id: str, create_if_missing: bool = True) -> tuple[str | None, str | None]:
+    res = _oauth2_req(
+        token,
+        "GET",
+        "https://www.googleapis.com/drive/v3/files",
+        params={
+            "q": f"'{root_id}' in parents and name = '{VENDIDOS_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+            "fields": "files(id,name,webViewLink)",
+        },
+    )
+    files = res.get("files", [])
+    if files:
+        fid = files[0]["id"]
+        return fid, files[0].get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}"
+    if not create_if_missing:
+        return None, None
+    created = _oauth2_req(
+        token,
+        "POST",
+        "https://www.googleapis.com/drive/v3/files",
+        params={"fields": "id,name,webViewLink"},
+        json={"name": VENDIDOS_FOLDER_NAME, "mimeType": "application/vnd.google-apps.folder", "parents": [root_id]},
+    )
+    fid = created["id"]
+    return fid, created.get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}"
+
+
 def _oauth2_find_or_create_folder(
     token: str,
     root_id: str,
@@ -467,12 +681,24 @@ def _oauth2_find_or_create_folder(
             "pageSize": 1000,
         },
     )
-    prefixes = tuple(p for p in (f"{catalog_num}_" if catalog_num else "", f"{sku}_") if p)
+    num_prefix = f"{catalog_num}_" if catalog_num else ""
+    sku_prefix = f"{sku}_"
+    best = None
     for f in data.get("files", []):
         nm = f.get("name") or ""
-        if nm == folder_name or nm == sku or (prefixes and nm.startswith(prefixes)):
-            fid = f["id"]
-            return fid, nm, f.get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}"
+        if nm == VENDIDOS_FOLDER_NAME:
+            continue
+        if nm == folder_name or nm == sku:
+            best = f
+            break
+        if num_prefix and nm.startswith(num_prefix):
+            best = f
+            break
+        if nm.startswith(sku_prefix) and best is None:
+            best = f
+    if best:
+        fid = best["id"]
+        return fid, best.get("name") or folder_name, best.get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}"
 
     created = _oauth2_req(
         token,
@@ -524,6 +750,15 @@ def _oauth2_upsert_file(token: str, folder_id: str, name: str, mime_type: str, r
     return res["id"]
 
 
+def _oauth2_move_folder(token: str, file_id: str, to_parent_id: str, from_parent_id: str) -> None:
+    _oauth2_req(
+        token,
+        "PATCH",
+        f"https://www.googleapis.com/drive/v3/files/{file_id}",
+        params={"addParents": to_parent_id, "removeParents": from_parent_id, "fields": "id,parents"},
+    )
+
+
 def _download_image_bytes(url: str) -> tuple[bytes, str] | None:
     if not url:
         return None
@@ -568,7 +803,7 @@ def _upsert_product_sync_row(
             "  drive_folder_name = COALESCE(EXCLUDED.drive_folder_name, google_drive_product_sync.drive_folder_name), "
             "  drive_folder_url = COALESCE(EXCLUDED.drive_folder_url, google_drive_product_sync.drive_folder_url), "
             "  cover_file_id = COALESCE(EXCLUDED.cover_file_id, google_drive_product_sync.cover_file_id), "
-            "  synced_cover_url = CASE WHEN EXCLUDED.status = 'synced' THEN EXCLUDED.synced_cover_url ELSE google_drive_product_sync.synced_cover_url END, "
+            "  synced_cover_url = CASE WHEN EXCLUDED.status IN ('synced', 'sold') AND EXCLUDED.synced_cover_url IS NOT NULL THEN EXCLUDED.synced_cover_url ELSE google_drive_product_sync.synced_cover_url END, "
             "  synced_original_url = CASE WHEN EXCLUDED.status = 'synced' THEN EXCLUDED.synced_original_url ELSE google_drive_product_sync.synced_original_url END, "
             "  synced_gallery_count = CASE WHEN EXCLUDED.status = 'synced' THEN EXCLUDED.synced_gallery_count ELSE google_drive_product_sync.synced_gallery_count END, "
             "  status = EXCLUDED.status, "
@@ -652,8 +887,8 @@ def sync_product_to_drive(db: Session, sku: str) -> dict:
     ficha_txt = _build_ficha_text(product, gallery_urls, orig_url)
     files_payload.append({"name": "ficha_producto.txt", "mime_type": "text/plain; charset=utf-8", "raw": ficha_txt.encode("utf-8")})
 
-    folder_name = existing_fname or _default_folder_name(product.sku, product.title)
-    cat_num = _sku_numeric_id(product.sku)
+    cat_num = _product_catalog_num(product.sku, product.cover_url)
+    folder_name = existing_fname or _default_folder_name(product.sku, product.title, product.cover_url)
 
     try:
         if mode == "apps_script":
@@ -675,6 +910,7 @@ def sync_product_to_drive(db: Session, sku: str) -> dict:
                     "catalog_num": cat_num,
                     "sku": product.sku,
                     "folder_name": folder_name,
+                    "ensure_active": bool(product.is_active),
                     "files": req_files,
                 },
             )
@@ -704,7 +940,7 @@ def sync_product_to_drive(db: Session, sku: str) -> dict:
             synced_cover_url=product.cover_url,
             synced_original_url=orig_url,
             synced_gallery_count=len(gallery_urls),
-            status="synced",
+            status="synced" if product.is_active else "sold",
             last_error=None,
             mark_synced_now=True,
         )
@@ -746,6 +982,117 @@ def sync_product_to_drive(db: Session, sku: str) -> dict:
         return {"ok": False, "sku": product.sku, "error": err_msg}
 
 
+def move_product_to_sold_in_drive(db: Session, sku: str) -> dict:
+    """Mueve la carpeta de un producto vendido/inactivo hacia la subcarpeta 'Vendidos' en Google Drive."""
+    cfg = _get_config(db)
+    product = (
+        db.query(Product)
+        .options(joinedload(Product.inventory))
+        .filter(Product.sku == sku)
+        .first()
+    )
+    if not product:
+        return {"ok": False, "sku": sku, "error": "Producto no encontrado"}
+
+    existing = db.execute(
+        text("SELECT drive_folder_id, drive_folder_name, drive_folder_url FROM google_drive_product_sync WHERE sku = :sku"),
+        {"sku": sku},
+    ).first()
+    existing_fid = existing[0] if existing else None
+    existing_fname = existing[1] if existing else None
+    existing_furl = existing[2] if existing else None
+
+    if not _is_cloud_configured(cfg):
+        _upsert_product_sync_row(
+            db,
+            sku=sku,
+            product_id=product.id,
+            drive_folder_id=existing_fid,
+            drive_folder_name=existing_fname,
+            drive_folder_url=existing_furl,
+            status="sold",
+            last_error=None,
+        )
+        db.commit()
+        return {"ok": False, "sku": sku, "queued_pc_only": True}
+
+    cat_num = _product_catalog_num(product.sku, product.cover_url)
+    folder_name = existing_fname or _default_folder_name(product.sku, product.title, product.cover_url)
+    ficha_txt = _build_ficha_text(product, [], None)
+
+    try:
+        vend_id = cfg.get("vendidos_folder_id")
+        if cfg["mode"] == "apps_script":
+            res = _post_apps_script(
+                cfg["webhook_url"],
+                {
+                    "secret": cfg["webhook_secret"],
+                    "root_folder_id": cfg["folder_id"],
+                    "action": "move_to_sold",
+                    "existing_folder_id": existing_fid,
+                    "catalog_num": cat_num,
+                    "sku": product.sku,
+                    "folder_name": folder_name,
+                    "files": [
+                        {
+                            "name": "ficha_producto.txt",
+                            "mime_type": "text/plain; charset=utf-8",
+                            "content_base64": base64.b64encode(ficha_txt.encode("utf-8")).decode("ascii"),
+                        }
+                    ],
+                },
+            )
+            vend_id = res.get("vendidos_folder_id") or vend_id
+            fid = res.get("folder_id") or existing_fid
+            fname = res.get("folder_name") or existing_fname
+            furl = res.get("folder_url") or existing_furl
+            moved = bool(res.get("moved"))
+        else:
+            token = _oauth2_get_access_token(cfg)
+            vend_id, _ = _oauth2_get_or_create_vendidos(token, cfg["folder_id"], create_if_missing=True)
+            fid = existing_fid
+            fname = existing_fname
+            furl = existing_furl
+            moved = False
+            if fid and vend_id:
+                _oauth2_move_folder(token, fid, vend_id, cfg["folder_id"])
+                _oauth2_upsert_file(token, fid, "ficha_producto.txt", "text/plain; charset=utf-8", ficha_txt.encode("utf-8"))
+                moved = True
+
+        if vend_id:
+            db.execute(
+                text("UPDATE google_drive_sync_config SET vendidos_folder_id = :vid, last_sync_at = now(), updated_at = now() WHERE id = 1"),
+                {"vid": vend_id},
+            )
+        _upsert_product_sync_row(
+            db,
+            sku=product.sku,
+            product_id=product.id,
+            drive_folder_id=fid,
+            drive_folder_name=fname,
+            drive_folder_url=furl,
+            synced_cover_url=product.cover_url,
+            status="sold",
+            last_error=None,
+            mark_synced_now=True,
+        )
+        db.commit()
+        return {"ok": True, "sku": sku, "moved": moved, "vendidos_folder_id": vend_id, "folder_url": furl}
+    except Exception as exc:
+        err_msg = str(exc)[:280]
+        _upsert_product_sync_row(
+            db,
+            sku=sku,
+            product_id=product.id,
+            drive_folder_id=existing_fid,
+            drive_folder_name=existing_fname,
+            status="error",
+            last_error=err_msg,
+        )
+        db.commit()
+        return {"ok": False, "sku": sku, "error": err_msg}
+
+
 def _bg_sync_skus_worker(skus: list[str]) -> None:
     db = SessionLocal()
     try:
@@ -754,6 +1101,19 @@ def _bg_sync_skus_worker(skus: list[str]) -> None:
                 sync_product_to_drive(db, sku)
             except Exception as exc:
                 logger.warning("Drive sync background error for %s: %s", sku, exc)
+                db.rollback()
+    finally:
+        db.close()
+
+
+def _bg_move_sold_worker(skus: list[str]) -> None:
+    db = SessionLocal()
+    try:
+        for sku in skus:
+            try:
+                move_product_to_sold_in_drive(db, sku)
+            except Exception as exc:
+                logger.warning("Drive move_to_sold error for %s: %s", sku, exc)
                 db.rollback()
     finally:
         db.close()
@@ -768,12 +1128,8 @@ def trigger_realtime_drive_sync(db: Session, skus: list[str], reason: str = "upd
         cfg = _get_config(db)
         if not cfg.get("realtime_enabled", True):
             return
-
-        # Marcar como pendientes si el archivo cambió
         for s in clean_skus:
             _upsert_product_sync_row(db, sku=s, status="pending", last_error=None)
-
-        # Enviar al puente del PC local para espejo en Imagenes_Alpacachino/
         try:
             from app.api.routes.admin import _enqueue_bridge_command
 
@@ -785,11 +1141,40 @@ def trigger_realtime_drive_sync(db: Session, skus: list[str], reason: str = "upd
             pass
         db.commit()
 
-        # En paralelo, subir directo a Google Drive desde Render (24/7) si está configurado
         if _is_cloud_configured(cfg):
             threading.Thread(target=_bg_sync_skus_worker, args=(clean_skus,), daemon=True).start()
     except Exception as exc:
         logger.warning("trigger_realtime_drive_sync fallo (%s): %s", reason, exc)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+def trigger_realtime_drive_sold(db: Session, skus: list[str]) -> None:
+    """Mueve automáticamente productos vendidos/desactivados hacia la carpeta 'Vendidos' en Drive y PC."""
+    clean_skus = list(dict.fromkeys([s.strip() for s in skus if s and s.strip()]))
+    if not clean_skus:
+        return
+    try:
+        cfg = _get_config(db)
+        if not cfg.get("realtime_enabled", True):
+            return
+        for s in clean_skus:
+            _upsert_product_sync_row(db, sku=s, status="sold", last_error=None)
+        try:
+            from app.api.routes.admin import _enqueue_bridge_command
+
+            for s in clean_skus[:25]:
+                _enqueue_bridge_command(db, "DRIVE_MOVE_SOLD", {"sku": s})
+        except Exception:
+            pass
+        db.commit()
+
+        if _is_cloud_configured(cfg):
+            threading.Thread(target=_bg_move_sold_worker, args=(clean_skus,), daemon=True).start()
+    except Exception as exc:
+        logger.warning("trigger_realtime_drive_sold fallo: %s", exc)
         try:
             db.rollback()
         except Exception:
@@ -895,19 +1280,328 @@ def backup_catalog_excel_to_drive(db: Session) -> dict:
         }
 
 
-def _bg_sync_all_worker(only_pending: bool, include_catalog_excel: bool) -> None:
+def _list_drive_folders(cfg: dict) -> tuple[list[dict], list[dict], str | None]:
+    """Devuelve (active_folders, sold_folders, vendidos_folder_id) desde Drive."""
+    if cfg["mode"] == "apps_script":
+        res = _post_apps_script(
+            cfg["webhook_url"],
+            {
+                "secret": cfg["webhook_secret"],
+                "root_folder_id": cfg["folder_id"],
+                "action": "list_all_folders",
+            },
+        )
+        return res.get("active_folders") or [], res.get("sold_folders") or [], res.get("vendidos_folder_id")
+
+    token = _oauth2_get_access_token(cfg)
+    active_res = _oauth2_req(
+        token,
+        "GET",
+        "https://www.googleapis.com/drive/v3/files",
+        params={
+            "q": f"'{cfg['folder_id']}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+            "fields": "files(id,name,webViewLink)",
+            "pageSize": 1000,
+        },
+    )
+    active = [
+        {"id": f["id"], "name": f["name"], "url": f.get("webViewLink") or f"https://drive.google.com/drive/folders/{f['id']}"}
+        for f in active_res.get("files", [])
+        if f["name"] not in (VENDIDOS_FOLDER_NAME, "_Catalogo_y_Herramientas")
+    ]
+    vend_id, _ = _oauth2_get_or_create_vendidos(token, cfg["folder_id"], create_if_missing=False)
+    sold: list[dict] = []
+    if vend_id:
+        sold_res = _oauth2_req(
+            token,
+            "GET",
+            "https://www.googleapis.com/drive/v3/files",
+            params={
+                "q": f"'{vend_id}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+                "fields": "files(id,name,webViewLink)",
+                "pageSize": 1000,
+            },
+        )
+        sold = [
+            {"id": f["id"], "name": f["name"], "url": f.get("webViewLink") or f"https://drive.google.com/drive/folders/{f['id']}"}
+            for f in sold_res.get("files", [])
+        ]
+    return active, sold, vend_id
+
+
+def _bg_reconcile_worker(sync_missing_images: bool, clean_duplicates: bool, move_sold: bool) -> None:
+    _sync_cancel_event.clear()
     with _sync_all_lock:
         _SYNC_ALL_STATE.update({
             "running": True,
+            "job_type": "reconcile",
             "total": 0,
             "done": 0,
             "synced": 0,
             "errors": 0,
             "current_sku": None,
+            "phase": "Listando carpetas de Google Drive…",
             "started_at": datetime.now(timezone.utc).isoformat(),
             "finished_at": None,
             "last_error": None,
             "excel_backed_up": False,
+            "cancelled": False,
+        })
+    db = SessionLocal()
+    report = {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "linked_existing": 0,
+        "uploaded_missing": 0,
+        "moved_to_sold": 0,
+        "moved_to_active": 0,
+        "duplicates_trashed": 0,
+        "errors": 0,
+    }
+    try:
+        cfg = _get_config(db)
+        if not _is_cloud_configured(cfg):
+            raise ValueError("Configura primero Google Apps Script v2 u OAuth2.")
+
+        active_folders, sold_folders, vend_id = _list_drive_folders(cfg)
+        if vend_id:
+            db.execute(
+                text("UPDATE google_drive_sync_config SET vendidos_folder_id = :vid WHERE id = 1"),
+                {"vid": vend_id},
+            )
+            db.commit()
+
+        # Indexar por número de carpeta (<num>_*) y por SKU (MP-*_*)
+        by_num_active: dict[str, dict] = {}
+        by_sku_active: dict[str, list[dict]] = {}
+        for f in active_folders:
+            nm = f["name"]
+            m_n = re.match(r"^(\d+)_", nm)
+            if m_n:
+                by_num_active[str(int(m_n.group(1)))] = f
+            m_s = re.match(r"^((?:MP|ALP)-[A-Z0-9-]+)", nm, flags=re.IGNORECASE)
+            if m_s:
+                by_sku_active.setdefault(m_s.group(1).upper(), []).append(f)
+
+        by_num_sold: dict[str, dict] = {}
+        by_sku_sold: dict[str, list[dict]] = {}
+        for f in sold_folders:
+            nm = f["name"]
+            m_n = re.match(r"^(\d+)_", nm)
+            if m_n:
+                by_num_sold[str(int(m_n.group(1)))] = f
+            m_s = re.match(r"^((?:MP|ALP)-[A-Z0-9-]+)", nm, flags=re.IGNORECASE)
+            if m_s:
+                by_sku_sold.setdefault(m_s.group(1).upper(), []).append(f)
+
+        rows = db.execute(
+            text(
+                "SELECT p.id, p.sku, p.title, p.is_active, p.cover_url, "
+                "       d.drive_folder_id, d.synced_cover_url, d.status "
+                "FROM products p "
+                "LEFT JOIN google_drive_product_sync d ON d.sku = p.sku "
+                "ORDER BY p.is_active DESC, p.sku ASC"
+            )
+        ).all()
+        with _sync_all_lock:
+            _SYNC_ALL_STATE["total"] = len(rows)
+            _SYNC_ALL_STATE["phase"] = "Conciliando productos Web ↔ Drive…"
+
+        duplicate_ids: list[str] = []
+        for r in rows:
+            if _sync_cancel_event.is_set():
+                with _sync_all_lock:
+                    _SYNC_ALL_STATE["cancelled"] = True
+                break
+            pid, sku, title, is_active, cover_url, existing_fid, synced_cov, d_status = r
+            with _sync_all_lock:
+                _SYNC_ALL_STATE["current_sku"] = sku
+
+            cat_num = _product_catalog_num(sku, cover_url)
+            canonical_active = by_num_active.get(cat_num) if cat_num else None
+            canonical_sold = by_num_sold.get(cat_num) if cat_num else None
+            sku_dup_active = by_sku_active.get(sku.upper(), [])
+            sku_dup_sold = by_sku_sold.get(sku.upper(), [])
+
+            # Detectar duplicados MP-* cuando ya existe carpeta numerada canónica
+            if clean_duplicates and (canonical_active or canonical_sold) and sku.upper().startswith("MP-"):
+                for df in sku_dup_active:
+                    if df["id"] != (canonical_active or {}).get("id"):
+                        duplicate_ids.append(df["id"])
+
+            matched_active = canonical_active or (sku_dup_active[0] if sku_dup_active else None)
+            matched_sold = canonical_sold or (sku_dup_sold[0] if sku_dup_sold else None)
+
+            if is_active:
+                if matched_active:
+                    _upsert_product_sync_row(
+                        db,
+                        sku=sku,
+                        product_id=pid,
+                        drive_folder_id=matched_active["id"],
+                        drive_folder_name=matched_active["name"],
+                        drive_folder_url=matched_active["url"],
+                        synced_cover_url=cover_url if not synced_cov else synced_cov,
+                        status="synced",
+                        last_error=None,
+                        mark_synced_now=True,
+                    )
+                    db.commit()
+                    report["linked_existing"] += 1
+                    # Subir solo si cambió la portada después de haber sido sincronizada
+                    if sync_missing_images and cover_url and synced_cov and synced_cov != cover_url:
+                        res_u = sync_product_to_drive(db, sku)
+                        if res_u.get("ok"):
+                            report["uploaded_missing"] += 1
+                        else:
+                            report["errors"] += 1
+                elif matched_sold:
+                    # Estaba en Vendidos pero en la Web está activo -> devolver a raíz
+                    try:
+                        if cfg["mode"] == "apps_script":
+                            _post_apps_script(
+                                cfg["webhook_url"],
+                                {
+                                    "secret": cfg["webhook_secret"],
+                                    "root_folder_id": cfg["folder_id"],
+                                    "action": "move_to_active",
+                                    "existing_folder_id": matched_sold["id"],
+                                },
+                            )
+                        else:
+                            token = _oauth2_get_access_token(cfg)
+                            if vend_id:
+                                _oauth2_move_folder(token, matched_sold["id"], cfg["folder_id"], vend_id)
+                        _upsert_product_sync_row(
+                            db,
+                            sku=sku,
+                            product_id=pid,
+                            drive_folder_id=matched_sold["id"],
+                            drive_folder_name=matched_sold["name"],
+                            drive_folder_url=matched_sold["url"],
+                            synced_cover_url=cover_url,
+                            status="synced",
+                            last_error=None,
+                            mark_synced_now=True,
+                        )
+                        db.commit()
+                        report["moved_to_active"] += 1
+                    except Exception:
+                        report["errors"] += 1
+                elif sync_missing_images and cover_url:
+                    res_s = sync_product_to_drive(db, sku)
+                    if res_s.get("ok"):
+                        report["uploaded_missing"] += 1
+                    else:
+                        report["errors"] += 1
+            else:
+                # Producto inactivo / vendido en la web
+                if matched_sold:
+                    _upsert_product_sync_row(
+                        db,
+                        sku=sku,
+                        product_id=pid,
+                        drive_folder_id=matched_sold["id"],
+                        drive_folder_name=matched_sold["name"],
+                        drive_folder_url=matched_sold["url"],
+                        synced_cover_url=cover_url,
+                        status="sold",
+                        last_error=None,
+                        mark_synced_now=True,
+                    )
+                    db.commit()
+                    report["linked_existing"] += 1
+                elif move_sold and matched_active:
+                    _upsert_product_sync_row(
+                        db,
+                        sku=sku,
+                        product_id=pid,
+                        drive_folder_id=matched_active["id"],
+                        drive_folder_name=matched_active["name"],
+                        drive_folder_url=matched_active["url"],
+                        status="pending",
+                    )
+                    db.commit()
+                    res_m = move_product_to_sold_in_drive(db, sku)
+                    if res_m.get("ok"):
+                        report["moved_to_sold"] += 1
+                    else:
+                        report["errors"] += 1
+
+            with _sync_all_lock:
+                _SYNC_ALL_STATE["done"] += 1
+                _SYNC_ALL_STATE["synced"] = report["linked_existing"] + report["uploaded_missing"] + report["moved_to_sold"]
+                _SYNC_ALL_STATE["errors"] = report["errors"]
+
+        # Limpiar duplicados MP-* explícitos (solo si existe carpeta canónica numerada)
+        if clean_duplicates and duplicate_ids and not _sync_cancel_event.is_set():
+            with _sync_all_lock:
+                _SYNC_ALL_STATE["phase"] = f"Limpiando {len(duplicate_ids)} carpeta(s) duplicada(s)…"
+            uniq_dups = list(dict.fromkeys(duplicate_ids))
+            try:
+                if cfg["mode"] == "apps_script":
+                    tr = _post_apps_script(
+                        cfg["webhook_url"],
+                        {
+                            "secret": cfg["webhook_secret"],
+                            "root_folder_id": cfg["folder_id"],
+                            "action": "trash_folders",
+                            "folder_ids": uniq_dups,
+                        },
+                    )
+                    report["duplicates_trashed"] = int(tr.get("trashed") or 0)
+                else:
+                    token = _oauth2_get_access_token(cfg)
+                    for did in uniq_dups:
+                        _oauth2_req(token, "PATCH", f"https://www.googleapis.com/drive/v3/files/{did}", json={"trashed": True})
+                        report["duplicates_trashed"] += 1
+            except Exception as exc:
+                with _sync_all_lock:
+                    _SYNC_ALL_STATE["last_error"] = f"Duplicados: {str(exc)[:180]}"
+
+        db.execute(
+            text(
+                "UPDATE google_drive_sync_config "
+                "SET last_reconcile_json = :rj, last_sync_at = now(), last_sync_status = 'ok', last_error = NULL, updated_at = now() "
+                "WHERE id = 1"
+            ),
+            {"rj": json.dumps(report, ensure_ascii=False)},
+        )
+        db.commit()
+    except Exception as exc:
+        err_s = str(exc)[:300]
+        with _sync_all_lock:
+            _SYNC_ALL_STATE["last_error"] = err_s
+        db.execute(
+            text("UPDATE google_drive_sync_config SET last_sync_status = 'error', last_error = :e, updated_at = now() WHERE id = 1"),
+            {"e": err_s},
+        )
+        db.commit()
+    finally:
+        with _sync_all_lock:
+            _SYNC_ALL_STATE["running"] = False
+            _SYNC_ALL_STATE["current_sku"] = None
+            _SYNC_ALL_STATE["phase"] = None
+            _SYNC_ALL_STATE["finished_at"] = datetime.now(timezone.utc).isoformat()
+        db.close()
+
+
+def _bg_sync_all_worker(only_pending: bool, include_catalog_excel: bool) -> None:
+    _sync_cancel_event.clear()
+    with _sync_all_lock:
+        _SYNC_ALL_STATE.update({
+            "running": True,
+            "job_type": "sync_all",
+            "total": 0,
+            "done": 0,
+            "synced": 0,
+            "errors": 0,
+            "current_sku": None,
+            "phase": "Preparando lista de productos…",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": None,
+            "last_error": None,
+            "excel_backed_up": False,
+            "cancelled": False,
         })
     db = SessionLocal()
     try:
@@ -918,7 +1612,7 @@ def _bg_sync_all_worker(only_pending: bool, include_catalog_excel: bool) -> None
                     "SELECT p.sku FROM products p "
                     "LEFT JOIN google_drive_product_sync d ON d.sku = p.sku "
                     "WHERE p.is_active = true AND p.cover_url IS NOT NULL "
-                    "  AND (d.sku IS NULL OR d.status <> 'synced' OR d.synced_cover_url IS DISTINCT FROM p.cover_url) "
+                    "  AND (d.sku IS NULL OR d.status NOT IN ('synced') OR d.synced_cover_url IS DISTINCT FROM p.cover_url) "
                     "ORDER BY p.sku ASC"
                 )
             ).all()
@@ -929,8 +1623,13 @@ def _bg_sync_all_worker(only_pending: bool, include_catalog_excel: bool) -> None
         skus = [r[0] for r in rows]
         with _sync_all_lock:
             _SYNC_ALL_STATE["total"] = len(skus)
+            _SYNC_ALL_STATE["phase"] = "Respaldando imágenes hacia Google Drive…"
 
         for sku in skus:
+            if _sync_cancel_event.is_set():
+                with _sync_all_lock:
+                    _SYNC_ALL_STATE["cancelled"] = True
+                break
             with _sync_all_lock:
                 _SYNC_ALL_STATE["current_sku"] = sku
             res = sync_product_to_drive(db, sku)
@@ -942,7 +1641,7 @@ def _bg_sync_all_worker(only_pending: bool, include_catalog_excel: bool) -> None
                     _SYNC_ALL_STATE["errors"] += 1
                     _SYNC_ALL_STATE["last_error"] = res.get("error")
 
-        if include_catalog_excel:
+        if include_catalog_excel and not _sync_cancel_event.is_set():
             try:
                 xl_res = backup_catalog_excel_to_drive(db)
                 with _sync_all_lock:
@@ -957,6 +1656,7 @@ def _bg_sync_all_worker(only_pending: bool, include_catalog_excel: bool) -> None
         with _sync_all_lock:
             _SYNC_ALL_STATE["running"] = False
             _SYNC_ALL_STATE["current_sku"] = None
+            _SYNC_ALL_STATE["phase"] = None
             _SYNC_ALL_STATE["finished_at"] = datetime.now(timezone.utc).isoformat()
         db.close()
 
@@ -979,6 +1679,12 @@ class DriveSyncAllBody(BaseModel):
     include_catalog_excel: bool = True
 
 
+class DriveReconcileBody(BaseModel):
+    sync_missing_images: bool = True
+    clean_duplicates: bool = True
+    move_sold: bool = True
+
+
 @router.get("/status")
 def get_google_drive_status(db: Session = Depends(get_db), _=Depends(require_admin)):
     cfg = _get_config(db)
@@ -991,6 +1697,8 @@ def get_google_drive_status(db: Session = Depends(get_db), _=Depends(require_adm
             "  COUNT(*) FILTER (WHERE p.is_active = true AND d.status = 'synced' AND d.synced_cover_url IS NOT DISTINCT FROM p.cover_url) AS up_to_date, "
             "  COUNT(*) FILTER (WHERE p.is_active = true AND (d.sku IS NULL OR d.status = 'pending' OR d.synced_cover_url IS DISTINCT FROM p.cover_url)) AS pending, "
             "  COUNT(*) FILTER (WHERE p.is_active = true AND d.status = 'error') AS errors, "
+            "  COUNT(*) FILTER (WHERE p.is_active = false AND d.status = 'sold') AS in_vendidos, "
+            "  COUNT(*) FILTER (WHERE p.is_active = false) AS total_inactive, "
             "  COALESCE(SUM(CASE WHEN p.is_active = true AND d.status = 'synced' THEN 1 + d.synced_gallery_count ELSE 0 END), 0) AS imgs_total "
             "FROM products p "
             "LEFT JOIN google_drive_product_sync d ON d.sku = p.sku"
@@ -1001,23 +1709,24 @@ def get_google_drive_status(db: Session = Depends(get_db), _=Depends(require_adm
         text(
             "SELECT p.sku, p.title, p.cover_url, COALESCE(d.status, 'pending'), "
             "       d.drive_folder_url, d.drive_folder_name, d.last_synced_at, d.last_error, "
-            "       d.synced_cover_url "
+            "       d.synced_cover_url, p.is_active "
             "FROM products p "
             "LEFT JOIN google_drive_product_sync d ON d.sku = p.sku "
-            "WHERE p.is_active = true "
             "ORDER BY d.updated_at DESC NULLS LAST, p.updated_at DESC "
-            "LIMIT 40"
+            "LIMIT 50"
         )
     ).all()
 
     recent_items = []
     for r in recent_rows:
-        needs_upd = (r[3] != "synced") or (r[2] != r[8] and bool(r[2]))
+        is_act = bool(r[9])
+        needs_upd = is_act and ((r[3] != "synced") or (r[2] != r[8] and bool(r[2])))
         recent_items.append({
             "sku": r[0],
             "title": r[1],
             "cover_url": r[2],
             "status": r[3],
+            "is_active": is_act,
             "drive_folder_url": r[4],
             "drive_folder_name": r[5],
             "last_synced_at": r[6].isoformat() if r[6] else None,
@@ -1042,14 +1751,26 @@ def get_google_drive_status(db: Session = Depends(get_db), _=Depends(require_adm
     with _sync_all_lock:
         batch_snapshot = dict(_SYNC_ALL_STATE)
 
+    last_rec = None
+    if cfg.get("last_reconcile_json"):
+        try:
+            last_rec = json.loads(cfg["last_reconcile_json"])
+        except Exception:
+            last_rec = None
+
     folder_id = cfg["folder_id"] or DEFAULT_DRIVE_FOLDER_ID
+    vend_id = cfg.get("vendidos_folder_id")
+    cloud_ok = _is_cloud_configured(cfg)
     return {
         "drive_folder_url": f"https://drive.google.com/drive/folders/{folder_id}",
-        "cloud_configured": _is_cloud_configured(cfg),
+        "vendidos_folder_url": f"https://drive.google.com/drive/folders/{vend_id}" if vend_id else None,
+        "cloud_configured": cloud_ok,
+        "connected_at": cfg["updated_at"] if cloud_ok else None,
         "config": {
             "folder_id": folder_id,
             "mode": cfg["mode"],
             "webhook_url": cfg["webhook_url"] or "",
+            "webhook_url_masked": _mask(cfg["webhook_url"]),
             "webhook_secret": cfg["webhook_secret"],
             "oauth_client_id": cfg["oauth_client_id"] or "",
             "oauth_client_secret_masked": _mask(cfg["oauth_client_secret"]),
@@ -1067,8 +1788,11 @@ def get_google_drive_status(db: Session = Depends(get_db), _=Depends(require_adm
             "up_to_date": int(stats_row[2] or 0) if stats_row else 0,
             "pending": int(stats_row[3] or 0) if stats_row else 0,
             "errors": int(stats_row[4] or 0) if stats_row else 0,
-            "synced_images_total": int(stats_row[5] or 0) if stats_row else 0,
+            "in_vendidos": int(stats_row[5] or 0) if stats_row else 0,
+            "total_inactive": int(stats_row[6] or 0) if stats_row else 0,
+            "synced_images_total": int(stats_row[7] or 0) if stats_row else 0,
         },
+        "last_reconcile": last_rec,
         "batch_job": batch_snapshot,
         "pc_online": pc_online,
         "pc_drive_telemetry": pc_drive_telemetry,
@@ -1136,6 +1860,22 @@ def update_google_drive_config(
     return {"ok": True, "mode": mode, "folder_id": folder_id, "realtime_enabled": realtime_enabled}
 
 
+@router.delete("/disconnect")
+def disconnect_google_drive(db: Session = Depends(get_db), _=Depends(require_admin)):
+    ensure_drive_tables(db)
+    db.execute(
+        text(
+            "UPDATE google_drive_sync_config SET "
+            "  webhook_url = NULL, oauth_client_id = NULL, oauth_client_secret = NULL, "
+            "  oauth_refresh_token = NULL, realtime_enabled = false, last_sync_status = NULL, "
+            "  last_error = NULL, updated_at = now() "
+            "WHERE id = 1"
+        )
+    )
+    db.commit()
+    return {"ok": True, "disconnected": True}
+
+
 @router.post("/test")
 def test_google_drive_connection(db: Session = Depends(get_db), _=Depends(require_admin)):
     cfg = _get_config(db)
@@ -1156,13 +1896,22 @@ def test_google_drive_connection(db: Session = Depends(get_db), _=Depends(requir
                     "action": "ping",
                 },
             )
+            if res.get("vendidos_folder_id"):
+                db.execute(
+                    text("UPDATE google_drive_sync_config SET vendidos_folder_id = :vid WHERE id = 1"),
+                    {"vid": res["vendidos_folder_id"]},
+                )
+                db.commit()
+            ver = res.get("version") or 1
+            extra_v = f", Vendidos: {res.get('vendidos_count', 0)}" if ver >= 2 else " (actualiza el Apps Script a v2 para activar Vendidos/Conciliar)"
             return {
                 "ok": True,
                 "mode": mode,
+                "version": ver,
                 "folder_name": res.get("folder_name"),
                 "folder_url": res.get("folder_url"),
                 "subfolders_count": res.get("subfolders_count"),
-                "detail": f"Carpeta «{res.get('folder_name')}» accesible ({res.get('subfolders_count', 0)} subcarpetas).",
+                "detail": f"Carpeta «{res.get('folder_name')}» conectada ({res.get('subfolders_count', 0)} subcarpetas{extra_v}).",
             }
         elif mode == "oauth2":
             if not _is_cloud_configured(cfg):
@@ -1201,7 +1950,6 @@ def test_google_drive_connection(db: Session = Depends(get_db), _=Depends(requir
 def sync_single_product_route(sku: str, db: Session = Depends(get_db), _=Depends(require_admin)):
     sku_clean = sku.strip().upper()
     cfg = _get_config(db)
-    # También encolar copia local en PC
     try:
         from app.api.routes.admin import _enqueue_bridge_command
 
@@ -1218,6 +1966,33 @@ def sync_single_product_route(sku: str, db: Session = Depends(get_db), _=Depends
         "queued_pc_only": True,
         "message": f"Sincronización de {sku_clean} enviada al PC local. Configura Apps Script para respaldo 24/7 en la nube.",
     }
+
+
+@router.post("/reconcile")
+def reconcile_google_drive_route(
+    body: DriveReconcileBody = Body(default=DriveReconcileBody()),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    cfg = _get_config(db)
+    if not _is_cloud_configured(cfg):
+        return {"ok": False, "cloud_configured": False, "error": "Configura primero Google Apps Script v2 u OAuth2."}
+    with _sync_all_lock:
+        already = bool(_SYNC_ALL_STATE.get("running"))
+    if already:
+        return {"ok": True, "cloud_started": False, "message": "Ya hay una operación en curso."}
+    threading.Thread(
+        target=_bg_reconcile_worker,
+        args=(body.sync_missing_images, body.clean_duplicates, body.move_sold),
+        daemon=True,
+    ).start()
+    return {"ok": True, "cloud_started": True, "cloud_configured": True}
+
+
+@router.post("/cancel-sync")
+def cancel_google_drive_sync(_=Depends(require_admin)):
+    _sync_cancel_event.set()
+    return {"ok": True, "cancelling": True}
 
 
 @router.post("/sync-all")

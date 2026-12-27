@@ -863,6 +863,7 @@ def update_product(
     extra_images_in = data.pop("extra_images", None)
     lot_items_in = data.pop("lot_items", None)
     render_sold_marks = data.pop("render_sold_marks", True)
+    was_active = bool(product.is_active)
     old_title = product.title
     old_price = int(product.price)
     old_cover = product.cover_url
@@ -948,7 +949,14 @@ def update_product(
         except Exception:  # noqa: BLE001 - nunca bloquear el guardado en tienda
             db.rollback()
 
-    if any_change:
+    if was_active and not product.is_active:
+        try:
+            from app.api.routes.google_drive import trigger_realtime_drive_sold
+
+            trigger_realtime_drive_sold(db, [product.sku])
+        except Exception:  # noqa: BLE001
+            pass
+    elif any_change or (not was_active and product.is_active):
         try:
             from app.api.routes.google_drive import trigger_realtime_drive_sync
 
@@ -988,6 +996,13 @@ def delete_product(
     except Exception:  # noqa: BLE001 - nunca bloquear el borrado del producto
         db.rollback()
 
+    try:
+        from app.api.routes.google_drive import trigger_realtime_drive_sold
+
+        trigger_realtime_drive_sold(db, [sku_deleted])
+    except Exception:  # noqa: BLE001
+        pass
+
 
 @router.post("/admin/{product_id}/mark-sold")
 def mark_product_sold(
@@ -1025,6 +1040,13 @@ def mark_product_sold(
     except Exception as exc:  # noqa: BLE001 - nunca bloquear la venta en tienda
         db.rollback()
         ch_res["failed"].append({"sku": sku_sold, "channel": "sync", "error": str(exc)[:200]})
+
+    try:
+        from app.api.routes.google_drive import trigger_realtime_drive_sold
+
+        trigger_realtime_drive_sold(db, [sku_sold])
+    except Exception:  # noqa: BLE001
+        pass
 
     return {
         "ok": True,
