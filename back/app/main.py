@@ -21,6 +21,7 @@ from app.api.routes import (
     config,
     shipping_bluex,
     omnichannel_inbox,
+    google_drive,
 )
 
 
@@ -79,7 +80,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 app.add_middleware(SecurityHeadersMiddleware)
 
 # Register all routers with /api prefix
-for router in (auth, products, orders, payments, admin, forum, webhooks, health, config, shipping_bluex, omnichannel_inbox):
+for router in (auth, products, orders, payments, admin, forum, webhooks, health, config, shipping_bluex, omnichannel_inbox, google_drive):
     app.include_router(router.router, prefix="/api")
 
 

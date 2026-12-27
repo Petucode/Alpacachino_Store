@@ -703,6 +703,7 @@ async def catalog_sync_upload_covers(
             entries.append((fn, raw))
 
     matched = unmatched = 0
+    matched_skus: list[str] = []
     for path_name, img_bytes in entries:
         # Ignorar fotos secundarias de ráfaga (foto_2.jpg) para portada principal
         base = path_name.replace("\\", "/").split("/")[-1].lower()
@@ -739,9 +740,17 @@ async def catalog_sync_upload_covers(
         )
         public_url = _upload_webp_to_supabase(img_bytes, dest_key)
         product.cover_url = public_url
+        matched_skus.append(product.sku)
         matched += 1
 
     db.commit()
+    if matched_skus:
+        try:
+            from app.api.routes.google_drive import trigger_realtime_drive_sync
+
+            trigger_realtime_drive_sync(db, matched_skus, reason="bulk_covers")
+        except Exception:  # noqa: BLE001
+            pass
     return {"ok": True, "matched": matched, "unmatched": unmatched, "total_files": len(entries)}
 
 
@@ -868,6 +877,7 @@ def send_marketplace_bot_remote_command(
         "FP_CAPTURE_FRAME", "FP_UPDATE_CONFIG", "FP_ENQUEUE_MISSING", "FP_SCAN",
         "INBOX_SYNC_ALL", "INBOX_SYNC_MESSENGER", "INBOX_SYNC_IG_DM", "INBOX_SYNC_COMMENTS",
         "INBOX_REPLY_MESSENGER", "INBOX_REPLY_IG_DM", "INBOX_REPLY_COMMENT", "INBOX_EDIT_COMMENT",
+        "DRIVE_SYNC_PRODUCT", "DRIVE_SYNC_ALL", "DRIVE_BACKUP_CATALOG",
     }
     cmd_type = body.type.strip().upper()
     if cmd_type not in allowed:
@@ -1388,6 +1398,13 @@ async def catalog_sync_auto_ingest_covers(
         })
 
     db.commit()
+
+    try:
+        from app.api.routes.google_drive import trigger_realtime_drive_sync
+
+        trigger_realtime_drive_sync(db, [p.sku for p, _, _, _ in ingested_products], reason="auto_ingest")
+    except Exception:  # noqa: BLE001
+        pass
 
     # Enviar lote automáticamente al PC de casa para OCR local (si aplica), Excel local y Carga Masiva FB Marketplace
     pc_online = _enqueue_bridge_command(

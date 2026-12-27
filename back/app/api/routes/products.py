@@ -830,6 +830,14 @@ def create_product(
         except Exception:  # noqa: BLE001
             db.rollback()
 
+    if product.cover_url:
+        try:
+            from app.api.routes.google_drive import trigger_realtime_drive_sync
+
+            trigger_realtime_drive_sync(db, [product.sku], reason="create")
+        except Exception:  # noqa: BLE001
+            pass
+
     return _product_out(product, extra_images=extra_clean, lot_items=saved_lot, original_cover_url=orig_url)
 
 
@@ -939,6 +947,14 @@ def update_product(
             db.commit()
         except Exception:  # noqa: BLE001 - nunca bloquear el guardado en tienda
             db.rollback()
+
+    if any_change:
+        try:
+            from app.api.routes.google_drive import trigger_realtime_drive_sync
+
+            trigger_realtime_drive_sync(db, [product.sku], reason="update")
+        except Exception:  # noqa: BLE001
+            pass
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
     return _product_out(product, *rating, extra_images=new_gallery, lot_items=saved_lot, original_cover_url=orig_url)
@@ -1117,6 +1133,13 @@ async def upload_cover(
             db.commit()
     except Exception:  # noqa: BLE001 - nunca bloquear subida de portada
         db.rollback()
+
+    try:
+        from app.api.routes.google_drive import trigger_realtime_drive_sync
+
+        trigger_realtime_drive_sync(db, [product.sku], reason="upload_cover")
+    except Exception:  # noqa: BLE001
+        pass
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
     extra = _gallery_map_for(db, [product.id]).get(product.id, [])

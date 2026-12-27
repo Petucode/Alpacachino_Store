@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { Aviso, Cargando, ErrorCarga } from "../../components/ui";
 import { mensajeError } from "./comun";
+import GoogleDrivePanel from "./GoogleDrivePanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -418,6 +419,9 @@ export default function IntegracionesTab() {
 
       {/* Estado por canal: Marketplace / Instagram / Página FB, publicar faltantes y retirar */}
       <ChannelsMatrixPanel onNotify={(tono, texto) => setAviso({ tono, texto })} />
+
+      {/* Respaldo en Tiempo Real con Google Drive */}
+      <GoogleDrivePanel onNotify={(tono, texto) => setAviso({ tono, texto })} />
 
       {/* Centro de Sincronización Masiva: Catálogo Web + Portadas WebP + Marketplace */}
       <CatalogSyncHub onNotify={(tono, texto) => setAviso({ tono, texto })} />
