@@ -8,6 +8,7 @@ import { clp, fechaHora } from "../lib/format";
 import CategoriasTab from "./admin/CategoriasTab";
 import EnviosBlueExpressTab from "./admin/EnviosBlueExpressTab";
 import IntegracionesTab from "./admin/IntegracionesTab";
+import MensajesTab from "./admin/MensajesTab";
 import ModeracionTab from "./admin/ModeracionTab";
 import MonitoreoTab from "./admin/MonitoreoTab";
 import ProductosTab from "./admin/ProductosTab";
@@ -94,6 +95,7 @@ type Tab =
   | "envios"
   | "moderacion"
   | "usuarios"
+  | "mensajes"
   | "integraciones"
   | "monitoreo";
 
@@ -137,7 +139,14 @@ const PAGE_SIZE = 20;
 export default function Admin() {
   const [tab, setTab] = useState<Tab>("resumen");
 
-  const tabs: Array<{ id: Tab; label: string }> = [
+  const { data: inboxSummary } = useQuery({
+    queryKey: ["admin-inbox-summary"],
+    queryFn: async () => (await api.get("/inbox/admin/summary")).data as { total_badge?: number },
+    refetchInterval: 15000,
+  });
+  const inboxBadge = inboxSummary?.total_badge ?? 0;
+
+  const tabs: Array<{ id: Tab; label: string; badge?: number }> = [
     { id: "resumen", label: "Resumen" },
     { id: "productos", label: "Productos" },
     { id: "categorias", label: "Categorías" },
@@ -146,6 +155,7 @@ export default function Admin() {
     { id: "envios", label: "Envíos Blue Express" },
     { id: "moderacion", label: "Moderación" },
     { id: "usuarios", label: "Usuarios" },
+    { id: "mensajes", label: "Mensajes", badge: inboxBadge },
     { id: "integraciones", label: "Integraciones" },
     { id: "monitoreo", label: "Monitoreo" },
   ];
@@ -162,13 +172,18 @@ export default function Admin() {
             <button
               key={t.id}
               onClick={() => setTab(t.id)}
-              className={`px-4 py-2 text-sm font-medium rounded-t-lg border-b-2 transition-colors ${
+              className={`px-4 py-2 text-sm font-medium rounded-t-lg border-b-2 transition-colors flex items-center gap-1.5 ${
                 tab === t.id
                   ? "border-morado text-morado-texto"
                   : "border-transparent text-tinta-suave hover:text-tinta"
               }`}
             >
-              {t.label}
+              <span>{t.label}</span>
+              {(t.badge ?? 0) > 0 && (
+                <span className="rounded-full bg-alerta px-1.5 py-0.5 text-[10px] font-bold text-white leading-none">
+                  {t.badge}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -181,6 +196,7 @@ export default function Admin() {
         {tab === "envios" && <EnviosBlueExpressTab />}
         {tab === "moderacion" && <ModeracionTab />}
         {tab === "usuarios" && <UsersTab />}
+        {tab === "mensajes" && <MensajesTab />}
         {tab === "integraciones" && <IntegracionesTab />}
         {tab === "monitoreo" && <MonitoreoTab />}
       </div>

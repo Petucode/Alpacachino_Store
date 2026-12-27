@@ -866,6 +866,8 @@ def send_marketplace_bot_remote_command(
         "IG_CAPTURE_FRAME", "IG_UPDATE_CONFIG", "IG_ENQUEUE_MISSING", "IG_SCAN",
         "FP_START", "FP_STOP", "FP_PAUSE", "FP_RESUME", "FP_SKIP_WAIT",
         "FP_CAPTURE_FRAME", "FP_UPDATE_CONFIG", "FP_ENQUEUE_MISSING", "FP_SCAN",
+        "INBOX_SYNC_ALL", "INBOX_SYNC_MESSENGER", "INBOX_SYNC_IG_DM", "INBOX_SYNC_COMMENTS",
+        "INBOX_REPLY_MESSENGER", "INBOX_REPLY_IG_DM", "INBOX_REPLY_COMMENT", "INBOX_EDIT_COMMENT",
     }
     cmd_type = body.type.strip().upper()
     if cmd_type not in allowed:
