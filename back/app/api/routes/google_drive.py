@@ -389,10 +389,16 @@ def _post_apps_script(webhook_url: str, payload: dict) -> dict:
         raise ValueError("URL de Apps Script no configurada.")
     resp = httpx.post(url, json=payload, follow_redirects=True, timeout=50)
     txt = resp.text or ""
-    if "accounts.google.com" in str(resp.url) or ("<!DOCTYPE html" in txt[:200].lower() and "json" not in resp.headers.get("content-type", "")):
+    low_head = txt[:300].lower()
+    if (
+        resp.status_code == 403
+        or "accounts.google.com" in str(resp.url)
+        or (("<!doctype html" in low_head or "<html" in low_head) and "json" not in resp.headers.get("content-type", ""))
+    ):
         raise ValueError(
-            "Google devolvió una página de login HTML. En Apps Script debes implementar como "
-            "Aplicación web con acceso: «Cualquier persona»."
+            "Google devolvió acceso denegado (HTTP 403 / HTML). En Google Apps Script asegúrate de implementarlo "
+            "con tu cuenta dueña de la carpeta (alpacachino.store@gmail.com) como "
+            "Aplicación web → Ejecutar como: «Yo» → Quién tiene acceso: «Cualquier persona»."
         )
     if resp.status_code not in (200, 201):
         raise ValueError(f"Apps Script respondió HTTP {resp.status_code}: {txt[:220]}")

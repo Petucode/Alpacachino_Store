@@ -146,10 +146,22 @@ export default function GoogleDrivePanel({
     }
   };
 
-  const handleTest = async () => {
+  const handleTest = async (saveFirst = false) => {
     setBusyAction("test");
     setTestResult(null);
     try {
+      if (saveFirst) {
+        await api.put("/admin/integrations/google-drive/config", {
+          mode,
+          folder_id: folderId.trim() || undefined,
+          webhook_url: webhookUrl.trim(),
+          oauth_client_id: oauthClientId.trim() || undefined,
+          oauth_client_secret: oauthClientSecret.trim() || undefined,
+          oauth_refresh_token: oauthRefreshToken.trim() || undefined,
+          realtime_enabled: realtimeEnabled,
+        });
+        await refresh();
+      }
       const res = await api.post("/admin/integrations/google-drive/test");
       const d = res.data as { ok: boolean; detail?: string; error?: string };
       if (d.ok) {
@@ -589,7 +601,8 @@ export default function GoogleDrivePanel({
                 <div className="space-y-3 rounded-xl border border-humo bg-nube/40 p-4">
                   <ol className="list-decimal list-inside text-xs text-tinta-suave space-y-1">
                     <li>
-                      Abre{" "}
+                      Inicia sesión con <b className="text-tinta">alpacachino.store@gmail.com</b> (dueña de{" "}
+                      <code className="font-mono">Publicaciones_IMG / Imagenes_Alpacachino</code>), abre{" "}
                       <a
                         href="https://script.google.com/home/start"
                         target="_blank"
@@ -719,7 +732,7 @@ export default function GoogleDrivePanel({
                 <button
                   type="button"
                   className="btn btn-secundario text-xs"
-                  onClick={() => void handleTest()}
+                  onClick={() => void handleTest(true)}
                   disabled={busyAction === "test"}
                 >
                   {busyAction === "test" ? "Probando…" : "🔌 Probar conexión"}
