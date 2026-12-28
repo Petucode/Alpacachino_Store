@@ -284,6 +284,7 @@ export default function Admin() {
             }}
             onGoToWhatsApp={() => setTab("whatsapp")}
             onGoToTelegram={() => setTab("telegram")}
+            onGoToMonitoreo={() => setTab("monitoreo")}
           />
         )}
         {tab === "monitoreo" && <MonitoreoTab />}

@@ -9,6 +9,7 @@ import { EmailIntegrationCard } from "./CorreoTab";
 import { BuscalibreIntegrationCard } from "./BuscalibrePanel";
 import { WhatsAppIntegrationCard } from "./WhatsAppTab";
 import { TelegramIntegrationCard } from "./TelegramTab";
+import { TikTokIntegrationCard } from "./TikTokPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -215,10 +216,12 @@ export default function IntegracionesTab({
   onGoToEmail,
   onGoToWhatsApp,
   onGoToTelegram,
+  onGoToMonitoreo,
 }: {
   onGoToEmail?: (subTab?: "bandeja" | "campanas" | "cuentas") => void;
   onGoToWhatsApp?: () => void;
   onGoToTelegram?: () => void;
+  onGoToMonitoreo?: () => void;
 } = {}) {
   const queryClient = useQueryClient();
   const [aviso, setAviso] = useState<{ tono: "ok" | "error"; texto: string } | null>(null);
@@ -456,6 +459,10 @@ export default function IntegracionesTab({
         />
         <WhatsAppIntegrationCard onOpenWhatsAppTab={onGoToWhatsApp} />
         <TelegramIntegrationCard onOpenTelegramTab={onGoToTelegram} />
+        <TikTokIntegrationCard
+          onGoToMonitoreo={onGoToMonitoreo}
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
         {PLATFORMS.map((platform) => {
           const integration = integracionesMap.get(platform.id);
           const isConnected = integration?.is_connected ?? false;

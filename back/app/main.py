@@ -29,6 +29,7 @@ from app.api.routes import (
     series_info,
     whatsapp,
     telegram,
+    tiktok,
 )
 
 
@@ -87,7 +88,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 app.add_middleware(SecurityHeadersMiddleware)
 
 # Register all routers with /api prefix
-for router in (auth, products, orders, payments, google_drive, email_integration, reference_pricing, mercado_libre, series_info, whatsapp, telegram, admin, forum, webhooks, health, config, shipping_bluex, shipping_starken, omnichannel_inbox):
+for router in (auth, products, orders, payments, google_drive, email_integration, reference_pricing, mercado_libre, series_info, whatsapp, telegram, tiktok, admin, forum, webhooks, health, config, shipping_bluex, shipping_starken, omnichannel_inbox):
     app.include_router(router.router, prefix="/api")
 
 

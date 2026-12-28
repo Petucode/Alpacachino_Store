@@ -7,7 +7,7 @@ import { mensajeError } from "./comun";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
-type MonitorChannel = "marketplace" | "instagram" | "facebook_page";
+type MonitorChannel = "marketplace" | "instagram" | "facebook_page" | "tiktok";
 
 interface RemoteBotLiveInfo {
   pid?: number | null;
@@ -92,6 +92,7 @@ interface RemoteBotTelemetry {
   log_tail?: string[];
   instagram?: ChannelBotTelemetry;
   facebook_page?: ChannelBotTelemetry;
+  tiktok?: ChannelBotTelemetry;
 }
 
 interface RemoteBotStateResponse {
@@ -268,6 +269,12 @@ export default function MonitoreoTab() {
   const fpPub = fpTel.stats?.published_total ?? 0;
   const fpPend = fpTel.stats?.pending_total ?? 0;
 
+  const ttTel = tel.tiktok ?? {};
+  const ttAlive = Boolean(ttTel.alive);
+  const ttState = ttAlive ? (ttTel.live?.state ?? "ACTIVO") : "DETENIDO";
+  const ttPub = ttTel.stats?.published_total ?? 0;
+  const ttPend = ttTel.stats?.pending_total ?? 0;
+
   const cards: Array<{
     key: MonitorChannel;
     title: string;
@@ -308,6 +315,16 @@ export default function MonitoreoTab() {
       pub: fpPub,
       pend: fpPend,
     },
+    {
+      key: "tiktok",
+      title: "🎵 TikTok",
+      subtitle: "TikTok Studio · Láminas 9:16",
+      accent: "text-tinta",
+      borderActive: "border-black bg-black/5",
+      state: ttState,
+      pub: ttPub,
+      pend: ttPend,
+    },
   ];
 
   return (
@@ -343,7 +360,7 @@ export default function MonitoreoTab() {
       )}
 
       {/* Selector de Canal a Monitorear */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {cards.map((c) => {
           const active = canal === c.key;
           return (
@@ -412,6 +429,24 @@ export default function MonitoreoTab() {
           onSendCommand={sendCommand}
         />
       )}
+
+      {canal === "tiktok" && (
+        <ChannelBotLivePanel
+          channel="tiktok"
+          prefix="TT"
+          title="Control Remoto en Vivo · TikTok Studio (@alpacachino_store)"
+          subtitle="Supervisa la carga masiva de carruseles 9:16 en TikTok Studio desde tu PC. Ajusta tiempos, pausa/reanuda y mira Chrome en directo."
+          accentBorder="border-black/25"
+          accentText="text-tinta"
+          profileUrl="https://www.tiktok.com/@alpacachino_store"
+          profileLabel="Ver TikTok →"
+          pcOnline={pcOnline}
+          heartbeatAt={botData?.heartbeat_at ?? null}
+          data={ttTel}
+          isLoading={isLoading}
+          onSendCommand={sendCommand}
+        />
+      )}
     </div>
   );
 }
@@ -433,8 +468,8 @@ function ChannelBotLivePanel({
   isLoading,
   onSendCommand,
 }: {
-  channel: "instagram" | "facebook_page";
-  prefix: "IG" | "FP";
+  channel: "instagram" | "facebook_page" | "tiktok";
+  prefix: "IG" | "FP" | "TT";
   title: string;
   subtitle: string;
   accentBorder: string;
