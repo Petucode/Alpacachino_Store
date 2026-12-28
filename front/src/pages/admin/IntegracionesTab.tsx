@@ -24,6 +24,7 @@ import {
   RenderIntegrationCard,
   VercelIntegrationCard,
   CloudflareIntegrationCard,
+  NamecheapIntegrationCard,
 } from "./InfraPanels";
 import { AntigravityIntegrationCard } from "./AntigravityPanel";
 import { GeminiIntegrationCard } from "./GeminiPanel";
@@ -529,6 +530,9 @@ export default function IntegracionesTab({
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <CloudflareIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <NamecheapIntegrationCard
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <AntigravityIntegrationCard onOpenTab={onGoToAntigravity} />

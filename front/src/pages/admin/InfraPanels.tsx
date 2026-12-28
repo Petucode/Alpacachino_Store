@@ -6,7 +6,7 @@ import { mensajeError } from "./comun";
 /* ── Tipos ─────────────────────────────────────────────────── */
 
 interface InfraConfig {
-  provider: "fastapi" | "render" | "vercel" | "cloudflare";
+  provider: "fastapi" | "render" | "vercel" | "cloudflare" | "namecheap";
   display_name: string;
   public_url: string;
   dashboard_url: string;
@@ -1203,7 +1203,13 @@ function VercelModal({
   );
 }
 
-/* ── 4. Cloudflare Card + Modal ────────────────────────────── */
+/* ── 4. Cloudflare Card + Modal (Control Total) ────────────── */
+
+interface AutomationStep {
+  step: string;
+  ok: boolean;
+  detail: string;
+}
 
 interface CloudflareOverview {
   connected: boolean;
@@ -1215,12 +1221,38 @@ interface CloudflareOverview {
     cname_records: string[];
     on_cloudflare_ns: boolean;
   } | null;
+  accounts: Array<{ id: string; name: string }>;
   zones: Array<{ id: string; name: string; status: string; plan?: string; name_servers: string[] }>;
   selected_zone?: { id: string; name: string; status: string; plan?: string; name_servers: string[] } | null;
-  dns_records: Array<{ id: string; type: string; name: string; content: string; proxied: boolean; ttl: number }>;
-  ssl_mode?: string | null;
-  always_use_https?: string | null;
-  development_mode?: string | null;
+  dns_records: Array<{ id: string; type: string; name: string; content: string; proxied: boolean; ttl: number; priority?: number }>;
+  zone_settings?: {
+    ssl?: string;
+    always_use_https?: string;
+    automatic_https_rewrites?: string;
+    development_mode?: string;
+    min_tls_version?: string;
+    security_level?: string;
+    brotli?: string;
+    browser_cache_ttl?: number;
+  };
+  email_routing?: { enabled: boolean; status?: string } | null;
+}
+
+function AutomationStepsBox({ steps }: { steps: AutomationStep[] }) {
+  if (!steps.length) return null;
+  return (
+    <div className="rounded-xl border border-humo bg-nube/60 p-3 space-y-1.5 text-xs">
+      <p className="font-bold text-tinta">Resultado de la automatización:</p>
+      {steps.map((s) => (
+        <div key={s.step} className="flex items-start gap-2">
+          <span>{s.ok ? "✅" : "⚠️"}</span>
+          <div>
+            <b className="text-tinta">{s.step}:</b> <span className="text-tinta-suave">{s.detail}</span>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 export function CloudflareIntegrationCard({ onNotify }: { onNotify?: NotifyFn }) {
@@ -1254,7 +1286,7 @@ export function CloudflareIntegrationCard({ onNotify }: { onNotify?: NotifyFn })
               </div>
               <div className="min-w-0">
                 <h3 className="font-display text-lg font-bold text-tinta">Cloudflare (Dominio)</h3>
-                <p className="text-xs text-tinta-suave truncate">{cfg?.domain_name || "Configura tu dominio"}</p>
+                <p className="text-xs text-tinta-suave truncate">{cfg?.domain_name || "alpacachino.com"}</p>
               </div>
             </div>
             <span
@@ -1266,16 +1298,16 @@ export function CloudflareIntegrationCard({ onNotify }: { onNotify?: NotifyFn })
                     : "bg-nube-hondo text-tinta-suave"
               }`}
             >
-              {cfg?.has_api_token ? "API Conectada" : "Solo DNS público"}
+              {cfg?.has_api_token ? "Control Total API" : "Solo DNS público"}
             </span>
           </div>
 
           <p className="mt-3 text-sm text-tinta-suave leading-relaxed">
-            Verifica propagación <b>DNS</b>, proxy naranja, modo <b>SSL/HTTPS</b>, administra registros DNS y purga la caché de Cloudflare.
+            Crea zonas, edita <b>DNS y proxy</b> en línea, configura <b>SSL/TLS, WAF, Brotli</b>, aplica el preset de <b>Vercel</b> y purga caché desde aquí.
           </p>
 
           <div className="mt-4 rounded-xl border border-humo/60 bg-nube/50 p-2.5 text-[11px] text-tinta-suave space-y-1">
-            <p className="truncate font-mono text-tinta">{cfg?.domain_name || "Sin dominio aún"}</p>
+            <p className="truncate font-mono text-tinta">{cfg?.domain_name || "alpacachino.com"}</p>
             <p>
               Último chequeo: <b className="text-tinta">{cfg?.last_check_detail || "Pendiente"}</b>
             </p>
@@ -1308,16 +1340,24 @@ function CloudflareModal({
 }) {
   const qc = useQueryClient();
   const [tab, setTab] = useState<"dns" | "ssl" | "config">(cfg?.has_api_token ? "dns" : "config");
-  const [domainName, setDomainName] = useState(cfg?.domain_name ?? "");
+  const [domainName, setDomainName] = useState(cfg?.domain_name || "alpacachino.com");
   const [apiToken, setApiToken] = useState("");
+  const [accountId, setAccountId] = useState(cfg?.account_or_team_id ?? "");
   const [zoneId, setZoneId] = useState(cfg?.resource_id ?? "");
   const [notes, setNotes] = useState(cfg?.notes ?? "");
+  const [autoSteps, setAutoSteps] = useState<AutomationStep[]>([]);
 
   // New DNS record form
   const [dnsType, setDnsType] = useState<"A" | "AAAA" | "CNAME" | "TXT" | "MX">("CNAME");
   const [dnsName, setDnsName] = useState("");
   const [dnsContent, setDnsContent] = useState("");
-  const [dnsProxied, setDnsProxied] = useState(true);
+  const [dnsProxied, setDnsProxied] = useState(false);
+
+  // Inline edit state
+  const [editId, setEditId] = useState<string | null>(null);
+  const [editContent, setEditContent] = useState("");
+  const [editProxied, setEditProxied] = useState(false);
+  const [editTtl, setEditTtl] = useState(1);
 
   const { data, isLoading, refetch } = useQuery({
     queryKey: ["admin-infra-cloudflare"],
@@ -1328,23 +1368,79 @@ function CloudflareModal({
     if (data?.selected_zone?.id && !zoneId) {
       setZoneId(data.selected_zone.id);
     }
-  }, [data, zoneId]);
+    if (data?.accounts?.length && !accountId) {
+      setAccountId(data.accounts[0].id);
+    }
+  }, [data, zoneId, accountId]);
+
+  const refreshAll = () => {
+    qc.invalidateQueries({ queryKey: ["admin-infra-summary"] });
+    refetch();
+  };
 
   const saveMut = useMutation({
     mutationFn: async () =>
       api.put("/admin/integrations/infra/config/cloudflare", {
         domain_name: domainName,
         ...(apiToken.trim() ? { api_token: apiToken.trim() } : {}),
+        account_or_team_id: accountId,
         resource_id: zoneId,
         notes,
       }),
     onSuccess: () => {
       setApiToken("");
-      qc.invalidateQueries({ queryKey: ["admin-infra-summary"] });
-      refetch();
+      refreshAll();
       onNotify?.("ok", "Configuración de Cloudflare guardada.");
     },
     onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo guardar Cloudflare.")),
+  });
+
+  const createZoneMut = useMutation({
+    mutationFn: async () =>
+      (await api.post("/admin/integrations/infra/cloudflare/zones", { domain: domainName || "alpacachino.com", account_id: accountId || undefined })).data as {
+        zone: { id: string; name: string; status: string; name_servers: string[]; created: boolean };
+      },
+    onSuccess: (r) => {
+      setZoneId(r.zone.id);
+      refreshAll();
+      onNotify?.("ok", `Zona ${r.zone.name} lista (${r.zone.created ? "creada" : "ya existía"}). NS: ${r.zone.name_servers.join(", ")}`);
+    },
+    onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo crear la zona en Cloudflare.")),
+  });
+
+  const activationCheckMut = useMutation({
+    mutationFn: async () => api.post("/admin/integrations/infra/cloudflare/activation-check"),
+    onSuccess: () => {
+      refreshAll();
+      onNotify?.("ok", "Cloudflare volvió a verificar los Nameservers.");
+    },
+    onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo verificar activación.")),
+  });
+
+  const presetMut = useMutation({
+    mutationFn: async (includeApi: boolean) =>
+      (await api.post("/admin/integrations/infra/cloudflare/apply-vercel-preset", { include_api_subdomain: includeApi, proxied: false })).data as {
+        actions: string[];
+      },
+    onSuccess: (r) => {
+      refreshAll();
+      onNotify?.("ok", `Preset Vercel aplicado: ${r.actions.join(" · ")}`);
+    },
+    onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo aplicar el preset de Vercel.")),
+  });
+
+  const migrateNsMut = useMutation({
+    mutationFn: async () =>
+      (await api.post("/admin/integrations/infra/automation/migrate-ns-to-cloudflare", { domain: domainName || "alpacachino.com", apply_vercel_dns: true, include_api_subdomain: false }, { timeout: 60000 })).data as {
+        ok: boolean;
+        steps: AutomationStep[];
+      },
+    onSuccess: (r) => {
+      setAutoSteps(r.steps);
+      refreshAll();
+      onNotify?.(r.ok ? "ok" : "error", r.ok ? "Migración automática Namecheap → Cloudflare completada." : "Revisa los pasos de la migración.");
+    },
+    onError: (err) => onNotify?.("error", mensajeError(err, "Error en la migración automática.")),
   });
 
   const addDnsMut = useMutation({
@@ -1364,6 +1460,17 @@ function CloudflareModal({
     onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo crear el registro DNS.")),
   });
 
+  const editDnsMut = useMutation({
+    mutationFn: async ({ id, payload }: { id: string; payload: { content?: string; proxied?: boolean; ttl?: number } }) =>
+      api.put(`/admin/integrations/infra/cloudflare/dns/${id}`, payload),
+    onSuccess: () => {
+      setEditId(null);
+      refetch();
+      onNotify?.("ok", "Registro DNS actualizado.");
+    },
+    onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo actualizar registro DNS.")),
+  });
+
   const delDnsMut = useMutation({
     mutationFn: async (id: string) => api.delete(`/admin/integrations/infra/cloudflare/dns/${id}`),
     onSuccess: () => {
@@ -1379,8 +1486,8 @@ function CloudflareModal({
     onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo purgar la caché.")),
   });
 
-  const toggleSettingMut = useMutation({
-    mutationFn: async ({ setting, value }: { setting: "always_use_https" | "development_mode"; value: "on" | "off" }) =>
+  const updateSettingMut = useMutation({
+    mutationFn: async ({ setting, value }: { setting: string; value: string | number }) =>
       api.post("/admin/integrations/infra/cloudflare/settings", { setting, value }),
     onSuccess: () => {
       refetch();
@@ -1392,18 +1499,19 @@ function CloudflareModal({
   const disconnectMut = useMutation({
     mutationFn: async () => api.delete("/admin/integrations/infra/config/cloudflare/credentials"),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["admin-infra-summary"] });
-      refetch();
+      refreshAll();
       onNotify?.("ok", "Token de Cloudflare desconectado.");
     },
   });
 
+  const zs = data?.zone_settings ?? {};
+
   return (
-    <ModalShell title="☁️ Cloudflare — Dominio, DNS, SSL y Caché" subtitle={domainName || "Sin dominio configurado"} onClose={onClose}>
+    <ModalShell title="☁️ Cloudflare — Control Total de Dominio, DNS, SSL y Caché" subtitle={domainName || "alpacachino.com"} onClose={onClose}>
       <div className="flex flex-wrap gap-2 border-b border-humo">
         {[
           { id: "dns" as const, label: `DNS y Dominio (${data?.dns_records?.length ?? 0})` },
-          { id: "ssl" as const, label: "SSL y Caché" },
+          { id: "ssl" as const, label: "SSL, Seguridad y Caché" },
           { id: "config" as const, label: "Configuración" },
         ].map((t) => (
           <button
@@ -1427,96 +1535,187 @@ function CloudflareModal({
           {data?.doh && (
             <div className="rounded-xl border border-humo bg-nube/50 p-3 space-y-1">
               <p className="font-bold text-tinta">
-                Estado DNS público (Cloudflare DoH):{" "}
+                DNS público (DoH):{" "}
                 <span className={data.doh.on_cloudflare_ns ? "text-exito" : "text-amber-600"}>
-                  {data.doh.on_cloudflare_ns ? "✅ Apuntando a Cloudflare NS" : "⚠️ Nameservers externos"}
+                  {data.doh.on_cloudflare_ns ? "✅ Apuntando a Cloudflare NS" : "⚠️ Aún con Nameservers externos"}
                 </span>
               </p>
-              <p className="text-tinta-suave font-mono text-[11px]">
-                NS: {data.doh.nameservers.join(", ") || "—"}
-              </p>
-              {(data.doh.a_records.length > 0 || data.doh.cname_records.length > 0) && (
-                <p className="text-tinta-suave font-mono text-[11px]">
-                  A: {data.doh.a_records.join(", ") || "—"} · CNAME: {data.doh.cname_records.join(", ") || "—"}
-                </p>
-              )}
+              <p className="text-tinta-suave font-mono text-[11px]">NS: {data.doh.nameservers.join(", ") || "—"}</p>
             </div>
           )}
 
           {!data?.connected ? (
             <p className="text-tinta-suave">
-              Agrega tu <b>Cloudflare API Token</b> en <b>Configuración</b> para administrar registros DNS y purgar caché desde aquí.
+              Agrega tu <b>Cloudflare API Token</b> en <b>Configuración</b> para crear zonas, editar DNS, cambiar SSL/WAF y purgar caché automáticamente.
             </p>
           ) : (
             <>
-              <form
-                className="rounded-xl border border-humo p-3 grid grid-cols-1 sm:grid-cols-6 gap-2 items-end"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  addDnsMut.mutate();
-                }}
-              >
-                <div>
-                  <label className="text-[10px] font-semibold text-tinta-suave">Tipo</label>
-                  <select className="campo !py-1.5 !text-xs mt-0.5" value={dnsType} onChange={(e) => setDnsType(e.target.value as "A" | "AAAA" | "CNAME" | "TXT" | "MX")}>
-                    {["A", "AAAA", "CNAME", "TXT", "MX"].map((t) => (
-                      <option key={t} value={t}>{t}</option>
-                    ))}
-                  </select>
+              <div className="rounded-xl border border-morado/30 bg-morado-tenue/20 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="font-bold text-tinta">
+                      Zona: {data.selected_zone ? `${data.selected_zone.name} (${data.selected_zone.status})` : "No creada aún en Cloudflare"}
+                    </p>
+                    {data.selected_zone?.name_servers?.length ? (
+                      <p className="font-mono text-[11px] text-tinta-suave">
+                        NS asignados: {data.selected_zone.name_servers.join(", ")}
+                      </p>
+                    ) : null}
+                  </div>
                 </div>
-                <div className="sm:col-span-2">
-                  <label className="text-[10px] font-semibold text-tinta-suave">Nombre</label>
-                  <input className="campo !py-1.5 !text-xs mt-0.5 font-mono" placeholder="@ o www" value={dnsName} onChange={(e) => setDnsName(e.target.value)} required />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="text-[10px] font-semibold text-tinta-suave">Contenido</label>
-                  <input className="campo !py-1.5 !text-xs mt-0.5 font-mono" placeholder="cname.vercel-dns.com" value={dnsContent} onChange={(e) => setDnsContent(e.target.value)} required />
-                </div>
-                <button type="submit" disabled={addDnsMut.isPending} className="btn btn-primario !py-1.5 !px-3 text-xs">
-                  + Agregar
-                </button>
-                {(dnsType === "A" || dnsType === "AAAA" || dnsType === "CNAME") && (
-                  <label className="sm:col-span-6 flex items-center gap-2 text-[11px] text-tinta cursor-pointer">
-                    <input type="checkbox" checked={dnsProxied} onChange={(e) => setDnsProxied(e.target.checked)} />
-                    Activar Proxy Cloudflare (nube naranja ☁️)
-                  </label>
-                )}
-              </form>
 
-              <div className="max-h-72 overflow-y-auto rounded-xl border border-humo">
-                <table className="w-full text-xs">
-                  <thead className="bg-nube/70 text-tinta-suave sticky top-0">
-                    <tr>
-                      <th className="p-2 text-left">Tipo</th>
-                      <th className="p-2 text-left">Nombre</th>
-                      <th className="p-2 text-left">Contenido</th>
-                      <th className="p-2 text-center">Proxy</th>
-                      <th className="p-2 text-right">Acción</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-humo">
-                    {data.dns_records.map((rec) => (
-                      <tr key={rec.id}>
-                        <td className="p-2 font-bold text-tinta">{rec.type}</td>
-                        <td className="p-2 font-mono text-[11px] text-tinta">{rec.name}</td>
-                        <td className="p-2 font-mono text-[11px] text-tinta-suave max-w-xs truncate">{rec.content}</td>
-                        <td className="p-2 text-center">{rec.proxied ? "🟠 Proxy" : "⚪ DNS"}</td>
-                        <td className="p-2 text-right">
-                          <button
-                            type="button"
-                            className="text-alerta font-semibold hover:underline"
-                            onClick={() => {
-                              if (window.confirm(`¿Eliminar registro ${rec.type} ${rec.name}?`)) delDnsMut.mutate(rec.id);
-                            }}
-                          >
-                            Borrar
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                <div className="flex flex-wrap gap-2">
+                  {!data.selected_zone && (
+                    <button type="button" disabled={createZoneMut.isPending} onClick={() => createZoneMut.mutate()} className="btn btn-primario !py-1.5 !px-3 text-xs">
+                      ➕ Crear zona {domainName}
+                    </button>
+                  )}
+                  <button type="button" disabled={migrateNsMut.isPending} onClick={() => migrateNsMut.mutate()} className="btn btn-primario !py-1.5 !px-3 text-xs">
+                    {migrateNsMut.isPending ? "Migrando…" : "⚡ 1 Clic: Migrar NS Namecheap + DNS Vercel"}
+                  </button>
+                  {data.selected_zone && (
+                    <>
+                      <button type="button" disabled={presetMut.isPending} onClick={() => presetMut.mutate(false)} className="btn btn-secundario !py-1.5 !px-3 text-xs">
+                        🎯 Preset DNS Vercel (A + www)
+                      </button>
+                      <button type="button" disabled={activationCheckMut.isPending} onClick={() => activationCheckMut.mutate()} className="btn btn-secundario !py-1.5 !px-3 text-xs">
+                        🔄 Re-verificar NS
+                      </button>
+                    </>
+                  )}
+                </div>
+                <AutomationStepsBox steps={autoSteps} />
               </div>
+
+              {data.selected_zone && (
+                <>
+                  <form
+                    className="rounded-xl border border-humo p-3 grid grid-cols-1 sm:grid-cols-6 gap-2 items-end"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      addDnsMut.mutate();
+                    }}
+                  >
+                    <div>
+                      <label className="text-[10px] font-semibold text-tinta-suave">Tipo</label>
+                      <select className="campo !py-1.5 !text-xs mt-0.5" value={dnsType} onChange={(e) => setDnsType(e.target.value as "A" | "AAAA" | "CNAME" | "TXT" | "MX")}>
+                        {["A", "AAAA", "CNAME", "TXT", "MX"].map((t) => (
+                          <option key={t} value={t}>{t}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="text-[10px] font-semibold text-tinta-suave">Nombre</label>
+                      <input className="campo !py-1.5 !text-xs mt-0.5 font-mono" placeholder="@ o www" value={dnsName} onChange={(e) => setDnsName(e.target.value)} required />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="text-[10px] font-semibold text-tinta-suave">Contenido</label>
+                      <input className="campo !py-1.5 !text-xs mt-0.5 font-mono" placeholder="cname.vercel-dns.com" value={dnsContent} onChange={(e) => setDnsContent(e.target.value)} required />
+                    </div>
+                    <button type="submit" disabled={addDnsMut.isPending} className="btn btn-primario !py-1.5 !px-3 text-xs">
+                      + Agregar
+                    </button>
+                    {(dnsType === "A" || dnsType === "AAAA" || dnsType === "CNAME") && (
+                      <label className="sm:col-span-6 flex items-center gap-2 text-[11px] text-tinta cursor-pointer">
+                        <input type="checkbox" checked={dnsProxied} onChange={(e) => setDnsProxied(e.target.checked)} />
+                        Activar Proxy Cloudflare (nube naranja 🟠)
+                      </label>
+                    )}
+                  </form>
+
+                  <div className="max-h-72 overflow-y-auto rounded-xl border border-humo">
+                    <table className="w-full text-xs">
+                      <thead className="bg-nube/70 text-tinta-suave sticky top-0">
+                        <tr>
+                          <th className="p-2 text-left">Tipo</th>
+                          <th className="p-2 text-left">Nombre</th>
+                          <th className="p-2 text-left">Contenido</th>
+                          <th className="p-2 text-center">Proxy</th>
+                          <th className="p-2 text-right">Acciones</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-humo">
+                        {data.dns_records.map((rec) => {
+                          const canProxy = rec.type === "A" || rec.type === "AAAA" || rec.type === "CNAME";
+                          const isEditing = editId === rec.id;
+                          return (
+                            <tr key={rec.id}>
+                              <td className="p-2 font-bold text-tinta">{rec.type}</td>
+                              <td className="p-2 font-mono text-[11px] text-tinta">{rec.name}</td>
+                              <td className="p-2 font-mono text-[11px] text-tinta-suave max-w-xs">
+                                {isEditing ? (
+                                  <input className="campo !py-1 !text-[11px] font-mono w-full" value={editContent} onChange={(e) => setEditContent(e.target.value)} />
+                                ) : (
+                                  <span className="truncate block">{rec.content}</span>
+                                )}
+                              </td>
+                              <td className="p-2 text-center">
+                                {canProxy ? (
+                                  <button
+                                    type="button"
+                                    className="text-[11px] font-semibold hover:underline"
+                                    onClick={() =>
+                                      isEditing
+                                        ? setEditProxied((v) => !v)
+                                        : editDnsMut.mutate({ id: rec.id, payload: { proxied: !rec.proxied } })
+                                    }
+                                  >
+                                    {(isEditing ? editProxied : rec.proxied) ? "🟠 Proxy" : "⚪ DNS"}
+                                  </button>
+                                ) : (
+                                  "—"
+                                )}
+                              </td>
+                              <td className="p-2 text-right whitespace-nowrap space-x-2">
+                                {isEditing ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="text-exito font-semibold hover:underline"
+                                      onClick={() =>
+                                        editDnsMut.mutate({ id: rec.id, payload: { content: editContent, proxied: canProxy ? editProxied : undefined, ttl: editTtl } })
+                                      }
+                                    >
+                                      Guardar
+                                    </button>
+                                    <button type="button" className="text-tinta-suave hover:underline" onClick={() => setEditId(null)}>
+                                      Cancelar
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="text-morado-texto font-semibold hover:underline"
+                                      onClick={() => {
+                                        setEditId(rec.id);
+                                        setEditContent(rec.content);
+                                        setEditProxied(rec.proxied);
+                                        setEditTtl(rec.ttl || 1);
+                                      }}
+                                    >
+                                      Editar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="text-alerta font-semibold hover:underline"
+                                      onClick={() => {
+                                        if (window.confirm(`¿Eliminar registro ${rec.type} ${rec.name}?`)) delDnsMut.mutate(rec.id);
+                                      }}
+                                    >
+                                      Borrar
+                                    </button>
+                                  </>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
             </>
           )}
         </div>
@@ -1524,52 +1723,87 @@ function CloudflareModal({
 
       {tab === "ssl" && (
         <div className="space-y-4 text-xs">
-          {!data?.connected ? (
-            <p className="text-tinta-suave">Conecta tu Cloudflare API Token para controlar SSL y purgar caché.</p>
+          {!data?.connected || !data.selected_zone ? (
+            <p className="text-tinta-suave">Conecta tu Cloudflare API Token y zona para controlar SSL, seguridad y caché.</p>
           ) : (
             <>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="rounded-xl border border-humo bg-nube/50 p-3">
-                  <p className="text-tinta-suave">Modo SSL/TLS</p>
-                  <p className="font-bold text-base text-tinta uppercase">{data.ssl_mode || "—"}</p>
-                </div>
-                <div className="rounded-xl border border-humo bg-nube/50 p-3 flex items-center justify-between gap-2">
-                  <div>
-                    <p className="text-tinta-suave">Always Use HTTPS</p>
-                    <p className="font-bold text-tinta">{data.always_use_https === "on" ? "Activo" : "Inactivo"}</p>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-secundario !py-1 !px-2.5 text-[11px]"
-                    onClick={() =>
-                      toggleSettingMut.mutate({
-                        setting: "always_use_https",
-                        value: data.always_use_https === "on" ? "off" : "on",
-                      })
-                    }
+                <div className="rounded-xl border border-humo bg-nube/50 p-3 space-y-1">
+                  <label className="text-tinta-suave font-semibold">Modo SSL/TLS</label>
+                  <select
+                    className="campo !py-1.5 !text-xs"
+                    value={zs.ssl || "strict"}
+                    onChange={(e) => updateSettingMut.mutate({ setting: "ssl", value: e.target.value })}
                   >
-                    {data.always_use_https === "on" ? "Apagar" : "Activar"}
-                  </button>
+                    <option value="off">Off</option>
+                    <option value="flexible">Flexible</option>
+                    <option value="full">Full</option>
+                    <option value="strict">Full (Strict) — Recomendado</option>
+                  </select>
                 </div>
-                <div className="rounded-xl border border-humo bg-nube/50 p-3 flex items-center justify-between gap-2">
-                  <div>
-                    <p className="text-tinta-suave">Development Mode</p>
-                    <p className="font-bold text-tinta">{data.development_mode === "on" ? "Activo" : "Inactivo"}</p>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-secundario !py-1 !px-2.5 text-[11px]"
-                    onClick={() =>
-                      toggleSettingMut.mutate({
-                        setting: "development_mode",
-                        value: data.development_mode === "on" ? "off" : "on",
-                      })
-                    }
+
+                <div className="rounded-xl border border-humo bg-nube/50 p-3 space-y-1">
+                  <label className="text-tinta-suave font-semibold">TLS Mínimo</label>
+                  <select
+                    className="campo !py-1.5 !text-xs"
+                    value={zs.min_tls_version || "1.2"}
+                    onChange={(e) => updateSettingMut.mutate({ setting: "min_tls_version", value: e.target.value })}
                   >
-                    {data.development_mode === "on" ? "Apagar" : "Activar"}
-                  </button>
+                    <option value="1.0">TLS 1.0</option>
+                    <option value="1.1">TLS 1.1</option>
+                    <option value="1.2">TLS 1.2 (Recomendado)</option>
+                    <option value="1.3">TLS 1.3</option>
+                  </select>
+                </div>
+
+                <div className="rounded-xl border border-humo bg-nube/50 p-3 space-y-1">
+                  <label className="text-tinta-suave font-semibold">Nivel de Seguridad (WAF)</label>
+                  <select
+                    className="campo !py-1.5 !text-xs"
+                    value={zs.security_level || "medium"}
+                    onChange={(e) => updateSettingMut.mutate({ setting: "security_level", value: e.target.value })}
+                  >
+                    <option value="off">Off</option>
+                    <option value="essentially_off">Muy bajo</option>
+                    <option value="low">Bajo</option>
+                    <option value="medium">Medio</option>
+                    <option value="high">Alto</option>
+                    <option value="under_attack">Under Attack</option>
+                  </select>
                 </div>
               </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {[
+                  { key: "always_use_https", label: "Always HTTPS" },
+                  { key: "automatic_https_rewrites", label: "HTTPS Rewrites" },
+                  { key: "brotli", label: "Brotli" },
+                  { key: "development_mode", label: "Dev Mode" },
+                ].map((item) => {
+                  const val = (zs as Record<string, string | undefined>)[item.key] === "on";
+                  return (
+                    <div key={item.key} className="rounded-xl border border-humo bg-nube/50 p-3 flex flex-col justify-between gap-2">
+                      <div>
+                        <p className="text-tinta-suave">{item.label}</p>
+                        <p className={`font-bold ${val ? "text-exito" : "text-tinta"}`}>{val ? "Activo" : "Inactivo"}</p>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-secundario !py-1 !px-2 text-[11px]"
+                        onClick={() => updateSettingMut.mutate({ setting: item.key, value: val ? "off" : "on" })}
+                      >
+                        {val ? "Apagar" : "Activar"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {data.email_routing && (
+                <div className="rounded-xl border border-humo bg-nube/40 p-3 text-[11px] text-tinta-suave">
+                  Email Routing: <b className="text-tinta">{data.email_routing.enabled ? "Activo" : "Inactivo"}</b> ({data.email_routing.status || "—"})
+                </div>
+              )}
 
               <button
                 type="button"
@@ -1599,11 +1833,11 @@ function CloudflareModal({
             <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" className="text-morado-texto font-semibold hover:underline">
               Cloudflare API Tokens ↗
             </a>{" "}
-            con permisos: <b>Zone:Read</b>, <b>DNS:Edit</b>, <b>Cache Purge:Purge</b> y <b>Zone Settings:Edit</b>.
+            con permisos: <b>Account:Read</b>, <b>Zone:Edit</b>, <b>DNS:Edit</b>, <b>Cache Purge:Purge</b> y <b>Zone Settings:Edit</b>.
           </p>
           <div>
-            <label className="font-semibold text-tinta-suave">Dominio (ej: alpacachinostore.cl)</label>
-            <input className="campo mt-1 font-mono text-sm" value={domainName} onChange={(e) => setDomainName(e.target.value)} placeholder="tudominio.cl" />
+            <label className="font-semibold text-tinta-suave">Dominio</label>
+            <input className="campo mt-1 font-mono text-sm" value={domainName} onChange={(e) => setDomainName(e.target.value)} placeholder="alpacachino.com" />
           </div>
           <div>
             <label className="font-semibold text-tinta-suave">
@@ -1611,6 +1845,16 @@ function CloudflareModal({
             </label>
             <input type="password" className="campo mt-1 font-mono text-sm" value={apiToken} onChange={(e) => setApiToken(e.target.value)} placeholder="Deja vacío para conservar el token" />
           </div>
+          {(data?.accounts?.length ?? 0) > 0 && (
+            <div>
+              <label className="font-semibold text-tinta-suave">Cuenta Cloudflare detectada</label>
+              <select className="campo mt-1 text-sm" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+                {data?.accounts.map((a) => (
+                  <option key={a.id} value={a.id}>{a.name} ({a.id})</option>
+                ))}
+              </select>
+            </div>
+          )}
           {(data?.zones?.length ?? 0) > 0 && (
             <div>
               <label className="font-semibold text-tinta-suave">Zona detectada</label>
@@ -1620,7 +1864,7 @@ function CloudflareModal({
                 onChange={(e) => {
                   const z = data?.zones.find((x) => x.id === e.target.value);
                   setZoneId(e.target.value);
-                  if (z && !domainName) setDomainName(z.name);
+                  if (z) setDomainName(z.name);
                 }}
               >
                 <option value="">Selecciona una zona…</option>
@@ -1632,9 +1876,15 @@ function CloudflareModal({
               </select>
             </div>
           )}
-          <div>
-            <label className="font-semibold text-tinta-suave">Zone ID</label>
-            <input className="campo mt-1 font-mono text-xs" value={zoneId} onChange={(e) => setZoneId(e.target.value)} placeholder="Se detecta automáticamente al conectar el token" />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="font-semibold text-tinta-suave">Account ID (opcional)</label>
+              <input className="campo mt-1 font-mono text-xs" value={accountId} onChange={(e) => setAccountId(e.target.value)} />
+            </div>
+            <div>
+              <label className="font-semibold text-tinta-suave">Zone ID</label>
+              <input className="campo mt-1 font-mono text-xs" value={zoneId} onChange={(e) => setZoneId(e.target.value)} placeholder="Se detecta automáticamente" />
+            </div>
           </div>
           <div>
             <label className="font-semibold text-tinta-suave">Notas</label>
@@ -1647,6 +1897,394 @@ function CloudflareModal({
             {cfg?.has_api_token && (
               <button type="button" onClick={() => disconnectMut.mutate()} className="btn btn-peligro !py-2 !px-3 text-xs">
                 Desconectar Token
+              </button>
+            )}
+          </div>
+        </form>
+      )}
+    </ModalShell>
+  );
+}
+
+/* ── 5. Namecheap Card + Modal (Registrador & Automatización) ─ */
+
+interface NamecheapOverview {
+  connected: boolean;
+  config: InfraConfig;
+  outbound_ip: string;
+  doh_nameservers: string[];
+  domains: Array<{
+    name: string;
+    expires: string;
+    is_expired: boolean;
+    is_locked: boolean;
+    auto_renew: boolean;
+    whois_guard: string;
+    is_our_dns: boolean;
+  }>;
+  dns_info?: { domain: string; is_using_our_dns: boolean; nameservers: string[] } | null;
+  error?: string | null;
+}
+
+export function NamecheapIntegrationCard({ onNotify }: { onNotify?: NotifyFn }) {
+  const qc = useQueryClient();
+  const { data } = useInfraSummary();
+  const [open, setOpen] = useState(false);
+
+  const cfg = data?.configs?.namecheap;
+
+  const probeMut = useMutation({
+    mutationFn: async () =>
+      (await api.post("/admin/integrations/infra/namecheap/probe", null, { timeout: 20000 })).data as {
+        ok: boolean;
+        detail: string;
+      },
+    onSuccess: (r) => {
+      qc.invalidateQueries({ queryKey: ["admin-infra-summary"] });
+      onNotify?.(r.ok ? "ok" : "error", `Namecheap: ${r.detail}`);
+    },
+    onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo consultar Namecheap.")),
+  });
+
+  return (
+    <>
+      <div className="panel p-6 flex flex-col justify-between transition-all duration-200 hover:shadow-levanta">
+        <div>
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[#DE3723]/15 text-[#DE3723] text-2xl font-black">
+                N
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-display text-lg font-bold text-tinta">Namecheap (Registrador)</h3>
+                <p className="text-xs text-tinta-suave truncate">{cfg?.domain_name || "alpacachino.com"}</p>
+              </div>
+            </div>
+            <span
+              className={`insignia ${
+                cfg?.has_api_token
+                  ? "bg-exito-tenue text-exito"
+                  : "bg-nube-hondo text-tinta-suave"
+              }`}
+            >
+              {cfg?.has_api_token ? "API Conectada" : "Solo DNS público"}
+            </span>
+          </div>
+
+          <p className="mt-3 text-sm text-tinta-suave leading-relaxed">
+            Lee y cambia los <b>Nameservers</b> de <b>alpacachino.com</b> automáticamente y migra todo hacia <b>Cloudflare + Vercel + Render</b> en 1 clic.
+          </p>
+
+          <div className="mt-4 rounded-xl border border-humo/60 bg-nube/50 p-2.5 text-[11px] text-tinta-suave space-y-1">
+            <p className="truncate font-mono text-tinta">{cfg?.domain_name || "alpacachino.com"}</p>
+            <p>
+              Último chequeo: <b className="text-tinta">{cfg?.last_check_detail || "Pendiente"}</b>
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-5 pt-4 border-t border-humo/60 flex flex-wrap gap-2">
+          <button type="button" disabled={probeMut.isPending} className="btn btn-secundario !py-1.5 !px-3 text-xs" onClick={() => probeMut.mutate()}>
+            {probeMut.isPending ? "Consultando…" : "🔍 Ver Nameservers"}
+          </button>
+          <button type="button" className="btn btn-primario !py-1.5 !px-3 text-xs flex-1" onClick={() => setOpen(true)}>
+            ⚙️ Gestionar Namecheap
+          </button>
+        </div>
+      </div>
+
+      {open && <NamecheapModal cfg={cfg} onClose={() => setOpen(false)} onNotify={onNotify} />}
+    </>
+  );
+}
+
+function NamecheapModal({
+  cfg,
+  onClose,
+  onNotify,
+}: {
+  cfg?: InfraConfig;
+  onClose: () => void;
+  onNotify?: NotifyFn;
+}) {
+  const qc = useQueryClient();
+  const [tab, setTab] = useState<"ns" | "domains" | "config">(cfg?.has_api_token ? "ns" : "config");
+  const [apiUser, setApiUser] = useState(cfg?.account_or_team_id ?? "");
+  const [apiKey, setApiKey] = useState("");
+  const [domainName, setDomainName] = useState(cfg?.domain_name || "alpacachino.com");
+  const [clientIp, setClientIp] = useState(cfg?.resource_id ?? "");
+  const [notes, setNotes] = useState(cfg?.notes ?? "");
+  const [ns1, setNs1] = useState("");
+  const [ns2, setNs2] = useState("");
+  const [ns3, setNs3] = useState("");
+  const [steps, setSteps] = useState<AutomationStep[]>([]);
+
+  const { data, isLoading, refetch } = useQuery({
+    queryKey: ["admin-infra-namecheap"],
+    queryFn: async () => (await api.get("/admin/integrations/infra/namecheap/overview")).data as NamecheapOverview,
+  });
+
+  useEffect(() => {
+    const list = data?.dns_info?.nameservers?.length ? data.dns_info.nameservers : data?.doh_nameservers ?? [];
+    if (list.length && !ns1 && !ns2) {
+      setNs1(list[0] ?? "");
+      setNs2(list[1] ?? "");
+      setNs3(list[2] ?? "");
+    }
+  }, [data, ns1, ns2]);
+
+  const refreshAll = () => {
+    qc.invalidateQueries({ queryKey: ["admin-infra-summary"] });
+    refetch();
+  };
+
+  const saveMut = useMutation({
+    mutationFn: async () =>
+      api.put("/admin/integrations/infra/config/namecheap", {
+        account_or_team_id: apiUser,
+        ...(apiKey.trim() ? { api_token: apiKey.trim() } : {}),
+        resource_id: clientIp,
+        domain_name: domainName || "alpacachino.com",
+        notes,
+      }),
+    onSuccess: () => {
+      setApiKey("");
+      refreshAll();
+      onNotify?.("ok", "Configuración de Namecheap guardada.");
+    },
+    onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo guardar Namecheap.")),
+  });
+
+  const updateNsMut = useMutation({
+    mutationFn: async (mode: "custom" | "default") =>
+      api.post("/admin/integrations/infra/namecheap/nameservers", {
+        domain: domainName || "alpacachino.com",
+        mode,
+        nameservers: mode === "custom" ? [ns1, ns2, ns3].filter((x) => x.trim()) : [],
+      }),
+    onSuccess: () => {
+      refreshAll();
+      onNotify?.("ok", "Nameservers actualizados en Namecheap.");
+    },
+    onError: (err) => onNotify?.("error", mensajeError(err, "No se pudieron cambiar los nameservers.")),
+  });
+
+  const migrateMut = useMutation({
+    mutationFn: async () =>
+      (await api.post("/admin/integrations/infra/automation/migrate-ns-to-cloudflare", { domain: domainName || "alpacachino.com", apply_vercel_dns: true, include_api_subdomain: false }, { timeout: 60000 })).data as {
+        ok: boolean;
+        steps: AutomationStep[];
+      },
+    onSuccess: (r) => {
+      setSteps(r.steps);
+      refreshAll();
+      onNotify?.(r.ok ? "ok" : "error", r.ok ? "Migración automática completada." : "Algunos pasos requieren atención.");
+    },
+    onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo ejecutar la migración automática.")),
+  });
+
+  const connectAppMut = useMutation({
+    mutationFn: async () =>
+      (await api.post("/admin/integrations/infra/automation/connect-vercel-and-render", { domain: domainName || "alpacachino.com" }, { timeout: 45000 })).data as {
+        ok: boolean;
+        steps: AutomationStep[];
+      },
+    onSuccess: (r) => {
+      setSteps(r.steps);
+      onNotify?.(r.ok ? "ok" : "error", r.ok ? "Dominio conectado en Vercel y CORS actualizado en Render." : "Revisa los pasos abajo.");
+    },
+    onError: (err) => onNotify?.("error", mensajeError(err, "No se pudo conectar Vercel/Render.")),
+  });
+
+  const disconnectMut = useMutation({
+    mutationFn: async () => api.delete("/admin/integrations/infra/config/namecheap/credentials"),
+    onSuccess: () => {
+      refreshAll();
+      onNotify?.("ok", "Credenciales de Namecheap desconectadas.");
+    },
+  });
+
+  return (
+    <ModalShell title="N Namecheap — Nameservers y Automatización 1-Clic" subtitle={domainName || "alpacachino.com"} onClose={onClose}>
+      <div className="flex flex-wrap gap-2 border-b border-humo">
+        {[
+          { id: "ns" as const, label: "Nameservers y Migración" },
+          { id: "domains" as const, label: `Mis Dominios (${data?.domains?.length ?? 0})` },
+          { id: "config" as const, label: "Configuración" },
+        ].map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id)}
+            className={`px-4 py-2 text-xs font-semibold border-b-2 ${
+              tab === t.id ? "border-morado text-morado-texto" : "border-transparent text-tinta-suave"
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {isLoading && <p className="text-xs text-tinta-suave">Consultando Namecheap…</p>}
+      {data?.error && <p className="text-xs text-alerta">{data.error}</p>}
+
+      {tab === "ns" && (
+        <div className="space-y-4 text-xs">
+          <div className="rounded-xl border border-humo bg-nube/50 p-3 space-y-1">
+            <p className="font-bold text-tinta">Nameservers actuales ({domainName})</p>
+            <p className="font-mono text-[11px] text-tinta-suave">
+              {(data?.dns_info?.nameservers?.length ? data.dns_info.nameservers : data?.doh_nameservers ?? []).join(", ") || "—"}
+            </p>
+            {data?.dns_info && (
+              <p className="text-[11px] text-tinta-suave">
+                Modo actual: <b className="text-tinta">{data.dns_info.is_using_our_dns ? "Namecheap BasicDNS" : "Custom DNS"}</b>
+              </p>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-morado/30 bg-morado-tenue/20 p-4 space-y-3">
+            <p className="font-bold text-tinta">Automatización completa sin entrar a las páginas</p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" disabled={migrateMut.isPending} onClick={() => migrateMut.mutate()} className="btn btn-primario !py-2 !px-4 text-xs">
+                {migrateMut.isPending ? "Ejecutando…" : `⚡ 1 Clic: Pasar ${domainName} a Cloudflare + DNS Vercel`}
+              </button>
+              <button type="button" disabled={connectAppMut.isPending} onClick={() => connectAppMut.mutate()} className="btn btn-secundario !py-2 !px-4 text-xs">
+                {connectAppMut.isPending ? "Conectando…" : `🚀 1 Clic: Conectar ${domainName} en Vercel + CORS Render`}
+              </button>
+            </div>
+            <AutomationStepsBox steps={steps} />
+          </div>
+
+          <div className="rounded-xl border border-humo p-4 space-y-3">
+            <p className="font-bold text-tinta">Editor manual de Nameservers (vía API de Namecheap)</p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input className="campo !py-1.5 font-mono text-xs" placeholder="ns1.cloudflare.com" value={ns1} onChange={(e) => setNs1(e.target.value)} />
+              <input className="campo !py-1.5 font-mono text-xs" placeholder="ns2.cloudflare.com" value={ns2} onChange={(e) => setNs2(e.target.value)} />
+              <input className="campo !py-1.5 font-mono text-xs" placeholder="ns3 (opcional)" value={ns3} onChange={(e) => setNs3(e.target.value)} />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" disabled={updateNsMut.isPending || !data?.connected} onClick={() => updateNsMut.mutate("custom")} className="btn btn-primario !py-1.5 !px-3 text-xs">
+                💾 Guardar Nameservers en Namecheap
+              </button>
+              <button
+                type="button"
+                disabled={updateNsMut.isPending || !data?.connected}
+                onClick={() => {
+                  if (window.confirm(`¿Restaurar BasicDNS de Namecheap en ${domainName}?`)) updateNsMut.mutate("default");
+                }}
+                className="btn btn-secundario !py-1.5 !px-3 text-xs"
+              >
+                Restaurar BasicDNS
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === "domains" && (
+        <div className="overflow-x-auto rounded-xl border border-humo text-xs">
+          <table className="w-full">
+            <thead className="bg-nube/70 text-tinta-suave">
+              <tr>
+                <th className="p-2.5 text-left">Dominio</th>
+                <th className="p-2.5 text-left">Vence</th>
+                <th className="p-2.5 text-center">Auto-Renew</th>
+                <th className="p-2.5 text-center">DNS</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-humo">
+              {(data?.domains ?? []).map((d) => (
+                <tr key={d.name}>
+                  <td className="p-2.5 font-mono font-bold text-tinta">{d.name}</td>
+                  <td className="p-2.5 text-tinta-suave">{d.expires}</td>
+                  <td className="p-2.5 text-center">{d.auto_renew ? "✅" : "⚪"}</td>
+                  <td className="p-2.5 text-center">{d.is_our_dns ? "Namecheap" : "Custom"}</td>
+                </tr>
+              ))}
+              {(data?.domains?.length ?? 0) === 0 && (
+                <tr>
+                  <td colSpan={4} className="p-6 text-center text-tinta-suave">
+                    Conecta tu API Key de Namecheap para ver tus dominios.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {tab === "config" && (
+        <form
+          className="space-y-3 text-xs"
+          onSubmit={(e) => {
+            e.preventDefault();
+            saveMut.mutate();
+          }}
+        >
+          <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-1.5 text-amber-900">
+            <p className="font-bold">Requisito único de Namecheap (IP en lista blanca):</p>
+            <p>
+              Ve a{" "}
+              <a href="https://ap.www.namecheap.com/settings/tools/apiaccess/" target="_blank" rel="noopener noreferrer" className="font-semibold underline">
+                Namecheap → Profile → Tools → API Access ↗
+              </a>{" "}
+              y agrega esta IP saliente actual del servidor:
+            </p>
+            <div className="flex items-center gap-2">
+              <code className="rounded bg-white px-2 py-1 font-mono font-bold border border-amber-200">
+                {data?.outbound_ip || "Detectando…"}
+              </code>
+              {data?.outbound_ip && (
+                <button
+                  type="button"
+                  className="btn btn-secundario !py-1 !px-2.5 text-[11px]"
+                  onClick={() => {
+                    navigator.clipboard.writeText(data.outbound_ip);
+                    onNotify?.("ok", `IP ${data.outbound_ip} copiada.`);
+                  }}
+                >
+                  📋 Copiar IP
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="font-semibold text-tinta-suave">Usuario Namecheap (ApiUser)</label>
+              <input className="campo mt-1 text-sm" value={apiUser} onChange={(e) => setApiUser(e.target.value)} placeholder="tu_usuario" />
+            </div>
+            <div>
+              <label className="font-semibold text-tinta-suave">
+                Namecheap API Key {cfg?.api_token_masked ? `(actual: ${cfg.api_token_masked})` : ""}
+              </label>
+              <input type="password" className="campo mt-1 font-mono text-sm" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Deja vacío para conservar" />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="font-semibold text-tinta-suave">Dominio principal</label>
+              <input className="campo mt-1 font-mono text-sm" value={domainName} onChange={(e) => setDomainName(e.target.value)} placeholder="alpacachino.com" />
+            </div>
+            <div>
+              <label className="font-semibold text-tinta-suave">Client IP override (opcional)</label>
+              <input className="campo mt-1 font-mono text-sm" value={clientIp} onChange={(e) => setClientIp(e.target.value)} placeholder="Auto-detectada" />
+            </div>
+          </div>
+
+          <div>
+            <label className="font-semibold text-tinta-suave">Notas</label>
+            <textarea className="campo mt-1 text-xs min-h-[60px]" value={notes} onChange={(e) => setNotes(e.target.value)} />
+          </div>
+
+          <div className="flex flex-wrap justify-between gap-2 pt-2 border-t border-humo/60">
+            <button type="submit" disabled={saveMut.isPending} className="btn btn-primario !py-2 !px-4 text-xs">
+              💾 Guardar Namecheap
+            </button>
+            {cfg?.has_api_token && (
+              <button type="button" onClick={() => disconnectMut.mutate()} className="btn btn-peligro !py-2 !px-3 text-xs">
+                Desconectar
               </button>
             )}
           </div>
