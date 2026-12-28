@@ -19,6 +19,7 @@ import WhatsAppTab from "./admin/WhatsAppTab";
 import TelegramTab from "./admin/TelegramTab";
 import WhakoomPermutaTab from "./admin/WhakoomPermutaTab";
 import AntigravityTab from "./admin/AntigravityPanel";
+import GeminiTab from "./admin/GeminiPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -107,6 +108,7 @@ type Tab =
   | "telegram"
   | "permuta"
   | "antigravity"
+  | "gemini"
   | "correo"
   | "integraciones"
   | "monitoreo";
@@ -216,6 +218,7 @@ export default function Admin() {
     { id: "envios", label: "Envíos (BlueX / Starken / Express)" },
     { id: "permuta", label: "Permuta / Whakoom", badge: permutaBadge },
     { id: "antigravity", label: "Antigravity", badge: agBadge },
+    { id: "gemini", label: "Gemini IA" },
     { id: "moderacion", label: "Moderación" },
     { id: "usuarios", label: "Usuarios" },
     { id: "mensajes", label: "Mensajes", badge: inboxBadge },
@@ -317,6 +320,7 @@ export default function Admin() {
         {tab === "telegram" && <TelegramTab />}
         {tab === "permuta" && <WhakoomPermutaTab />}
         {tab === "antigravity" && <AntigravityTab />}
+        {tab === "gemini" && <GeminiTab />}
         {tab === "correo" && <CorreoTab initialSubTab={emailSubTab} />}
         {tab === "integraciones" && (
           <IntegracionesTab
@@ -328,6 +332,7 @@ export default function Admin() {
             onGoToTelegram={() => setTab("telegram")}
             onGoToPermuta={() => setTab("permuta")}
             onGoToAntigravity={() => setTab("antigravity")}
+            onGoToGemini={() => setTab("gemini")}
             onGoToMonitoreo={() => setTab("monitoreo")}
           />
         )}

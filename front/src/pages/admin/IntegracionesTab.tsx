@@ -20,6 +20,7 @@ import { WhakoomIntegrationCard } from "./WhakoomPermutaTab";
 import { GitHubIntegrationCard } from "./GitHubPanel";
 import { SupabaseIntegrationCard } from "./SupabasePanel";
 import { AntigravityIntegrationCard } from "./AntigravityPanel";
+import { GeminiIntegrationCard } from "./GeminiPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -228,6 +229,7 @@ export default function IntegracionesTab({
   onGoToTelegram,
   onGoToPermuta,
   onGoToAntigravity,
+  onGoToGemini,
   onGoToMonitoreo,
 }: {
   onGoToEmail?: (subTab?: "bandeja" | "campanas" | "cuentas") => void;
@@ -235,6 +237,7 @@ export default function IntegracionesTab({
   onGoToTelegram?: () => void;
   onGoToPermuta?: () => void;
   onGoToAntigravity?: () => void;
+  onGoToGemini?: () => void;
   onGoToMonitoreo?: () => void;
 } = {}) {
   const queryClient = useQueryClient();
@@ -508,6 +511,7 @@ export default function IntegracionesTab({
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <AntigravityIntegrationCard onOpenTab={onGoToAntigravity} />
+        <GeminiIntegrationCard onOpenTab={onGoToGemini} />
         {PLATFORMS.map((platform) => {
           const integration = integracionesMap.get(platform.id);
           const isConnected = integration?.is_connected ?? false;

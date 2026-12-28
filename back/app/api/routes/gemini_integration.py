@@ -1,0 +1,1140 @@
+"""Integración con Google Gemini API (uso, cuota restante y consola multi-cuenta).
+
+Permite conectar una o más API Keys de Google AI Studio (por ejemplo, cuentas
+personales o de la tienda) para enviar prompts directamente a Gemini sin gastar
+créditos de Antigravity, registrando en tiempo real tokens consumidos, costo USD
+estimado y cuota/presupuesto restante por día y mes.
+
+Seguridad:
+  - Todos los endpoints requieren `Depends(require_admin)`.
+  - La API Key real nunca se devuelve al frontend (solo enmascarada `****xxxx`).
+  - Las tablas tienen RLS habilitado en Supabase.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from decimal import Decimal
+from typing import Optional
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.api.deps import require_admin
+from app.db.session import get_db
+
+router = APIRouter(prefix="/admin/integrations/gemini", tags=["gemini"])
+
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+# Catálogo actual de modelos no deprecados (verificado contra gemini-api-guides).
+MODEL_CATALOG: list[dict] = [
+    {
+        "id": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen (Recomendado)",
+        "tier": "free_and_paid",
+        "speed": "Rápido",
+        "input_usd_per_1m": 1.50,
+        "output_usd_per_1m": 7.50,
+        "default_rpd_free": 250,
+        "note": "Equilibrado para redacción, análisis de catálogo y tareas diarias.",
+    },
+    {
+        "id": "gemini-3.5-flash-lite",
+        "label": "Gemini 3.5 Flash-Lite (Ultra rápido)",
+        "tier": "free_and_paid",
+        "speed": "Más rápido",
+        "input_usd_per_1m": 0.30,
+        "output_usd_per_1m": 2.50,
+        "default_rpd_free": 1000,
+        "note": "Muy económico y rápido para respuestas y descripciones masivas.",
+    },
+    {
+        "id": "gemini-3.1-flash-lite",
+        "label": "Gemini 3.1 Flash-Lite (Máximo ahorro)",
+        "tier": "free_and_paid",
+        "speed": "Más rápido",
+        "input_usd_per_1m": 0.25,
+        "output_usd_per_1m": 1.50,
+        "default_rpd_free": 1000,
+        "note": "El menor costo por token para alto volumen.",
+    },
+    {
+        "id": "gemini-3.8-flash",
+        "label": "Gemini 3.8 Flash (Agentes y código)",
+        "tier": "free_and_paid",
+        "speed": "Rápido",
+        "input_usd_per_1m": 0.75,
+        "output_usd_per_1m": 3.75,
+        "default_rpd_free": 250,
+        "note": "Excelente en razonamiento técnico y flujos largos.",
+    },
+    {
+        "id": "gemini-4-neon",
+        "label": "Gemini 4 Neon (Pro / Pago)",
+        "tier": "paid_only",
+        "speed": "Moderado",
+        "input_usd_per_1m": 3.00,
+        "output_usd_per_1m": 15.00,
+        "default_rpd_free": 0,
+        "note": "Razonamiento profundo (requiere API de pago).",
+    },
+    {
+        "id": "gemini-4-carbon",
+        "label": "Gemini 4 Carbon (Máxima profundidad)",
+        "tier": "paid_only",
+        "speed": "Profundo",
+        "input_usd_per_1m": 4.00,
+        "output_usd_per_1m": 20.00,
+        "default_rpd_free": 0,
+        "note": "Verificación profunda y análisis extenso (requiere API de pago).",
+    },
+]
+
+_MODEL_PRICE_MAP: dict[str, tuple[float, float]] = {
+    m["id"]: (float(m["input_usd_per_1m"]), float(m["output_usd_per_1m"]))
+    for m in MODEL_CATALOG
+}
+
+_LINKS = {
+    "api_keys": "https://aistudio.google.com/apikey",
+    "usage_dashboard": "https://aistudio.google.com/usage",
+    "pricing": "https://ai.google.dev/gemini-api/docs/pricing",
+}
+
+_DDL_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS gemini_api_profiles (
+        id serial PRIMARY KEY,
+        label text NOT NULL DEFAULT 'Cuenta Principal Gemini',
+        api_key text,
+        tier text NOT NULL DEFAULT 'free',
+        default_model text NOT NULL DEFAULT 'gemini-4-hydrogen',
+        system_instruction text,
+        daily_request_limit integer NOT NULL DEFAULT 250,
+        daily_token_limit integer NOT NULL DEFAULT 1000000,
+        monthly_budget_usd numeric(10,4) NOT NULL DEFAULT 5.0000,
+        external_used_usd numeric(10,4) NOT NULL DEFAULT 0.0000,
+        is_active boolean NOT NULL DEFAULT false,
+        is_connected boolean NOT NULL DEFAULT false,
+        last_test_ok boolean,
+        last_test_detail text,
+        available_models_json text,
+        updated_at timestamptz NOT NULL DEFAULT now()
+    )
+    """,
+    """
+    INSERT INTO gemini_api_profiles (
+        label, tier, default_model, daily_request_limit, daily_token_limit,
+        monthly_budget_usd, is_active, is_connected
+    )
+    SELECT 'Cuenta Principal Gemini', 'free', 'gemini-4-hydrogen', 250, 1000000, 5.0000, true, false
+    WHERE NOT EXISTS (SELECT 1 FROM gemini_api_profiles)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gemini_usage_logs (
+        id serial PRIMARY KEY,
+        profile_id integer NOT NULL DEFAULT 1,
+        model text NOT NULL,
+        title text,
+        prompt_preview text,
+        response_text text,
+        prompt_tokens integer NOT NULL DEFAULT 0,
+        output_tokens integer NOT NULL DEFAULT 0,
+        thought_tokens integer NOT NULL DEFAULT 0,
+        total_tokens integer NOT NULL DEFAULT 0,
+        estimated_cost_usd numeric(12,6) NOT NULL DEFAULT 0,
+        latency_ms integer NOT NULL DEFAULT 0,
+        status text NOT NULL DEFAULT 'ok',
+        error_message text,
+        created_at timestamptz NOT NULL DEFAULT now()
+    )
+    """,
+    "ALTER TABLE gemini_api_profiles ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE gemini_usage_logs ENABLE ROW LEVEL SECURITY",
+]
+
+_ddl_done = False
+
+
+def ensure_gemini_tables(db: Session) -> None:
+    global _ddl_done
+    if _ddl_done:
+        return
+    for stmt in _DDL_STATEMENTS:
+        db.execute(text(stmt))
+    db.commit()
+    _ddl_done = True
+
+
+def _mask_key(key: str | None) -> str | None:
+    if not key:
+        return None
+    s = key.strip()
+    if not s:
+        return None
+    if len(s) <= 4:
+        return "****"
+    return f"****{s[-4:]}"
+
+
+def _safe_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        v = json.loads(raw)
+        if isinstance(v, list):
+            return [str(x) for x in v if x]
+        return []
+    except Exception:
+        return []
+
+
+def _to_float(val: object, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, Decimal):
+        return float(val)
+    try:
+        return float(str(val))
+    except Exception:
+        return default
+
+
+def _estimate_cost_usd(
+    model: str,
+    prompt_tokens: int,
+    output_tokens: int,
+    thought_tokens: int,
+    tier: str,
+) -> float:
+    if tier == "free":
+        return 0.0
+    in_price, out_price = _MODEL_PRICE_MAP.get(model, (1.50, 7.50))
+    cost = (prompt_tokens / 1_000_000.0) * in_price + (
+        (output_tokens + thought_tokens) / 1_000_000.0
+    ) * out_price
+    return round(cost, 6)
+
+
+def _estimate_paid_equivalent_usd(
+    model: str,
+    prompt_tokens: int,
+    output_tokens: int,
+    thought_tokens: int,
+) -> float:
+    in_price, out_price = _MODEL_PRICE_MAP.get(model, (1.50, 7.50))
+    cost = (prompt_tokens / 1_000_000.0) * in_price + (
+        (output_tokens + thought_tokens) / 1_000_000.0
+    ) * out_price
+    return round(cost, 6)
+
+
+def _build_store_context(db: Session) -> str:
+    parts: list[str] = [
+        "Contexto en vivo de Alpacachino Store (tienda chilena de mangas, cómics y coleccionables):"
+    ]
+    try:
+        total_active = db.execute(
+            text("SELECT count(*) FROM products WHERE is_active = true")
+        ).scalar() or 0
+        parts.append(f"- Productos activos en web: {int(total_active)}")
+    except Exception:
+        pass
+
+    try:
+        low_stock = db.execute(
+            text(
+                "SELECT count(*) FROM inventory i "
+                "JOIN products p ON p.id = i.product_id "
+                "WHERE p.is_active = true AND (i.quantity - i.reserved) <= 1"
+            )
+        ).scalar() or 0
+        parts.append(f"- Productos con stock bajo (<=1): {int(low_stock)}")
+    except Exception:
+        pass
+
+    try:
+        rows = db.execute(
+            text(
+                "SELECT title, price, sku FROM products "
+                "WHERE is_active = true ORDER BY created_at DESC LIMIT 10"
+            )
+        ).fetchall()
+        if rows:
+            sample = "; ".join(
+                f"{r[0]} (${int(_to_float(r[1])):,} CLP, {r[2]})".replace(",", ".")
+                for r in rows
+            )
+            parts.append(f"- Últimos productos publicados: {sample}")
+    except Exception:
+        pass
+
+    try:
+        orders_count = db.execute(
+            text("SELECT count(*) FROM orders WHERE created_at >= now() - interval '30 days'")
+        ).scalar() or 0
+        parts.append(f"- Pedidos últimos 30 días: {int(orders_count)}")
+    except Exception:
+        pass
+
+    try:
+        permuta_count = db.execute(
+            text("SELECT count(*) FROM permuta_wishlist_items")
+        ).scalar() or 0
+        parts.append(f"- Artículos en lista de Permuta/Whakoom: {int(permuta_count)}")
+    except Exception:
+        pass
+
+    return "\n".join(parts)
+
+
+def _fetch_profile_row(db: Session, profile_id: int | None = None):
+    if profile_id is not None:
+        return db.execute(
+            text(
+                "SELECT id, label, api_key, tier, default_model, system_instruction, "
+                "daily_request_limit, daily_token_limit, monthly_budget_usd, external_used_usd, "
+                "is_active, is_connected, last_test_ok, last_test_detail, available_models_json, updated_at "
+                "FROM gemini_api_profiles WHERE id = :pid"
+            ),
+            {"pid": profile_id},
+        ).fetchone()
+    row = db.execute(
+        text(
+            "SELECT id, label, api_key, tier, default_model, system_instruction, "
+            "daily_request_limit, daily_token_limit, monthly_budget_usd, external_used_usd, "
+            "is_active, is_connected, last_test_ok, last_test_detail, available_models_json, updated_at "
+            "FROM gemini_api_profiles WHERE is_active = true ORDER BY id ASC LIMIT 1"
+        )
+    ).fetchone()
+    if row is None:
+        row = db.execute(
+            text(
+                "SELECT id, label, api_key, tier, default_model, system_instruction, "
+                "daily_request_limit, daily_token_limit, monthly_budget_usd, external_used_usd, "
+                "is_active, is_connected, last_test_ok, last_test_detail, available_models_json, updated_at "
+                "FROM gemini_api_profiles ORDER BY id ASC LIMIT 1"
+            )
+        ).fetchone()
+    return row
+
+
+def _serialize_profile(row, today_requests: int = 0) -> dict:
+    daily_limit = int(row[6] or 0)
+    return {
+        "id": int(row[0]),
+        "label": row[1],
+        "has_api_key": bool(row[2] and str(row[2]).strip()),
+        "api_key_masked": _mask_key(row[2]),
+        "tier": row[3] or "free",
+        "default_model": row[4] or "gemini-4-hydrogen",
+        "system_instruction": row[5] or "",
+        "daily_request_limit": daily_limit,
+        "daily_token_limit": int(row[7] or 0),
+        "monthly_budget_usd": round(_to_float(row[8], 5.0), 4),
+        "external_used_usd": round(_to_float(row[9], 0.0), 4),
+        "is_active": bool(row[10]),
+        "is_connected": bool(row[11]),
+        "last_test_ok": row[12],
+        "last_test_detail": row[13],
+        "available_models": _safe_list(row[14]),
+        "updated_at": row[15].isoformat() if row[15] else None,
+        "today_requests": today_requests,
+        "remaining_requests_today": max(0, daily_limit - today_requests),
+    }
+
+
+def _compute_usage_summary(db: Session, profile_row) -> dict:
+    pid = int(profile_row[0])
+    tier = profile_row[3] or "free"
+    daily_request_limit = int(profile_row[6] or 0)
+    daily_token_limit = int(profile_row[7] or 0)
+    monthly_budget_usd = _to_float(profile_row[8], 5.0)
+    external_used_usd = _to_float(profile_row[9], 0.0)
+
+    today = db.execute(
+        text(
+            "SELECT "
+            "  count(*) AS total_reqs, "
+            "  count(*) FILTER (WHERE status = 'ok') AS ok_reqs, "
+            "  count(*) FILTER (WHERE status = 'rate_limited') AS rl_reqs, "
+            "  COALESCE(sum(prompt_tokens), 0) AS p_tok, "
+            "  COALESCE(sum(output_tokens), 0) AS o_tok, "
+            "  COALESCE(sum(thought_tokens), 0) AS th_tok, "
+            "  COALESCE(sum(total_tokens), 0) AS t_tok, "
+            "  COALESCE(sum(estimated_cost_usd), 0) AS cost "
+            "FROM gemini_usage_logs "
+            "WHERE profile_id = :pid "
+            "  AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+        ),
+        {"pid": pid},
+    ).fetchone()
+
+    month = db.execute(
+        text(
+            "SELECT "
+            "  count(*) AS total_reqs, "
+            "  COALESCE(sum(total_tokens), 0) AS t_tok, "
+            "  COALESCE(sum(estimated_cost_usd), 0) AS cost "
+            "FROM gemini_usage_logs "
+            "WHERE profile_id = :pid "
+            "  AND created_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+        ),
+        {"pid": pid},
+    ).fetchone()
+
+    today_requests = int(today[0] or 0) if today else 0
+    today_ok = int(today[1] or 0) if today else 0
+    today_rl = int(today[2] or 0) if today else 0
+    today_prompt_tokens = int(today[3] or 0) if today else 0
+    today_output_tokens = int(today[4] or 0) if today else 0
+    today_thought_tokens = int(today[5] or 0) if today else 0
+    today_total_tokens = int(today[6] or 0) if today else 0
+    today_cost_usd = round(_to_float(today[7], 0.0) if today else 0.0, 6)
+
+    month_requests = int(month[0] or 0) if month else 0
+    month_total_tokens = int(month[1] or 0) if month else 0
+    month_cost_usd = round(_to_float(month[2], 0.0) if month else 0.0, 6)
+
+    remaining_requests_today = max(0, daily_request_limit - today_requests)
+    pct_requests_used = (
+        min(100.0, round((today_requests / daily_request_limit) * 100.0, 1))
+        if daily_request_limit > 0
+        else 0.0
+    )
+
+    remaining_tokens_today = max(0, daily_token_limit - today_total_tokens)
+    pct_tokens_used = (
+        min(100.0, round((today_total_tokens / daily_token_limit) * 100.0, 1))
+        if daily_token_limit > 0
+        else 0.0
+    )
+
+    total_month_usd = round(month_cost_usd + external_used_usd, 6)
+    remaining_budget_usd = max(0.0, round(monthly_budget_usd - total_month_usd, 6))
+    pct_budget_used = (
+        min(100.0, round((total_month_usd / monthly_budget_usd) * 100.0, 1))
+        if monthly_budget_usd > 0
+        else 0.0
+    )
+
+    if tier == "free":
+        remaining_pct_primary = round(max(0.0, 100.0 - max(pct_requests_used, pct_tokens_used)), 1)
+    else:
+        remaining_pct_primary = round(max(0.0, 100.0 - pct_budget_used), 1)
+
+    return {
+        "profile_id": pid,
+        "tier": tier,
+        "today_requests": today_requests,
+        "today_ok_requests": today_ok,
+        "today_rate_limited": today_rl,
+        "today_prompt_tokens": today_prompt_tokens,
+        "today_output_tokens": today_output_tokens,
+        "today_thought_tokens": today_thought_tokens,
+        "today_total_tokens": today_total_tokens,
+        "today_cost_usd": today_cost_usd,
+        "month_requests": month_requests,
+        "month_total_tokens": month_total_tokens,
+        "month_cost_usd": month_cost_usd,
+        "external_used_usd": round(external_used_usd, 4),
+        "total_month_usd": total_month_usd,
+        "daily_request_limit": daily_request_limit,
+        "remaining_requests_today": remaining_requests_today,
+        "pct_requests_used": pct_requests_used,
+        "daily_token_limit": daily_token_limit,
+        "remaining_tokens_today": remaining_tokens_today,
+        "pct_tokens_used": pct_tokens_used,
+        "monthly_budget_usd": round(monthly_budget_usd, 4),
+        "remaining_budget_usd": remaining_budget_usd,
+        "pct_budget_used": pct_budget_used,
+        "remaining_pct_primary": remaining_pct_primary,
+    }
+
+
+def _compute_global_usage(db: Session) -> dict:
+    today = db.execute(
+        text(
+            "SELECT count(*), COALESCE(sum(total_tokens), 0), COALESCE(sum(estimated_cost_usd), 0) "
+            "FROM gemini_usage_logs "
+            "WHERE created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+        )
+    ).fetchone()
+    month = db.execute(
+        text(
+            "SELECT count(*), COALESCE(sum(total_tokens), 0), COALESCE(sum(estimated_cost_usd), 0) "
+            "FROM gemini_usage_logs "
+            "WHERE created_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+        )
+    ).fetchone()
+    return {
+        "today_requests": int(today[0] or 0) if today else 0,
+        "today_total_tokens": int(today[1] or 0) if today else 0,
+        "today_cost_usd": round(_to_float(today[2], 0.0) if today else 0.0, 6),
+        "month_requests": int(month[0] or 0) if month else 0,
+        "month_total_tokens": int(month[1] or 0) if month else 0,
+        "month_cost_usd": round(_to_float(month[2], 0.0) if month else 0.0, 6),
+    }
+
+
+def _fetch_recent_logs(db: Session, limit: int = 30) -> list[dict]:
+    rows = db.execute(
+        text(
+            "SELECT l.id, l.profile_id, p.label, l.model, l.title, l.prompt_preview, "
+            "l.response_text, l.prompt_tokens, l.output_tokens, l.thought_tokens, "
+            "l.total_tokens, l.estimated_cost_usd, l.latency_ms, l.status, l.error_message, l.created_at "
+            "FROM gemini_usage_logs l "
+            "LEFT JOIN gemini_api_profiles p ON p.id = l.profile_id "
+            "ORDER BY l.id DESC LIMIT :lim"
+        ),
+        {"lim": limit},
+    ).fetchall()
+    return [
+        {
+            "id": int(r[0]),
+            "profile_id": int(r[1]),
+            "profile_label": r[2] or f"Perfil #{r[1]}",
+            "model": r[3],
+            "title": r[4],
+            "prompt_preview": r[5] or "",
+            "response_text": r[6] or "",
+            "prompt_tokens": int(r[7] or 0),
+            "output_tokens": int(r[8] or 0),
+            "thought_tokens": int(r[9] or 0),
+            "total_tokens": int(r[10] or 0),
+            "estimated_cost_usd": round(_to_float(r[11], 0.0), 6),
+            "latency_ms": int(r[12] or 0),
+            "status": r[13] or "ok",
+            "error_message": r[14],
+            "created_at": r[15].isoformat() if r[15] else None,
+        }
+        for r in rows
+    ]
+
+
+def _extract_google_error(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+        err = data.get("error") if isinstance(data, dict) else None
+        if isinstance(err, dict):
+            msg = err.get("message")
+            if msg:
+                return str(msg)[:400]
+    except Exception:
+        pass
+    return (resp.text or f"HTTP {resp.status_code}")[:400]
+
+
+# ── Schemas ──────────────────────────────────────────────────────────────────
+
+class GeminiProfileCreateBody(BaseModel):
+    label: str = Field(..., min_length=1, max_length=100)
+    api_key: Optional[str] = Field(default=None, max_length=300)
+    tier: str = Field(default="free", pattern="^(free|paid)$")
+    default_model: str = Field(default="gemini-4-hydrogen", min_length=2, max_length=100)
+    system_instruction: Optional[str] = Field(default=None, max_length=4000)
+    daily_request_limit: int = Field(default=250, ge=1, le=1_000_000)
+    daily_token_limit: int = Field(default=1_000_000, ge=1000, le=1_000_000_000)
+    monthly_budget_usd: float = Field(default=5.0, ge=0.0, le=100_000.0)
+    external_used_usd: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    activate: bool = True
+
+
+class GeminiProfileUpdateBody(BaseModel):
+    label: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    api_key: Optional[str] = Field(default=None, max_length=300)
+    tier: Optional[str] = Field(default=None, pattern="^(free|paid)$")
+    default_model: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    system_instruction: Optional[str] = Field(default=None, max_length=4000)
+    daily_request_limit: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    daily_token_limit: Optional[int] = Field(default=None, ge=1000, le=1_000_000_000)
+    monthly_budget_usd: Optional[float] = Field(default=None, ge=0.0, le=100_000.0)
+    external_used_usd: Optional[float] = Field(default=None, ge=0.0, le=100_000.0)
+
+
+class GeminiHistoryTurn(BaseModel):
+    role: str = Field(..., pattern="^(user|model)$")
+    text: str = Field(..., min_length=1, max_length=16000)
+
+
+class GeminiPromptBody(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=16000)
+    model: Optional[str] = Field(default=None, max_length=100)
+    title: Optional[str] = Field(default=None, max_length=140)
+    system_instruction: Optional[str] = Field(default=None, max_length=4000)
+    include_store_context: bool = True
+    history: list[GeminiHistoryTurn] = Field(default_factory=list)
+    temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
+    max_output_tokens: Optional[int] = Field(default=2048, ge=64, le=8192)
+    profile_id: Optional[int] = None
+
+
+# ── Endpoints ────────────────────────────────────────────────────────────────
+
+@router.get("/status")
+def gemini_status(db: Session = Depends(get_db), _=Depends(require_admin)):
+    ensure_gemini_tables(db)
+    active_row = _fetch_profile_row(db)
+    if active_row is None:
+        raise HTTPException(status_code=500, detail="No se pudo inicializar el perfil de Gemini.")
+
+    # Conteo de solicitudes hoy por perfil
+    counts_rows = db.execute(
+        text(
+            "SELECT profile_id, count(*) FROM gemini_usage_logs "
+            "WHERE created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' "
+            "GROUP BY profile_id"
+        )
+    ).fetchall()
+    today_map = {int(r[0]): int(r[1]) for r in counts_rows}
+
+    all_rows = db.execute(
+        text(
+            "SELECT id, label, api_key, tier, default_model, system_instruction, "
+            "daily_request_limit, daily_token_limit, monthly_budget_usd, external_used_usd, "
+            "is_active, is_connected, last_test_ok, last_test_detail, available_models_json, updated_at "
+            "FROM gemini_api_profiles ORDER BY id ASC"
+        )
+    ).fetchall()
+
+    profiles = [_serialize_profile(r, today_map.get(int(r[0]), 0)) for r in all_rows]
+    active_profile = _serialize_profile(active_row, today_map.get(int(active_row[0]), 0))
+    usage = _compute_usage_summary(db, active_row)
+    global_usage = _compute_global_usage(db)
+    recent_logs = _fetch_recent_logs(db, limit=30)
+
+    return {
+        "active_profile": active_profile,
+        "profiles": profiles,
+        "usage": usage,
+        "global_usage": global_usage,
+        "model_catalog": MODEL_CATALOG,
+        "recent_logs": recent_logs,
+        "links": _LINKS,
+    }
+
+
+@router.post("/profiles")
+def create_gemini_profile(
+    body: GeminiProfileCreateBody,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_gemini_tables(db)
+    clean_key = body.api_key.strip() if body.api_key and body.api_key.strip() else None
+    is_connected = bool(clean_key)
+
+    if body.activate:
+        db.execute(text("UPDATE gemini_api_profiles SET is_active = false"))
+
+    new_id = db.execute(
+        text(
+            "INSERT INTO gemini_api_profiles ("
+            "  label, api_key, tier, default_model, system_instruction, "
+            "  daily_request_limit, daily_token_limit, monthly_budget_usd, external_used_usd, "
+            "  is_active, is_connected, updated_at"
+            ") VALUES ("
+            "  :label, :api_key, :tier, :default_model, :system_instruction, "
+            "  :daily_request_limit, :daily_token_limit, :monthly_budget_usd, :external_used_usd, "
+            "  :is_active, :is_connected, now()"
+            ") RETURNING id"
+        ),
+        {
+            "label": body.label.strip(),
+            "api_key": clean_key,
+            "tier": body.tier,
+            "default_model": body.default_model.strip(),
+            "system_instruction": body.system_instruction.strip() if body.system_instruction else None,
+            "daily_request_limit": body.daily_request_limit,
+            "daily_token_limit": body.daily_token_limit,
+            "monthly_budget_usd": body.monthly_budget_usd,
+            "external_used_usd": body.external_used_usd,
+            "is_active": bool(body.activate),
+            "is_connected": is_connected,
+        },
+    ).scalar()
+    db.commit()
+
+    row = _fetch_profile_row(db, int(new_id))
+    return {"ok": True, "profile": _serialize_profile(row, 0)}
+
+
+def _apply_profile_update(db: Session, row, body: GeminiProfileUpdateBody) -> dict:
+    pid = int(row[0])
+    new_label = body.label.strip() if body.label is not None else row[1]
+    new_key = row[2]
+    new_connected = bool(row[11])
+    if body.api_key is not None and body.api_key.strip():
+        new_key = body.api_key.strip()
+        new_connected = True
+
+    new_tier = body.tier if body.tier is not None else (row[3] or "free")
+    new_model = (
+        body.default_model.strip()
+        if body.default_model is not None and body.default_model.strip()
+        else (row[4] or "gemini-4-hydrogen")
+    )
+    new_sys = (
+        body.system_instruction.strip()
+        if body.system_instruction is not None
+        else (row[5] or "")
+    )
+    new_rpd = body.daily_request_limit if body.daily_request_limit is not None else int(row[6] or 250)
+    new_tpd = body.daily_token_limit if body.daily_token_limit is not None else int(row[7] or 1_000_000)
+    new_budget = (
+        body.monthly_budget_usd
+        if body.monthly_budget_usd is not None
+        else _to_float(row[8], 5.0)
+    )
+    new_ext = (
+        body.external_used_usd
+        if body.external_used_usd is not None
+        else _to_float(row[9], 0.0)
+    )
+
+    db.execute(
+        text(
+            "UPDATE gemini_api_profiles SET "
+            "  label = :label, api_key = :api_key, tier = :tier, default_model = :default_model, "
+            "  system_instruction = :sys_inst, daily_request_limit = :rpd, daily_token_limit = :tpd, "
+            "  monthly_budget_usd = :budget, external_used_usd = :ext_usd, "
+            "  is_connected = :is_connected, updated_at = now() "
+            "WHERE id = :pid"
+        ),
+        {
+            "label": new_label,
+            "api_key": new_key,
+            "tier": new_tier,
+            "default_model": new_model,
+            "sys_inst": new_sys or None,
+            "rpd": new_rpd,
+            "tpd": new_tpd,
+            "budget": new_budget,
+            "ext_usd": new_ext,
+            "is_connected": new_connected,
+            "pid": pid,
+        },
+    )
+    db.commit()
+    updated = _fetch_profile_row(db, pid)
+    return _serialize_profile(updated, 0)
+
+
+@router.put("/config")
+def update_active_gemini_config(
+    body: GeminiProfileUpdateBody,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_gemini_tables(db)
+    row = _fetch_profile_row(db)
+    if row is None:
+        raise HTTPException(status_code=404, detail="No existe perfil de Gemini.")
+    profile = _apply_profile_update(db, row, body)
+    return {"ok": True, "profile": profile}
+
+
+@router.put("/profiles/{profile_id}")
+def update_gemini_profile(
+    profile_id: int,
+    body: GeminiProfileUpdateBody,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_gemini_tables(db)
+    row = _fetch_profile_row(db, profile_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Perfil de Gemini no encontrado.")
+    profile = _apply_profile_update(db, row, body)
+    return {"ok": True, "profile": profile}
+
+
+@router.post("/profiles/{profile_id}/activate")
+def activate_gemini_profile(
+    profile_id: int,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_gemini_tables(db)
+    row = _fetch_profile_row(db, profile_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Perfil de Gemini no encontrado.")
+    db.execute(
+        text("UPDATE gemini_api_profiles SET is_active = (id = :pid), updated_at = now()"),
+        {"pid": profile_id},
+    )
+    db.commit()
+    updated = _fetch_profile_row(db, profile_id)
+    return {"ok": True, "active_profile": _serialize_profile(updated, 0)}
+
+
+@router.delete("/profiles/{profile_id}")
+def delete_gemini_profile(
+    profile_id: int,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_gemini_tables(db)
+    total = int(db.execute(text("SELECT count(*) FROM gemini_api_profiles")).scalar() or 0)
+    row = _fetch_profile_row(db, profile_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Perfil de Gemini no encontrado.")
+
+    if total <= 1:
+        db.execute(
+            text(
+                "UPDATE gemini_api_profiles SET "
+                "  api_key = NULL, is_connected = false, last_test_ok = NULL, "
+                "  last_test_detail = 'Desconectado', available_models_json = NULL, "
+                "  updated_at = now() "
+                "WHERE id = :pid"
+            ),
+            {"pid": profile_id},
+        )
+        db.commit()
+        return {"ok": True, "mode": "disconnected"}
+
+    was_active = bool(row[10])
+    db.execute(text("DELETE FROM gemini_api_profiles WHERE id = :pid"), {"pid": profile_id})
+    if was_active:
+        first_id = db.execute(
+            text("SELECT id FROM gemini_api_profiles ORDER BY id ASC LIMIT 1")
+        ).scalar()
+        if first_id is not None:
+            db.execute(
+                text("UPDATE gemini_api_profiles SET is_active = (id = :fid)"),
+                {"fid": int(first_id)},
+            )
+    db.commit()
+    return {"ok": True, "mode": "deleted"}
+
+
+@router.post("/test")
+def test_gemini_connection(
+    profile_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_gemini_tables(db)
+    row = _fetch_profile_row(db, profile_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Perfil de Gemini no encontrado.")
+    pid = int(row[0])
+    api_key = (row[2] or "").strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Primero guarda una API Key de Google AI Studio.")
+
+    url = f"{GEMINI_API_BASE}/models?pageSize=100"
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.get(url, headers={"x-goog-api-key": api_key})
+    except Exception as exc:
+        detail = f"Error de red al conectar con Gemini API: {exc}"[:300]
+        db.execute(
+            text(
+                "UPDATE gemini_api_profiles SET last_test_ok = false, last_test_detail = :d, updated_at = now() WHERE id = :pid"
+            ),
+            {"d": detail, "pid": pid},
+        )
+        db.commit()
+        return {"ok": False, "detail": detail, "models_count": 0, "models": []}
+
+    if resp.status_code != 200:
+        err_msg = _extract_google_error(resp)
+        if resp.status_code in (400, 401, 403):
+            detail = f"API Key inválida o sin permisos ({resp.status_code}): {err_msg}"
+        elif resp.status_code == 429:
+            detail = f"Cuota alcanzada temporalmente (429): {err_msg}"
+        else:
+            detail = f"Error HTTP {resp.status_code}: {err_msg}"
+        db.execute(
+            text(
+                "UPDATE gemini_api_profiles SET last_test_ok = false, last_test_detail = :d, updated_at = now() WHERE id = :pid"
+            ),
+            {"d": detail[:300], "pid": pid},
+        )
+        db.commit()
+        return {"ok": False, "detail": detail, "models_count": 0, "models": []}
+
+    payload = resp.json()
+    raw_models = payload.get("models", []) if isinstance(payload, dict) else []
+    usable: list[str] = []
+    for m in raw_models:
+        if not isinstance(m, dict):
+            continue
+        methods = m.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        name = str(m.get("name") or "")
+        model_id = name.replace("models/", "").strip()
+        if not model_id or not model_id.startswith("gemini-"):
+            continue
+        # Excluir generaciones antiguas deprecadas del selector principal
+        if model_id.startswith(("gemini-1.0", "gemini-1.5", "gemini-2.0", "gemini-2.5")):
+            continue
+        usable.append(model_id)
+
+    # Ordenar poniendo primero Gemini 4 y Gemini 3.x
+    def _sort_key(mid: str) -> tuple[int, str]:
+        if mid.startswith("gemini-4-"):
+            return (0, mid)
+        if mid.startswith("gemini-3."):
+            return (1, mid)
+        return (2, mid)
+
+    usable = sorted(set(usable), key=_sort_key)
+    detail = f"Conexión OK · {len(usable)} modelos disponibles"
+    db.execute(
+        text(
+            "UPDATE gemini_api_profiles SET "
+            "  is_connected = true, last_test_ok = true, last_test_detail = :d, "
+            "  available_models_json = :mjson, updated_at = now() "
+            "WHERE id = :pid"
+        ),
+        {"d": detail, "mjson": json.dumps(usable[:60]), "pid": pid},
+    )
+    db.commit()
+    return {"ok": True, "detail": detail, "models_count": len(usable), "models": usable[:60]}
+
+
+@router.post("/prompt")
+def send_gemini_prompt(
+    body: GeminiPromptBody,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_gemini_tables(db)
+    row = _fetch_profile_row(db, body.profile_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Perfil de Gemini no encontrado.")
+
+    pid = int(row[0])
+    api_key = (row[2] or "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="No hay API Key configurada en la cuenta activa. Agrégala en 'API Keys y Cuotas'.",
+        )
+
+    tier = row[3] or "free"
+    model = (body.model or row[4] or "gemini-4-hydrogen").strip()
+    if model.startswith("models/"):
+        model = model[len("models/"):]
+
+    # Construir instrucciones de sistema combinadas
+    sys_parts: list[str] = []
+    profile_sys = (row[5] or "").strip()
+    if profile_sys:
+        sys_parts.append(profile_sys)
+    if body.system_instruction and body.system_instruction.strip():
+        sys_parts.append(body.system_instruction.strip())
+    if body.include_store_context:
+        sys_parts.append(_build_store_context(db))
+    if not sys_parts:
+        sys_parts.append(
+            "Eres el asistente de IA de Alpacachino Store. Responde en español de forma clara, útil y concisa."
+        )
+
+    # Construir conversación multi-turno (máximo últimos 10 turnos)
+    contents: list[dict] = []
+    for turn in body.history[-10:]:
+        contents.append({"role": turn.role, "parts": [{"text": turn.text}]})
+    contents.append({"role": "user", "parts": [{"text": body.prompt}]})
+
+    req_body: dict = {
+        "contents": contents,
+        "systemInstruction": {"parts": [{"text": "\n\n".join(sys_parts)}]},
+        "generationConfig": {
+            "temperature": body.temperature if body.temperature is not None else 0.7,
+            "maxOutputTokens": body.max_output_tokens if body.max_output_tokens is not None else 2048,
+        },
+    }
+
+    prompt_preview = body.prompt.strip().replace("\n", " ")[:240]
+    title = (body.title.strip() if body.title else prompt_preview[:80]) or "Consulta Gemini"
+    url = f"{GEMINI_API_BASE}/models/{model}:generateContent"
+
+    t0 = time.perf_counter()
+    try:
+        with httpx.Client(timeout=90.0) as client:
+            resp = client.post(
+                url,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=req_body,
+            )
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        err_str = f"Error de conexión con Gemini: {exc}"[:400]
+        db.execute(
+            text(
+                "INSERT INTO gemini_usage_logs ("
+                "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
+                ") VALUES (:pid, :model, :title, :preview, :lat, 'error', :err)"
+            ),
+            {
+                "pid": pid,
+                "model": model,
+                "title": title,
+                "preview": prompt_preview,
+                "lat": latency_ms,
+                "err": err_str,
+            },
+        )
+        db.commit()
+        raise HTTPException(status_code=502, detail=err_str)
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+
+    if resp.status_code == 429:
+        err_msg = _extract_google_error(resp)
+        db.execute(
+            text(
+                "INSERT INTO gemini_usage_logs ("
+                "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
+                ") VALUES (:pid, :model, :title, :preview, :lat, 'rate_limited', :err)"
+            ),
+            {
+                "pid": pid,
+                "model": model,
+                "title": title,
+                "preview": prompt_preview,
+                "lat": latency_ms,
+                "err": err_msg,
+            },
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Límite de cuota de Gemini alcanzado (429). Prueba cambiar a "
+                "Gemini 3.5 Flash-Lite o cambiar a otra cuenta/API key."
+            ),
+        )
+
+    if resp.status_code != 200:
+        err_msg = _extract_google_error(resp)
+        db.execute(
+            text(
+                "INSERT INTO gemini_usage_logs ("
+                "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
+                ") VALUES (:pid, :model, :title, :preview, :lat, 'error', :err)"
+            ),
+            {
+                "pid": pid,
+                "model": model,
+                "title": title,
+                "preview": prompt_preview,
+                "lat": latency_ms,
+                "err": err_msg,
+            },
+        )
+        db.commit()
+        raise HTTPException(status_code=502, detail=f"Gemini respondió HTTP {resp.status_code}: {err_msg}")
+
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    text_chunks: list[str] = []
+    if candidates and isinstance(candidates[0], dict):
+        content = candidates[0].get("content") or {}
+        parts = content.get("parts") or []
+        for p in parts:
+            if not isinstance(p, dict):
+                continue
+            if p.get("thought") is True:
+                continue
+            if p.get("text"):
+                text_chunks.append(str(p["text"]))
+    response_text = "\n".join(text_chunks).strip()
+    if not response_text:
+        finish_reason = candidates[0].get("finishReason") if candidates else "UNKNOWN"
+        response_text = f"(Gemini no devolvió texto visible · motivo: {finish_reason})"
+
+    meta = data.get("usageMetadata") or {}
+    prompt_tokens = int(meta.get("promptTokenCount") or 0)
+    output_tokens = int(meta.get("candidatesTokenCount") or 0)
+    thought_tokens = int(meta.get("thoughtsTokenCount") or 0)
+    total_tokens = int(meta.get("totalTokenCount") or (prompt_tokens + output_tokens + thought_tokens))
+    estimated_cost_usd = _estimate_cost_usd(model, prompt_tokens, output_tokens, thought_tokens, tier)
+    paid_equiv_usd = _estimate_paid_equivalent_usd(model, prompt_tokens, output_tokens, thought_tokens)
+
+    log_id = db.execute(
+        text(
+            "INSERT INTO gemini_usage_logs ("
+            "  profile_id, model, title, prompt_preview, response_text, "
+            "  prompt_tokens, output_tokens, thought_tokens, total_tokens, "
+            "  estimated_cost_usd, latency_ms, status"
+            ") VALUES ("
+            "  :pid, :model, :title, :preview, :resp, "
+            "  :p_tok, :o_tok, :th_tok, :t_tok, "
+            "  :cost, :lat, 'ok'"
+            ") RETURNING id"
+        ),
+        {
+            "pid": pid,
+            "model": model,
+            "title": title,
+            "preview": prompt_preview,
+            "resp": response_text,
+            "p_tok": prompt_tokens,
+            "o_tok": output_tokens,
+            "th_tok": thought_tokens,
+            "t_tok": total_tokens,
+            "cost": estimated_cost_usd,
+            "lat": latency_ms,
+        },
+    ).scalar()
+    db.commit()
+
+    return {
+        "ok": True,
+        "log_id": int(log_id),
+        "profile_id": pid,
+        "model": model,
+        "response_text": response_text,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
+            "thought_tokens": thought_tokens,
+            "total_tokens": total_tokens,
+            "estimated_cost_usd": estimated_cost_usd,
+            "paid_equivalent_usd": paid_equiv_usd,
+            "latency_ms": latency_ms,
+        },
+        "remaining": _compute_usage_summary(db, row),
+    }
+
+
+@router.delete("/logs/{log_id}")
+def delete_gemini_log(
+    log_id: int,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_gemini_tables(db)
+    res = db.execute(text("DELETE FROM gemini_usage_logs WHERE id = :lid"), {"lid": log_id})
+    db.commit()
+    if res.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Registro no encontrado.")
+    return {"ok": True}
+
+
+@router.post("/logs/clear")
+def clear_gemini_logs(
+    profile_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_gemini_tables(db)
+    if profile_id is not None:
+        db.execute(text("DELETE FROM gemini_usage_logs WHERE profile_id = :pid"), {"pid": profile_id})
+    else:
+        db.execute(text("DELETE FROM gemini_usage_logs"))
+    db.commit()
+    return {"ok": True}
