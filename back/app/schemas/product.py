@@ -85,6 +85,7 @@ class ProductCreate(BaseModel):
     series_info: Optional[SeriesInfoIn] = None
     publish_facebook: bool = False
     publish_instagram: bool = False
+    publish_yapo: bool = False
 
 
 class ProductUpdate(BaseModel):
@@ -103,6 +104,7 @@ class ProductUpdate(BaseModel):
     render_sold_marks: bool = True
     sync_facebook: bool = True
     sync_instagram: bool = True
+    sync_yapo: bool = True
 
 
 class ProductOut(BaseModel):

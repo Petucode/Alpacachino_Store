@@ -7,7 +7,7 @@ import { mensajeError } from "./comun";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
-type MonitorChannel = "marketplace" | "instagram" | "facebook_page" | "tiktok";
+type MonitorChannel = "marketplace" | "instagram" | "facebook_page" | "tiktok" | "yapo";
 
 interface RemoteBotLiveInfo {
   pid?: number | null;
@@ -93,6 +93,7 @@ interface RemoteBotTelemetry {
   instagram?: ChannelBotTelemetry;
   facebook_page?: ChannelBotTelemetry;
   tiktok?: ChannelBotTelemetry;
+  yapo?: ChannelBotTelemetry;
 }
 
 interface RemoteBotStateResponse {
@@ -275,6 +276,12 @@ export default function MonitoreoTab() {
   const ttPub = ttTel.stats?.published_total ?? 0;
   const ttPend = ttTel.stats?.pending_total ?? 0;
 
+  const ypTel = tel.yapo ?? {};
+  const ypAlive = Boolean(ypTel.alive);
+  const ypState = ypAlive ? (ypTel.live?.state ?? "ACTIVO") : "DETENIDO";
+  const ypPub = ypTel.stats?.published_total ?? 0;
+  const ypPend = ypTel.stats?.pending_total ?? 0;
+
   const cards: Array<{
     key: MonitorChannel;
     title: string;
@@ -325,6 +332,16 @@ export default function MonitoreoTab() {
       pub: ttPub,
       pend: ttPend,
     },
+    {
+      key: "yapo",
+      title: "🟠 Yapo.cl",
+      subtitle: "Avisos sincronizados",
+      accent: "text-[#FF6600]",
+      borderActive: "border-[#FF6600] bg-[#FF6600]/5",
+      state: ypState,
+      pub: ypPub,
+      pend: ypPend,
+    },
   ];
 
   return (
@@ -360,7 +377,7 @@ export default function MonitoreoTab() {
       )}
 
       {/* Selector de Canal a Monitorear */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
         {cards.map((c) => {
           const active = canal === c.key;
           return (
@@ -447,6 +464,24 @@ export default function MonitoreoTab() {
           onSendCommand={sendCommand}
         />
       )}
+
+      {canal === "yapo" && (
+        <ChannelBotLivePanel
+          channel="yapo"
+          prefix="YP"
+          title="Control Remoto en Vivo · Yapo.cl"
+          subtitle="Supervisa publicaciones, ediciones y retiros por venta en Yapo.cl. Ajusta tiempos, pausa/reanuda y mira Chrome en directo."
+          accentBorder="border-[#FF6600]/35"
+          accentText="text-[#FF6600]"
+          profileUrl="https://www.yapo.cl/my-ads"
+          profileLabel="Ver Mis Avisos Yapo →"
+          pcOnline={pcOnline}
+          heartbeatAt={botData?.heartbeat_at ?? null}
+          data={ypTel}
+          isLoading={isLoading}
+          onSendCommand={sendCommand}
+        />
+      )}
     </div>
   );
 }
@@ -468,8 +503,8 @@ function ChannelBotLivePanel({
   isLoading,
   onSendCommand,
 }: {
-  channel: "instagram" | "facebook_page" | "tiktok";
-  prefix: "IG" | "FP" | "TT";
+  channel: "instagram" | "facebook_page" | "tiktok" | "yapo";
+  prefix: "IG" | "FP" | "TT" | "YP";
   title: string;
   subtitle: string;
   accentBorder: string;

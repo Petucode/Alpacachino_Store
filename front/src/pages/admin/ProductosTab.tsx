@@ -57,6 +57,8 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
   const mp = channels?.marketplace;
   const fp = channels?.facebook_page;
   const ig = channels?.instagram;
+  const tt = channels?.tiktok;
+  const yp = channels?.yapo;
 
   const directUrl = (mp?.status === "published" && mp.url) ? mp.url : (fp?.status === "published" && fp.url ? fp.url : null);
   const fbPublished = mp?.status === "published" || fp?.status === "published";
@@ -240,6 +242,34 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
 
       {fpBadge}
       {igBadge}
+      {tt?.status === "published" ? (
+        <a
+          href={tt.url || "https://www.tiktok.com/@alpacachino_store"}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1 rounded-full bg-black/10 text-tinta px-2 py-0.5 text-[11px] font-bold hover:bg-black/20 transition-colors"
+        >
+          TT ↗
+        </a>
+      ) : tt?.status === "queued" ? (
+        <span className="inline-flex items-center gap-1 rounded-full bg-black/5 text-tinta-suave px-2 py-0.5 text-[11px] font-bold">
+          ⏳ TT
+        </span>
+      ) : null}
+      {yp?.status === "published" ? (
+        <a
+          href={yp.url || "https://www.yapo.cl/my-ads"}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1 rounded-full bg-[#FF6600]/15 text-[#FF6600] px-2 py-0.5 text-[11px] font-bold hover:bg-[#FF6600]/25 transition-colors"
+        >
+          Yapo ↗
+        </a>
+      ) : yp?.status === "queued" || yp?.status === "edit_queued" ? (
+        <span className="inline-flex items-center gap-1 rounded-full bg-[#FF6600]/10 text-[#FF6600] px-2 py-0.5 text-[11px] font-bold">
+          ⏳ Yapo
+        </span>
+      ) : null}
     </span>
   );
 }
@@ -689,8 +719,10 @@ function FormularioProducto({
   const [lotItems, setLotItems] = useState<TomoLote[]>(producto?.lot_items ?? []);
   const [syncFacebook, setSyncFacebook] = useState(true);
   const [syncInstagram, setSyncInstagram] = useState(true);
+  const [syncYapo, setSyncYapo] = useState(true);
   const [publishFacebook, setPublishFacebook] = useState(false);
   const [publishInstagram, setPublishInstagram] = useState(false);
+  const [publishYapo, setPublishYapo] = useState(false);
   const [seriesInfo, setSeriesInfo] = useState({
     synopsis: producto?.series_info?.synopsis ?? "",
     genres: producto?.series_info?.genres ?? "",
@@ -870,6 +902,7 @@ function FormularioProducto({
           render_sold_marks: true,
           sync_facebook: syncFacebook,
           sync_instagram: syncInstagram,
+          sync_yapo: syncYapo,
         });
       } else {
         const res = await api.post("/products/admin", {
@@ -881,6 +914,7 @@ function FormularioProducto({
           series_info: seriesInfoPayload,
           publish_facebook: publishFacebook,
           publish_instagram: publishInstagram,
+          publish_yapo: publishYapo,
         });
         id = res.data.id;
       }
@@ -1314,6 +1348,20 @@ function FormularioProducto({
               </span>
             </span>
           </label>
+          <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-[#FF6600]/5 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={syncYapo}
+              onChange={(e) => setSyncYapo(e.target.checked)}
+            />
+            <span>
+              <b className="text-tinta block">Sincronizar cambios también en Yapo.cl</b>
+              <span className="text-tinta-suave">
+                Actualiza título, precio, descripción y fotos del aviso publicado en Yapo.cl vía tu PC.
+              </span>
+            </span>
+          </label>
         </div>
       ) : (
         <div className="space-y-2">
@@ -1342,6 +1390,20 @@ function FormularioProducto({
               <b className="text-tinta block">Encolar este producto / pack para publicarse en Instagram (@alpacachino_store)</b>
               <span className="text-tinta-suave">
                 Publica 1 foto o carrusel (hasta 10 fotos) con el desglose por tomo en formato de la tienda.
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-[#FF6600]/5 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={publishYapo}
+              onChange={(e) => setPublishYapo(e.target.checked)}
+            />
+            <span>
+              <b className="text-tinta block">Encolar este producto / pack para publicarse en Yapo.cl</b>
+              <span className="text-tinta-suave">
+                Deja el aviso en cola para subirlo en tu próxima corrida del bot de Yapo.cl.
               </span>
             </span>
           </label>

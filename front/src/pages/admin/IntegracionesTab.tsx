@@ -10,6 +10,7 @@ import { BuscalibreIntegrationCard } from "./BuscalibrePanel";
 import { WhatsAppIntegrationCard } from "./WhatsAppTab";
 import { TelegramIntegrationCard } from "./TelegramTab";
 import { TikTokIntegrationCard } from "./TikTokPanel";
+import { YapoIntegrationCard } from "./YapoPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -460,6 +461,10 @@ export default function IntegracionesTab({
         <WhatsAppIntegrationCard onOpenWhatsAppTab={onGoToWhatsApp} />
         <TelegramIntegrationCard onOpenTelegramTab={onGoToTelegram} />
         <TikTokIntegrationCard
+          onGoToMonitoreo={onGoToMonitoreo}
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <YapoIntegrationCard
           onGoToMonitoreo={onGoToMonitoreo}
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />

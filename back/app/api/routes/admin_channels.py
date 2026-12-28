@@ -34,7 +34,7 @@ from app.services import social_media as sm
 
 router = APIRouter()
 
-CHANNELS = ("marketplace", "instagram", "facebook_page")
+CHANNELS = ("marketplace", "instagram", "facebook_page", "tiktok", "yapo")
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS product_channel_posts (
@@ -524,6 +524,55 @@ def sync_product_edit_to_instagram(
     return {"instagram": "edit_queued", "pc_online": pc_online}
 
 
+def sync_product_edit_to_yapo(
+    db: Session,
+    product: Product,
+    old_title: str,
+    old_price: int,
+    *,
+    cover_changed: bool = False,
+    extra_images: list[str] | None = None,
+) -> dict:
+    """Encola actualización de un aviso ya publicado en Yapo.cl vía el bot local del PC."""
+    from app.api.routes.admin import _enqueue_bridge_command
+
+    ensure_channel_table(db)
+    rows = _load_channel_rows(db, [product.sku])
+    yp_row = rows.get((product.sku, "yapo"))
+    if not yp_row or yp_row.get("status") in ("deleted", "delete_queued"):
+        return {"yapo": "skipped"}
+
+    job_id = uuid.uuid4().hex[:10]
+    caption = _caption_for(product, db)
+    imgs = [u for u in [product.cover_url, *(extra_images or [])] if u][:10]
+    pc_online = _enqueue_bridge_command(
+        db,
+        "YP_EDIT",
+        {
+            "job_id": job_id,
+            "sku": product.sku,
+            "url": yp_row.get("url"),
+            "old_title": old_title,
+            "old_price": int(old_price),
+            "title": product.title,
+            "price": int(product.price),
+            "description": caption,
+            "cover_changed": bool(cover_changed),
+            "images": imgs,
+        },
+    )
+    _upsert(
+        db,
+        product.sku,
+        "yapo",
+        external_id=yp_row.get("external_id"),
+        url=yp_row.get("url"),
+        status="edit_queued",
+        note=f"edit_job:{job_id}",
+    )
+    return {"yapo": "edit_queued", "pc_online": pc_online}
+
+
 class ChannelEditProductBody(BaseModel):
     title: str
     publisher: str | None = None
@@ -757,6 +806,22 @@ def retire_skus(db: Session, skus: list[str], channels: list[str]) -> dict:
                     _upsert(db, sku, ch, external_id=None, url=None, status="delete_queued",
                             note="Eliminación en cola del bot del PC")
                     out["queued_marketplace"].append({"sku": sku, "channel": ch})
+                elif ch == "yapo":
+                    from app.api.routes.admin import _enqueue_bridge_command
+
+                    _enqueue_bridge_command(db, "YP_DELETE", {"sku": sku, "url": info.get("url")})
+                    _upsert(db, sku, ch, external_id=info.get("external_id"), url=info.get("url"), status="delete_queued",
+                            note="Eliminación en cola del bot Yapo.cl del PC")
+                    out["queued_yapo"] = out.get("queued_yapo", [])
+                    out["queued_yapo"].append({"sku": sku, "channel": ch, "url": info.get("url")})
+                elif ch == "tiktok":
+                    from app.api.routes.admin import _enqueue_bridge_command
+
+                    _enqueue_bridge_command(db, "TT_DELETE", {"sku": sku, "url": info.get("url")})
+                    _upsert(db, sku, ch, external_id=info.get("external_id"), url=info.get("url"), status="delete_queued",
+                            note="Eliminación en cola del bot TikTok del PC")
+                    out["queued_tiktok"] = out.get("queued_tiktok", [])
+                    out["queued_tiktok"].append({"sku": sku, "channel": ch, "url": info.get("url")})
             except Exception as exc:  # noqa: BLE001
                 out["failed"].append({"sku": sku, "channel": ch, "error": str(exc)[:200]})
         db.commit()
@@ -879,6 +944,54 @@ def mark_skus_sold(db: Session, items: list[dict]) -> dict:
                     out["facebook_page"].append({"sku": sku, "status": "delete_queued"})
                 except Exception as exc:  # noqa: BLE001
                     out["failed"].append({"sku": sku, "channel": "facebook_page", "error": str(exc)[:200]})
+
+        # 4. Yapo.cl -> eliminar / marcar vendido
+        yp_info = rows.get((sku, "yapo"))
+        if yp_info and yp_info.get("status") not in ("deleted", "delete_queued"):
+            try:
+                pc_on = _enqueue_bridge_command(
+                    db,
+                    "YP_DELETE",
+                    {"sku": sku, "title": title, "url": yp_info.get("url")},
+                )
+                if pc_on:
+                    out["pc_online"] = True
+                _upsert(
+                    db,
+                    sku,
+                    "yapo",
+                    external_id=yp_info.get("external_id"),
+                    url=yp_info.get("url"),
+                    status="delete_queued",
+                    note="Eliminación por venta en cola del bot Yapo.cl",
+                )
+                out.setdefault("yapo", []).append({"sku": sku, "status": "delete_queued"})
+            except Exception as exc:  # noqa: BLE001
+                out["failed"].append({"sku": sku, "channel": "yapo", "error": str(exc)[:200]})
+
+        # 5. TikTok -> encolar retiro por venta
+        tt_info = rows.get((sku, "tiktok"))
+        if tt_info and tt_info.get("status") not in ("deleted", "delete_queued"):
+            try:
+                pc_on = _enqueue_bridge_command(
+                    db,
+                    "TT_DELETE",
+                    {"sku": sku, "url": tt_info.get("url")},
+                )
+                if pc_on:
+                    out["pc_online"] = True
+                _upsert(
+                    db,
+                    sku,
+                    "tiktok",
+                    external_id=tt_info.get("external_id"),
+                    url=tt_info.get("url"),
+                    status="delete_queued",
+                    note="Eliminación por venta en cola del bot TikTok",
+                )
+                out.setdefault("tiktok", []).append({"sku": sku, "status": "delete_queued"})
+            except Exception as exc:  # noqa: BLE001
+                out["failed"].append({"sku": sku, "channel": "tiktok", "error": str(exc)[:200]})
 
     db.commit()
     return out

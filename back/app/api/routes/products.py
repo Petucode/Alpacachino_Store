@@ -846,7 +846,7 @@ def create_product(
     if db.query(Product).filter(Product.sku == payload.sku).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "El SKU ya existe")
 
-    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "lot_items", "series_info", "publish_facebook", "publish_instagram"}))
+    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "lot_items", "series_info", "publish_facebook", "publish_instagram", "publish_yapo"}))
     db.add(product)
     db.flush()
 
@@ -908,6 +908,18 @@ def create_product(
         except Exception:  # noqa: BLE001
             db.rollback()
 
+    if payload.publish_yapo and product.cover_url:
+        try:
+            from app.api.routes.admin import _enqueue_bridge_command
+            from app.api.routes.admin_channels import _upsert, ensure_channel_table
+
+            ensure_channel_table(db)
+            _enqueue_bridge_command(db, "YP_ENQUEUE", {"skus": [product.sku], "auto_start": False})
+            _upsert(db, product.sku, "yapo", external_id=None, url=None, status="queued", note="En cola del bot Yapo.cl del PC")
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+
     if product.cover_url:
         try:
             from app.api.routes.google_drive import trigger_realtime_drive_sync
@@ -938,6 +950,7 @@ def update_product(
     data = payload.model_dump(exclude_unset=True)
     sync_facebook = data.pop("sync_facebook", True)
     sync_instagram = data.pop("sync_instagram", True)
+    sync_yapo = data.pop("sync_yapo", True)
     extra_images_in = data.pop("extra_images", None)
     lot_items_in = data.pop("lot_items", None)
     series_info_in = data.pop("series_info", None)
@@ -1038,6 +1051,22 @@ def update_product(
         except Exception:  # noqa: BLE001 - nunca bloquear el guardado en tienda
             db.rollback()
 
+    if sync_yapo and any_change:
+        try:
+            from app.api.routes.admin_channels import sync_product_edit_to_yapo
+
+            sync_product_edit_to_yapo(
+                db,
+                product,
+                old_title,
+                old_price,
+                cover_changed=cover_changed,
+                extra_images=new_gallery,
+            )
+            db.commit()
+        except Exception:  # noqa: BLE001 - nunca bloquear el guardado en tienda
+            db.rollback()
+
     if was_active and not product.is_active:
         try:
             from app.api.routes.google_drive import trigger_realtime_drive_sold
@@ -1081,7 +1110,7 @@ def delete_product(
     try:
         from app.api.routes.admin_channels import retire_skus
 
-        retire_skus(db, [sku_deleted], ["facebook_page", "marketplace", "instagram"])
+        retire_skus(db, [sku_deleted], ["facebook_page", "marketplace", "instagram", "yapo", "tiktok"])
     except Exception:  # noqa: BLE001 - nunca bloquear el borrado del producto
         db.rollback()
 

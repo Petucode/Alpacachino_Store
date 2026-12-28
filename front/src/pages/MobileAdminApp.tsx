@@ -216,6 +216,36 @@ function MobileChannelBadges({ channels }: { channels?: Record<string, CanalEsta
           Sin IG
         </span>
       )}
+
+      {channels?.yapo?.status === "published" ? (
+        <a
+          href={channels.yapo.url || "https://www.yapo.cl/my-ads"}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="rounded-full bg-[#FF6600]/15 text-[#FF6600] px-2 py-0.5 text-[10px] font-bold"
+        >
+          Yapo ↗
+        </a>
+      ) : channels?.yapo?.status === "queued" || channels?.yapo?.status === "edit_queued" ? (
+        <span className="rounded-full bg-[#FF6600]/10 text-[#FF6600] px-2 py-0.5 text-[10px] font-bold">
+          ⏳ Yapo
+        </span>
+      ) : null}
+
+      {channels?.tiktok?.status === "published" ? (
+        <a
+          href={channels.tiktok.url || "https://www.tiktok.com/@alpacachino_store"}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="rounded-full bg-black/10 text-tinta px-2 py-0.5 text-[10px] font-bold"
+        >
+          TT ↗
+        </a>
+      ) : channels?.tiktok?.status === "queued" ? (
+        <span className="rounded-full bg-black/5 text-tinta-suave px-2 py-0.5 text-[10px] font-bold">
+          ⏳ TT
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -239,8 +269,10 @@ function MobileProductEditor({
   const [lotItems, setLotItems] = useState<TomoLote[]>(producto?.lot_items ?? []);
   const [syncFacebook, setSyncFacebook] = useState(true);
   const [syncInstagram, setSyncInstagram] = useState(true);
+  const [syncYapo, setSyncYapo] = useState(true);
   const [publishFacebook, setPublishFacebook] = useState(false);
   const [publishInstagram, setPublishInstagram] = useState(false);
+  const [publishYapo, setPublishYapo] = useState(false);
   const [showTomos, setShowTomos] = useState(false);
   const [showSeriesInfo, setShowSeriesInfo] = useState(false);
   const [buscandoInfo, setBuscandoInfo] = useState(false);
@@ -460,6 +492,7 @@ function MobileProductEditor({
           render_sold_marks: true,
           sync_facebook: syncFacebook,
           sync_instagram: syncInstagram,
+          sync_yapo: syncYapo,
         });
       } else {
         const res = await api.post("/products/admin", {
@@ -471,6 +504,7 @@ function MobileProductEditor({
           series_info: seriesInfoPayload,
           publish_facebook: publishFacebook,
           publish_instagram: publishInstagram,
+          publish_yapo: publishYapo,
         });
         id = res.data.id;
       }
@@ -498,18 +532,20 @@ function MobileProductEditor({
       const destinos = ["Web + Drive"];
       if (syncFacebook) destinos.push("Facebook");
       if (syncInstagram) destinos.push("Instagram");
+      if (syncYapo) destinos.push("Yapo.cl");
       const notaPc =
-        (syncFacebook || syncInstagram) && !pcOnline
+        (syncFacebook || syncInstagram || syncYapo) && !pcOnline
           ? " (en cola hasta que el PC de casa esté online)"
           : "";
       onSaved(
         `✅ «${b.title.trim()}» actualizado en: ${destinos.join(", ")}${notaPc}.`,
-        (syncFacebook || syncInstagram) && !pcOnline ? "atencion" : "ok",
+        (syncFacebook || syncInstagram || syncYapo) && !pcOnline ? "atencion" : "ok",
       );
     } else {
       const colas = [
         publishFacebook ? "Facebook Marketplace" : "",
         publishInstagram ? "Instagram" : "",
+        publishYapo ? "Yapo.cl" : "",
       ].filter(Boolean);
       onSaved(
         `✅ «${b.title.trim()}» creado en Web + Drive${colas.length ? ` y encolado en ${colas.join(" + ")}` : ""}.`,
@@ -975,6 +1011,21 @@ function MobileProductEditor({
                 </span>
               </span>
             </label>
+
+            <label className="flex items-start gap-3 rounded-xl border border-humo bg-[#FF6600]/5 p-3.5 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-5 w-5 accent-[#FF6600]"
+                checked={syncYapo}
+                onChange={(e) => setSyncYapo(e.target.checked)}
+              />
+              <span className="text-sm leading-snug">
+                <b className="block text-tinta">🟠 Yapo.cl</b>
+                <span className="text-xs text-tinta-suave">
+                  Actualiza título, precio, descripción y fotos del aviso publicado.
+                </span>
+              </span>
+            </label>
           </>
         ) : (
           <>
@@ -1004,6 +1055,21 @@ function MobileProductEditor({
                 <b className="block text-tinta">📸 Encolar en Instagram (@alpacachino_store)</b>
                 <span className="text-xs text-tinta-suave">
                   Publicará foto o carrusel con formato de la tienda.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-3 rounded-xl border border-humo bg-[#FF6600]/5 p-3.5 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-5 w-5 accent-[#FF6600]"
+                checked={publishYapo}
+                onChange={(e) => setPublishYapo(e.target.checked)}
+              />
+              <span className="text-sm leading-snug">
+                <b className="block text-tinta">🟠 Encolar en Yapo.cl</b>
+                <span className="text-xs text-tinta-suave">
+                  Deja el aviso en cola para publicarse en tu próxima corrida de Yapo.cl.
                 </span>
               </span>
             </label>
