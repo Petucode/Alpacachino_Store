@@ -6,6 +6,7 @@ import { useAuth } from "../store/auth";
 import { Paginacion, textoEstado } from "../components/ui";
 import { clp, fechaHora } from "../lib/format";
 import CategoriasTab from "./admin/CategoriasTab";
+import CorreoTab from "./admin/CorreoTab";
 import EnviosBlueExpressTab from "./admin/EnviosBlueExpressTab";
 import IntegracionesTab from "./admin/IntegracionesTab";
 import MensajesTab from "./admin/MensajesTab";
@@ -96,6 +97,7 @@ type Tab =
   | "moderacion"
   | "usuarios"
   | "mensajes"
+  | "correo"
   | "integraciones"
   | "monitoreo";
 
@@ -138,6 +140,7 @@ const PAGE_SIZE = 20;
 
 export default function Admin() {
   const [tab, setTab] = useState<Tab>("resumen");
+  const [emailSubTab, setEmailSubTab] = useState<"bandeja" | "campanas" | "cuentas">("bandeja");
 
   const { data: inboxSummary } = useQuery({
     queryKey: ["admin-inbox-summary"],
@@ -145,6 +148,13 @@ export default function Admin() {
     refetchInterval: 15000,
   });
   const inboxBadge = inboxSummary?.total_badge ?? 0;
+
+  const { data: emailStatus } = useQuery({
+    queryKey: ["admin-email-status-badge"],
+    queryFn: async () => (await api.get("/admin/integrations/email/status")).data as { unread_relevant?: number },
+    refetchInterval: 30000,
+  });
+  const emailBadge = emailStatus?.unread_relevant ?? 0;
 
   const tabs: Array<{ id: Tab; label: string; badge?: number }> = [
     { id: "resumen", label: "Resumen" },
@@ -156,6 +166,7 @@ export default function Admin() {
     { id: "moderacion", label: "Moderación" },
     { id: "usuarios", label: "Usuarios" },
     { id: "mensajes", label: "Mensajes", badge: inboxBadge },
+    { id: "correo", label: "Correo", badge: emailBadge },
     { id: "integraciones", label: "Integraciones" },
     { id: "monitoreo", label: "Monitoreo" },
   ];
@@ -197,7 +208,15 @@ export default function Admin() {
         {tab === "moderacion" && <ModeracionTab />}
         {tab === "usuarios" && <UsersTab />}
         {tab === "mensajes" && <MensajesTab />}
-        {tab === "integraciones" && <IntegracionesTab />}
+        {tab === "correo" && <CorreoTab initialSubTab={emailSubTab} />}
+        {tab === "integraciones" && (
+          <IntegracionesTab
+            onGoToEmail={(st) => {
+              if (st) setEmailSubTab(st);
+              setTab("correo");
+            }}
+          />
+        )}
         {tab === "monitoreo" && <MonitoreoTab />}
       </div>
     </div>

@@ -20,6 +20,15 @@ def send_email(to: str, subject: str, body: str) -> bool:
     message["Subject"] = subject
     message.set_content(body)
 
+    if settings.SMTP_HOST in ("", "mailhog"):
+        try:
+            from app.api.routes.email_integration import send_via_primary_integration
+
+            if send_via_primary_integration(to, subject, body):
+                return True
+        except Exception:
+            pass
+
     try:
         with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as smtp:
             if settings.SMTP_STARTTLS:

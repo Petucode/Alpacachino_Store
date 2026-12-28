@@ -5,6 +5,7 @@ import { api } from "../../api/client";
 import { Aviso, Cargando, ErrorCarga } from "../../components/ui";
 import { mensajeError } from "./comun";
 import GoogleDrivePanel, { GoogleDriveIntegrationCard } from "./GoogleDrivePanel";
+import { EmailIntegrationCard } from "./CorreoTab";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -205,7 +206,11 @@ type ActiveModal =
 
 /* ── Componente Principal ──────────────────────────────────── */
 
-export default function IntegracionesTab() {
+export default function IntegracionesTab({
+  onGoToEmail,
+}: {
+  onGoToEmail?: (subTab?: "bandeja" | "campanas" | "cuentas") => void;
+} = {}) {
   const queryClient = useQueryClient();
   const [aviso, setAviso] = useState<{ tono: "ok" | "error"; texto: string } | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal | null>(null);
@@ -431,6 +436,10 @@ export default function IntegracionesTab() {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <GoogleDriveIntegrationCard
           onOpenConfig={() => setDriveConfigTick((n) => n + 1)}
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <EmailIntegrationCard
+          onOpenEmailTab={onGoToEmail}
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         {PLATFORMS.map((platform) => {
