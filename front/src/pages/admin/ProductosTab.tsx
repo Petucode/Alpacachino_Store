@@ -1207,6 +1207,7 @@ function FormularioProducto({
 
       <EditorTomosLote
         tituloProducto={b.title}
+        descripcionProducto={b.description}
         editorialProducto={b.publisher}
         precioLote={Number(b.price) || 0}
         coverUrl={vistaPrevia ?? producto?.original_cover_url ?? (b.cover_url || null)}
@@ -1214,14 +1215,21 @@ function FormularioProducto({
         onChange={setLotItems}
         onAplicarPrecioLote={(nuevoPrecio) => setB((prev) => ({ ...prev, price: String(Math.round(nuevoPrecio)) }))}
         onAplicarEditorialLote={(nuevaEd) => setB((prev) => ({ ...prev, publisher: nuevaEd }))}
+        onAplicarTituloLote={(nuevoTitulo) => setB((prev) => ({ ...prev, title: nuevoTitulo }))}
+        onActualizarDescripcionCompleta={(nuevaDesc) => setB((prev) => ({ ...prev, description: nuevaDesc }))}
         onCopiarADescripcion={(texto) => {
           setB((prev) => {
             const actual = prev.description.trim();
             const marker = "Detalle por tomo:";
-            const base = actual.includes(marker)
-              ? actual.slice(0, actual.indexOf(marker)).trim()
-              : actual;
-            return { ...prev, description: base ? `${base}\n\n${texto}` : texto };
+            const idx = actual.indexOf(marker);
+            if (idx === -1) {
+              return { ...prev, description: [actual, texto].filter(Boolean).join("\n\n") };
+            }
+            const before = actual.slice(0, idx).trimEnd();
+            const rest = actual.slice(idx);
+            const restMatch = rest.match(/\n\s*\n(?=(?:Referencia Buscalibre:|Sobre la serie:|[-‐—]{4,}|REGALOS Y MAS!))/i);
+            const trailing = restMatch && restMatch.index !== undefined ? rest.slice(restMatch.index).trimStart() : "";
+            return { ...prev, description: [before, texto, trailing].filter((p) => p && p.trim()).join("\n\n") };
           });
         }}
       />

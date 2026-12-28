@@ -231,33 +231,249 @@ function detectarTomosDesdeTitulo(titulo: string, precioLote: number, editorialP
   }));
 }
 
-function construirTextoDescripcion(items: TomoLote[], precioLote: number): string {
-  const pubs = editorialesUnicas(items);
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function unirListaEs(partes: string[]): string {
+  if (partes.length === 0) return "";
+  if (partes.length === 1) return partes[0];
+  if (partes.length === 2) return `${partes[0]} y ${partes[1]}`;
+  return `${partes.slice(0, -1).join(", ")} y ${partes[partes.length - 1]}`;
+}
+
+export function formatearNumerosDisponibles(nums: number[]): string {
+  const uniq = Array.from(new Set(nums.filter((n) => Number.isFinite(n) && n > 0))).sort((a, b) => a - b);
+  if (uniq.length === 0) return "";
+  const segs: string[] = [];
+  let i = 0;
+  while (i < uniq.length) {
+    const start = uniq[i];
+    let end = start;
+    while (i + 1 < uniq.length && uniq[i + 1] === end + 1) {
+      i++;
+      end = uniq[i];
+    }
+    const len = end - start + 1;
+    if (len >= 3) {
+      segs.push(`${start} al ${end}`);
+    } else if (len === 2) {
+      segs.push(String(start));
+      segs.push(String(end));
+    } else {
+      segs.push(String(start));
+    }
+    i++;
+  }
+  return unirListaEs(segs);
+}
+
+function formatearGrupoTomos(grupo: TomoLote[], usarVol: boolean): string {
+  const nums: number[] = [];
+  const extras: string[] = [];
+  for (const it of grupo) {
+    const lbl = (it.volume_label || "").trim();
+    const m = lbl.match(/(\d{1,3})/);
+    if (m && /^\s*(?:tomos?|vols?\.?|n[uú]meros?|#)?\s*\d{1,3}\s*$/i.test(lbl)) {
+      nums.push(Number(m[1]));
+    } else if (lbl) {
+      extras.push(lbl);
+    }
+  }
+  const parts: string[] = [];
+  if (nums.length > 0) {
+    const uniqLen = new Set(nums).size;
+    const pref = usarVol ? (uniqLen === 1 ? "Vol" : "Vols") : uniqLen === 1 ? "Tomo" : "Tomos";
+    parts.push(`${pref} ${formatearNumerosDisponibles(nums)}`);
+  }
+  if (extras.length > 0) {
+    parts.push(unirListaEs(extras));
+  }
+  return parts.join(" y ");
+}
+
+function formatearClausulaTomos(disponibles: TomoLote[], usarVol: boolean): string {
+  if (disponibles.length === 0) return "";
+  const pubs = editorialesUnicas(disponibles);
+  const todosConPub = disponibles.every((it) => Boolean((it.publisher ?? "").trim()));
+  if (pubs.length >= 2 && todosConPub) {
+    const byPub = new Map<string, { label: string; items: TomoLote[] }>();
+    for (const it of disponibles) {
+      const pub = (it.publisher ?? "").trim();
+      const key = pub.toLowerCase();
+      if (!byPub.has(key)) byPub.set(key, { label: pub, items: [] });
+      byPub.get(key)!.items.push(it);
+    }
+    const grupos = Array.from(byPub.values()).map(
+      (g) => `${formatearGrupoTomos(g.items, usarVol)} (${g.label})`
+    );
+    return unirListaEs(grupos);
+  }
+  return formatearGrupoTomos(disponibles, usarVol);
+}
+
+const MULTI_PUB_CLAUSE_RX =
+  /\b(?:tomos?|vols?\.?)\s+\d{1,3}(?:\s*(?:al|a|hasta|-|,|y)\s*\d{1,3})*\s*\([^)]{2,30}\)(?:\s*(?:,|y|e)\s*(?:(?:tomos?|vols?\.?)\s+)?\d{1,3}(?:\s*(?:al|a|hasta|-|,|y)\s*\d{1,3})*\s*\([^)]{2,30}\))+/i;
+const STD_VOL_CLAUSE_RX =
+  /\b(?:tomos?|vols?\.?|vol[uú]menes?|n[uú]meros?)\s*\d{1,3}(?:\s*(?:al|a|hasta|-|,|y)\s*\d{1,3})*\b/i;
+
+function extraerClausulaVolumen(titulo: string): string | null {
+  const m1 = titulo.match(MULTI_PUB_CLAUSE_RX);
+  if (m1) return m1[0];
+  const m2 = titulo.match(STD_VOL_CLAUSE_RX);
+  if (m2) return m2[0];
+  return null;
+}
+
+export function actualizarTituloConTomosDisponibles(tituloActual: string, items: TomoLote[]): string {
+  const disponibles = items.filter((i) => !i.is_sold);
+  if (items.length === 0 || disponibles.length === 0) return tituloActual;
+
+  const usarVol = /\bvols?\.?\b/i.test(tituloActual) && !/\btomos?\b/i.test(tituloActual);
+  const nuevaClausula = formatearClausulaTomos(disponibles, usarVol);
+  if (!nuevaClausula) return tituloActual;
+
+  const matchMulti = tituloActual.match(MULTI_PUB_CLAUSE_RX);
+  if (matchMulti && matchMulti.index !== undefined) {
+    const start = matchMulti.index;
+    const end = start + matchMulti[0].length;
+    const pubsDisp = editorialesUnicas(disponibles);
+    const clausulaConPub =
+      pubsDisp.length === 1 && !nuevaClausula.includes(`(${pubsDisp[0]})`)
+        ? `${nuevaClausula} (${pubsDisp[0]})`
+        : nuevaClausula;
+    const replaced = `${tituloActual.slice(0, start)}${clausulaConPub}${tituloActual.slice(end)}`;
+    return replaced.replace(/\s{2,}/g, " ").trim();
+  }
+
+  const matchStd = tituloActual.match(STD_VOL_CLAUSE_RX);
+  if (matchStd && matchStd.index !== undefined) {
+    const start = matchStd.index;
+    const end = start + matchStd[0].length;
+    const replaced = `${tituloActual.slice(0, start)}${nuevaClausula}${tituloActual.slice(end)}`;
+    return replaced.replace(/\s{2,}/g, " ").trim();
+  }
+
+  return tituloActual;
+}
+
+export function construirTextoDescripcion(items: TomoLote[], precioLote: number): string {
+  const disponibles = items.filter((i) => !i.is_sold);
+  if (disponibles.length === 0) return "";
+  const pubs = editorialesUnicas(disponibles);
   const lineas: string[] = ["Detalle por tomo:"];
-  for (const it of items) {
+  for (const it of disponibles) {
     const nombre = it.volume_label.trim() || "Tomo";
     const pub = (it.publisher ?? "").trim();
     const lang = (it.language ?? "Español").trim();
     const meta = [pub, lang && lang !== "Español" ? lang : ""].filter(Boolean);
     const metaStr = meta.length > 0 ? ` (${meta.join(" · ")})` : "";
     const precio = it.unit_price > 0 ? ` — ${clp(it.unit_price)}` : "";
-    const estado = it.is_sold
-      ? " (VENDIDO)"
-      : it.details?.trim()
-        ? ` (${it.condition}: ${it.details.trim()})`
-        : it.condition && it.condition !== "Buen estado"
-          ? ` (${it.condition})`
-          : "";
+    const estado = it.details?.trim()
+      ? ` (${it.condition}: ${it.details.trim()})`
+      : it.condition && it.condition !== "Buen estado"
+        ? ` (${it.condition})`
+        : "";
     lineas.push(`• ${nombre}${metaStr}${precio}${estado}`);
   }
   if (pubs.length >= 2) {
-    lineas.push(`Editoriales: ${combinarEditoriales(items)}`);
+    lineas.push(`Editoriales: ${combinarEditoriales(disponibles)}`);
   }
-  const disp = items.filter((i) => !i.is_sold).length;
-  if (precioLote > 0 && disp > 1) {
-    lineas.push(`Valor lote (${disp} disponibles): ${clp(precioLote)}`);
+  if (precioLote > 0 && disponibles.length > 1) {
+    lineas.push(`Valor lote (${disponibles.length} disponibles): ${clp(precioLote)}`);
   }
   return lineas.join("\n");
+}
+
+function reemplazarBloqueDetallePorTomo(desc: string, nuevoBloque: string): string {
+  const marker = "Detalle por tomo:";
+  const idx = desc.indexOf(marker);
+  if (idx === -1) {
+    if (!nuevoBloque) return desc.trim();
+    return desc.trim() ? `${desc.trim()}\n\n${nuevoBloque}` : nuevoBloque;
+  }
+
+  const before = desc.slice(0, idx).trimEnd();
+  const afterAll = desc.slice(idx);
+  const restMatch = afterAll.match(/\n\s*\n(?=(?:Referencia Buscalibre:|Sobre la serie:|[-‐—]{4,}|REGALOS Y MAS!))/i);
+  const trailing = restMatch && restMatch.index !== undefined ? afterAll.slice(restMatch.index).trimStart() : "";
+
+  const parts = [before, nuevoBloque, trailing].filter((p) => p && p.trim().length > 0);
+  return parts.join("\n\n").trim();
+}
+
+export function actualizarDescripcionConTomos(
+  descripcionActual: string,
+  tituloAnterior: string,
+  tituloNuevo: string,
+  items: TomoLote[],
+  precioLote: number
+): string {
+  const vendidos = items.filter((i) => i.is_sold);
+  const nuevoBloque = construirTextoDescripcion(items, precioLote);
+
+  // Parte A: reemplazar/limpiar bloque "Detalle por tomo:" preservando secciones posteriores
+  let out = descripcionActual || "";
+  if (out.includes("Detalle por tomo:")) {
+    out = reemplazarBloqueDetallePorTomo(out, nuevoBloque);
+  }
+
+  // Parte B: limpiar referencias al título anterior y a tomos vendidos en el resto del texto
+  const marker = "Detalle por tomo:";
+  const mIdx = out.indexOf(marker);
+  let head = out;
+  let mid = "";
+  let tail = "";
+  if (mIdx !== -1) {
+    head = out.slice(0, mIdx);
+    const rest = out.slice(mIdx);
+    const restMatch = rest.match(/\n\s*\n(?=(?:Referencia Buscalibre:|Sobre la serie:|[-‐—]{4,}|REGALOS Y MAS!))/i);
+    if (restMatch && restMatch.index !== undefined) {
+      mid = rest.slice(0, restMatch.index);
+      tail = rest.slice(restMatch.index);
+    } else {
+      mid = rest;
+    }
+  }
+
+  const cleanTextSegment = (seg: string): string => {
+    let s = seg;
+    if (tituloAnterior && tituloNuevo && tituloAnterior !== tituloNuevo) {
+      if (s.includes(tituloAnterior)) {
+        s = s.split(tituloAnterior).join(tituloNuevo);
+      }
+      const oldClause = extraerClausulaVolumen(tituloAnterior);
+      const newClause = extraerClausulaVolumen(tituloNuevo);
+      if (oldClause && newClause && oldClause !== newClause) {
+        const oldRx = new RegExp(escapeRegExp(oldClause), "gi");
+        s = s.replace(oldRx, newClause);
+      }
+    }
+
+    if (vendidos.length > 0) {
+      const lines = s.split(/\r?\n/);
+      const kept = lines.filter((line) => {
+        for (const v of vendidos) {
+          const lbl = (v.volume_label || "").trim();
+          if (!lbl) continue;
+          const esc = escapeRegExp(lbl);
+          const bulletRx = new RegExp(`^\\s*[•\\-*]\\s*${esc}\\b`, "i");
+          const namedRx = new RegExp(`^\\s*${esc}\\s*(?:—|-|:|\\()`, "i");
+          if (bulletRx.test(line) || namedRx.test(line)) {
+            return false;
+          }
+        }
+        return true;
+      });
+      s = kept.join("\n");
+    }
+    return s;
+  };
+
+  const result = `${cleanTextSegment(head)}${mid}${tail}`
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return result;
 }
 
 function esEditorialConocida(val: string | null | undefined): boolean {
@@ -267,6 +483,7 @@ function esEditorialConocida(val: string | null | undefined): boolean {
 
 export default function EditorTomosLote({
   tituloProducto,
+  descripcionProducto,
   editorialProducto,
   precioLote,
   coverUrl,
@@ -274,9 +491,12 @@ export default function EditorTomosLote({
   onChange,
   onAplicarPrecioLote,
   onAplicarEditorialLote,
+  onAplicarTituloLote,
+  onActualizarDescripcionCompleta,
   onCopiarADescripcion,
 }: {
   tituloProducto: string;
+  descripcionProducto?: string;
   editorialProducto: string;
   precioLote: number;
   coverUrl: string | null;
@@ -284,11 +504,14 @@ export default function EditorTomosLote({
   onChange: (next: TomoLote[]) => void;
   onAplicarPrecioLote: (nuevoPrecio: number) => void;
   onAplicarEditorialLote: (nuevaEditorial: string) => void;
+  onAplicarTituloLote?: (nuevoTitulo: string) => void;
+  onActualizarDescripcionCompleta?: (nuevaDescripcion: string) => void;
   onCopiarADescripcion: (texto: string) => void;
 }) {
   const [ubicandoIdx, setUbicandoIdx] = useState<number | null>(null);
   const [tamanoDefault, setTamanoDefault] = useState(0.14);
   const [customPubIdx, setCustomPubIdx] = useState<Set<number>>(new Set());
+  const [autoSyncTexto, setAutoSyncTexto] = useState(true);
   const imgRef = useRef<HTMLDivElement>(null);
 
   const disponibles = items.filter((i) => !i.is_sold);
@@ -302,6 +525,27 @@ export default function EditorTomosLote({
   const pubsUnicas = editorialesUnicas(items);
   const editorialCombinada = combinarEditoriales(items);
 
+  const sincronizarTituloYDescripcion = (nextItems: TomoLote[]) => {
+    const nuevoTitulo = actualizarTituloConTomosDisponibles(tituloProducto, nextItems);
+    if (onAplicarTituloLote && nuevoTitulo !== tituloProducto) {
+      onAplicarTituloLote(nuevoTitulo);
+    }
+    if (onActualizarDescripcionCompleta && descripcionProducto !== undefined) {
+      const nuevaDesc = actualizarDescripcionConTomos(
+        descripcionProducto,
+        tituloProducto,
+        nuevoTitulo,
+        nextItems,
+        precioLote
+      );
+      if (nuevaDesc !== descripcionProducto) {
+        onActualizarDescripcionCompleta(nuevaDesc);
+      }
+    } else if (descripcionProducto?.includes("Detalle por tomo:")) {
+      onCopiarADescripcion(construirTextoDescripcion(nextItems, precioLote));
+    }
+  };
+
   const aplicarCambios = (next: TomoLote[], syncPubSiMultiple = true) => {
     onChange(next);
     if (syncPubSiMultiple) {
@@ -312,9 +556,12 @@ export default function EditorTomosLote({
     }
   };
 
-  const actualizar = (idx: number, patch: Partial<TomoLote>) => {
+  const actualizar = (idx: number, patch: Partial<TomoLote>, syncTexto = false) => {
     const next = items.map((it, i) => (i === idx ? { ...it, ...patch } : it));
     aplicarCambios(next, "publisher" in patch || "is_sold" in patch);
+    if (syncTexto && autoSyncTexto) {
+      sincronizarTituloYDescripcion(next);
+    }
   };
 
   const agregarTomo = () => {
@@ -342,17 +589,18 @@ export default function EditorTomosLote({
   };
 
   const eliminarTomo = (idx: number) => {
-    aplicarCambios(
-      items.filter((_, i) => i !== idx),
-      true
-    );
+    const next = items.filter((_, i) => i !== idx);
+    aplicarCambios(next, true);
+    if (autoSyncTexto) {
+      sincronizarTituloYDescripcion(next);
+    }
     setCustomPubIdx((prev) => {
-      const next = new Set<number>();
+      const nextSet = new Set<number>();
       for (const k of prev) {
-        if (k < idx) next.add(k);
-        else if (k > idx) next.add(k - 1);
+        if (k < idx) nextSet.add(k);
+        else if (k > idx) nextSet.add(k - 1);
       }
-      return next;
+      return nextSet;
     });
     if (ubicandoIdx === idx) setUbicandoIdx(null);
     else if (ubicandoIdx !== null && ubicandoIdx > idx) setUbicandoIdx(ubicandoIdx - 1);
@@ -362,7 +610,7 @@ export default function EditorTomosLote({
     const actual = items[idx];
     if (!actual) return;
     const nuevoEstado = !actual.is_sold;
-    actualizar(idx, { is_sold: nuevoEstado });
+    actualizar(idx, { is_sold: nuevoEstado }, true);
     if (nuevoEstado && actual.mark_x == null && coverUrl) {
       setUbicandoIdx(idx);
     } else if (!nuevoEstado && ubicandoIdx === idx) {
@@ -396,12 +644,17 @@ export default function EditorTomosLote({
     if (rect.width <= 0 || rect.height <= 0) return;
     const mx = Math.min(0.98, Math.max(0.02, (e.clientX - rect.left) / rect.width));
     const my = Math.min(0.98, Math.max(0.02, (e.clientY - rect.top) / rect.height));
-    actualizar(ubicandoIdx, {
-      is_sold: true,
-      mark_x: Number(mx.toFixed(4)),
-      mark_y: Number(my.toFixed(4)),
-      mark_size: items[ubicandoIdx]?.mark_size || tamanoDefault,
-    });
+    const eraVendido = Boolean(items[ubicandoIdx]?.is_sold);
+    actualizar(
+      ubicandoIdx,
+      {
+        is_sold: true,
+        mark_x: Number(mx.toFixed(4)),
+        mark_y: Number(my.toFixed(4)),
+        mark_size: items[ubicandoIdx]?.mark_size || tamanoDefault,
+      },
+      !eraVendido
+    );
     setUbicandoIdx(null);
   };
 
@@ -443,13 +696,30 @@ export default function EditorTomosLote({
             + Agregar tomo
           </button>
           {items.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-secundario !py-1.5 !px-3 text-xs"
-              onClick={() => onCopiarADescripcion(construirTextoDescripcion(items, precioLote))}
-            >
-              📋 Insertar lista de tomos en descripción
-            </button>
+            <>
+              <button
+                type="button"
+                className="btn btn-secundario !py-1.5 !px-3 text-xs"
+                onClick={() => onCopiarADescripcion(construirTextoDescripcion(items, precioLote))}
+              >
+                📋 Insertar lista de tomos en descripción
+              </button>
+              <button
+                type="button"
+                className="btn btn-secundario !py-1.5 !px-3 text-xs"
+                onClick={() => sincronizarTituloYDescripcion(items)}
+              >
+                🔄 Actualizar título y descripción
+              </button>
+              <label className="flex items-center gap-1.5 text-[11px] text-tinta-suave cursor-pointer select-none px-1">
+                <input
+                  type="checkbox"
+                  checked={autoSyncTexto}
+                  onChange={(e) => setAutoSyncTexto(e.target.checked)}
+                />
+                Quitar vendidos del título y descripción al marcar X
+              </label>
+            </>
           )}
         </div>
 

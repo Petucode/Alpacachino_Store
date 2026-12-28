@@ -156,22 +156,20 @@ def _caption_for(product: Product, db: Session | None = None) -> str:
             include_ref = (si is None) or bool(si.get("include_ref_price_in_desc", True))
             include_info = (si is not None) and bool(si.get("include_series_info_in_desc", True))
 
-            if lots:
+            available_lots = [it for it in lots if not bool(it.get("is_sold"))]
+            if available_lots:
                 lines = ["Detalle por tomo:"]
-                for it in lots:
+                for it in available_lots:
                     lbl = (it.get("volume_label") or "Tomo").strip()
                     pub = (it.get("publisher") or "").strip()
                     lang = (it.get("language") or "Español").strip()
                     up = int(round(float(it.get("unit_price") or 0)))
                     cond = (it.get("condition") or "Buen estado").strip()
                     det = (it.get("details") or "").strip()
-                    sold = bool(it.get("is_sold"))
                     meta = [x for x in (pub, lang if lang and lang.lower() != "español" else "") if x]
                     pub_str = f" ({' · '.join(meta)})" if meta else ""
                     p_str = f" — ${up:,}".replace(",", ".") if up > 0 else ""
-                    if sold:
-                        st_str = " (VENDIDO)"
-                    elif det:
+                    if det:
                         st_str = f" ({cond}: {det})"
                     elif cond and cond != "Buen estado":
                         st_str = f" ({cond})"
