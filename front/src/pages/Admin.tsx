@@ -9,6 +9,7 @@ import CategoriasTab from "./admin/CategoriasTab";
 import CorreoTab from "./admin/CorreoTab";
 import EnviosBlueExpressTab from "./admin/EnviosBlueExpressTab";
 import EnviosStarkenTab from "./admin/EnviosStarkenTab";
+import EnviosExpressTab from "./admin/EnviosExpressTab";
 import IntegracionesTab from "./admin/IntegracionesTab";
 import MensajesTab from "./admin/MensajesTab";
 import ModeracionTab from "./admin/ModeracionTab";
@@ -145,7 +146,7 @@ const PAGE_SIZE = 20;
 
 export default function Admin() {
   const [tab, setTab] = useState<Tab>("resumen");
-  const [shippingCourier, setShippingCourier] = useState<"bluex" | "starken">("bluex");
+  const [shippingCourier, setShippingCourier] = useState<"bluex" | "starken" | "express">("bluex");
   const [emailSubTab, setEmailSubTab] = useState<"bandeja" | "campanas" | "cuentas">("bandeja");
 
   const { data: inboxSummary } = useQuery({
@@ -262,11 +263,24 @@ export default function Admin() {
               >
                 🟢 Starken
               </button>
+              <button
+                type="button"
+                onClick={() => setShippingCourier("express")}
+                className={`rounded-xl px-4 py-2 text-xs sm:text-sm font-bold transition-all ${
+                  shippingCourier === "express"
+                    ? "bg-[#EA044E] text-white shadow-sm"
+                    : "text-tinta-suave hover:text-tinta"
+                }`}
+              >
+                🛵 Express (Uber · PeYa · Rappi)
+              </button>
             </div>
             {shippingCourier === "bluex" ? (
               <EnviosBlueExpressTab />
-            ) : (
+            ) : shippingCourier === "starken" ? (
               <EnviosStarkenTab />
+            ) : (
+              <EnviosExpressTab />
             )}
           </div>
         )}

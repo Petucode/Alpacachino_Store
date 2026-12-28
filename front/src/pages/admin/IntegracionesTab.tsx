@@ -15,6 +15,7 @@ import { PulgaIntegrationCard } from "./PulgaPanel";
 import { AmazonIntegrationCard } from "./AmazonPanel";
 import { PayPalIntegrationCard } from "./PayPalPanel";
 import { AdsIntegrationCard } from "./AdsPanel";
+import { ExpressDeliveryIntegrationCard } from "./ExpressDeliveryPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -483,6 +484,9 @@ export default function IntegracionesTab({
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <PayPalIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <ExpressDeliveryIntegrationCard
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         {PLATFORMS.map((platform) => {
