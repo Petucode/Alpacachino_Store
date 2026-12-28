@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
+import { api } from "../api/client";
+
 type Estado = "exito" | "pendiente" | "error" | null;
 
 const MENSAJES: Record<
@@ -29,10 +31,39 @@ const MENSAJES: Record<
 
 /** Retorno de la pasarela: muestra el resultado y navega sin recargar la página. */
 export default function Checkout() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const status = searchParams.get("status") as Estado;
+  const provider = searchParams.get("provider");
+  const paypalToken = searchParams.get("token");
+  const paypalOrderId = searchParams.get("order_id");
   const [cuenta, setCuenta] = useState(3);
+  const [capturando, setCapturando] = useState(false);
+
+  useEffect(() => {
+    if (provider !== "paypal" || !paypalToken || !paypalOrderId) return;
+    let cancelado = false;
+    setCapturando(true);
+    api
+      .post("/payments/paypal/capture", {
+        paypal_order_id: paypalToken,
+        order_id: Number(paypalOrderId),
+      })
+      .then((res) => {
+        if (cancelado) return;
+        const ok = Boolean((res.data as { ok?: boolean }).ok);
+        setSearchParams({ status: ok ? "exito" : "error" }, { replace: true });
+      })
+      .catch(() => {
+        if (!cancelado) setSearchParams({ status: "error" }, { replace: true });
+      })
+      .finally(() => {
+        if (!cancelado) setCapturando(false);
+      });
+    return () => {
+      cancelado = true;
+    };
+  }, [provider, paypalToken, paypalOrderId, setSearchParams]);
 
   useEffect(() => {
     if (!status || !MENSAJES[status]) return;
@@ -49,6 +80,15 @@ export default function Checkout() {
       window.clearTimeout(timeout);
     };
   }, [status, navigate]);
+
+  if (capturando || (provider === "paypal" && paypalToken && !status)) {
+    return (
+      <div className="contenedor py-20 text-center">
+        <h1 className="font-display text-2xl font-extrabold">Confirmando pago en PayPal…</h1>
+        <p className="mt-2 text-tinta-suave">Un segundo, estamos validando tu transacción.</p>
+      </div>
+    );
+  }
 
   if (!status || !MENSAJES[status]) {
     return (

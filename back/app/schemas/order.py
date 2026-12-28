@@ -22,6 +22,7 @@ class CheckoutRequest(BaseModel):
     shipping_region: Optional[str] = Field(default=None, max_length=80)
     shipping_comuna: Optional[str] = Field(default=None, max_length=80)
     shipping_notes: Optional[str] = Field(default=None, max_length=400)
+    payment_method: Optional[str] = Field(default=None, pattern="^(default|paypal)$")
 
 
 class OrderItemOut(BaseModel):

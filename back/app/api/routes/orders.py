@@ -194,14 +194,27 @@ def checkout(
     external_id = None
     payment_token = None
     instructions = None
-    try:
-        preference = create_payment_preference(order)
-        payment_url = preference.get("init_point")
-        external_id = preference.get("external_id")
-        payment_token = preference.get("token")
-        instructions = preference.get("instructions")
-    except Exception as exc:  # pragma: no cover - depende de la pasarela
-        logger.warning("No se pudo crear la preferencia de pago: %s", exc)
+    if payload.payment_method == "paypal":
+        try:
+            from app.api.routes.paypal import create_paypal_order_for_store
+
+            preference = create_paypal_order_for_store(db, order)
+            provider = "paypal"
+            payment_url = preference.get("init_point")
+            external_id = preference.get("external_id")
+            payment_token = preference.get("token")
+            instructions = None
+        except Exception as exc:
+            logger.warning("No se pudo crear la orden PayPal: %s", exc)
+    else:
+        try:
+            preference = create_payment_preference(order)
+            payment_url = preference.get("init_point")
+            external_id = preference.get("external_id")
+            payment_token = preference.get("token")
+            instructions = preference.get("instructions")
+        except Exception as exc:  # pragma: no cover - depende de la pasarela
+            logger.warning("No se pudo crear la preferencia de pago: %s", exc)
 
     if instructions is None and payment_url is None:
         instructions = settings.manual_payment_instructions

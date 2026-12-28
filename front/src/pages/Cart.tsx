@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 
 import Alpaca from "../components/Alpaca";
 import { Aviso, Vacio } from "../components/ui";
@@ -57,6 +58,18 @@ export default function Cart() {
   const { data: config } = useConfig();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [paymentMethod, setPaymentMethod] = useState<"default" | "paypal">("default");
+  const { data: paypalCfg } = useQuery({
+    queryKey: ["paypal-public-config"],
+    queryFn: async () =>
+      (await api.get("/payments/paypal/public-config")).data as {
+        enabled: boolean;
+        currency: string;
+        usd_exchange_rate: number;
+      },
+    staleTime: 60000,
+    retry: false,
+  });
   const [form, setForm] = useState({
     shipping_name: "",
     shipping_phone: "",
@@ -107,6 +120,9 @@ export default function Cart() {
       const res = await api.post<CheckoutResponse>("/orders/checkout", {
         items: items.map((i) => ({ product_id: i.productId, quantity: i.quantity })),
         ...form,
+        ...(paypalCfg?.enabled && paymentMethod === "paypal"
+          ? { payment_method: "paypal" }
+          : {}),
       });
 
       const data = res.data;
@@ -330,6 +346,34 @@ export default function Cart() {
             <p className="mt-3 text-xs leading-relaxed text-tinta-suave">
               Te faltan {clp(falta)} para el envío gratis.
             </p>
+          )}
+
+          {paypalCfg?.enabled && (
+            <div className="mt-4 space-y-2 border-t border-humo pt-3 text-xs">
+              <p className="font-bold text-tinta">Método de pago</p>
+              <label className="flex items-center gap-2 rounded-lg border border-humo p-2 cursor-pointer">
+                <input
+                  type="radio"
+                  name="pay_method"
+                  checked={paymentMethod === "default"}
+                  onChange={() => setPaymentMethod("default")}
+                />
+                <span>Transferencia / Pago habitual (CLP)</span>
+              </label>
+              <label className="flex items-center gap-2 rounded-lg border border-[#0070BA]/40 bg-[#0070BA]/5 p-2 cursor-pointer">
+                <input
+                  type="radio"
+                  name="pay_method"
+                  checked={paymentMethod === "paypal"}
+                  onChange={() => setPaymentMethod("paypal")}
+                />
+                <span>
+                  PayPal (≈{" "}
+                  {((total() + envio) / Math.max(paypalCfg.usd_exchange_rate || 950, 1)).toFixed(2)}{" "}
+                  {paypalCfg.currency})
+                </span>
+              </label>
+            </div>
           )}
 
           {error && (

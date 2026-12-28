@@ -13,6 +13,8 @@ import { TikTokIntegrationCard } from "./TikTokPanel";
 import { YapoIntegrationCard } from "./YapoPanel";
 import { PulgaIntegrationCard } from "./PulgaPanel";
 import { AmazonIntegrationCard } from "./AmazonPanel";
+import { PayPalIntegrationCard } from "./PayPalPanel";
+import { AdsIntegrationCard } from "./AdsPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -475,6 +477,12 @@ export default function IntegracionesTab({
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <AmazonIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <AdsIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <PayPalIntegrationCard
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         {PLATFORMS.map((platform) => {
