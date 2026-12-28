@@ -27,6 +27,7 @@ import {
 } from "./InfraPanels";
 import { AntigravityIntegrationCard } from "./AntigravityPanel";
 import { GeminiIntegrationCard } from "./GeminiPanel";
+import { N8nIntegrationCard } from "./N8nPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -236,6 +237,7 @@ export default function IntegracionesTab({
   onGoToPermuta,
   onGoToAntigravity,
   onGoToGemini,
+  onGoToN8n,
   onGoToMonitoreo,
 }: {
   onGoToEmail?: (subTab?: "bandeja" | "campanas" | "cuentas") => void;
@@ -244,6 +246,7 @@ export default function IntegracionesTab({
   onGoToPermuta?: () => void;
   onGoToAntigravity?: () => void;
   onGoToGemini?: () => void;
+  onGoToN8n?: () => void;
   onGoToMonitoreo?: () => void;
 } = {}) {
   const queryClient = useQueryClient();
@@ -530,6 +533,7 @@ export default function IntegracionesTab({
         />
         <AntigravityIntegrationCard onOpenTab={onGoToAntigravity} />
         <GeminiIntegrationCard onOpenTab={onGoToGemini} />
+        <N8nIntegrationCard onOpenTab={onGoToN8n} />
         {PLATFORMS.map((platform) => {
           const integration = integracionesMap.get(platform.id);
           const isConnected = integration?.is_connected ?? false;
