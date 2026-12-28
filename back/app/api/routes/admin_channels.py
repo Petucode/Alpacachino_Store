@@ -140,11 +140,22 @@ def _public_jpeg_for_social(product: Product) -> str:
 def _caption_for(product: Product, db: Session | None = None) -> str:
     desc = (product.description or "").strip()
     lot_block = ""
+    extra_blocks: list[str] = []
     if db is not None:
         try:
             from app.api.routes.products import _lot_items_map_for
+            from app.api.routes.reference_pricing import compute_ref_metrics
+            from app.api.routes.series_info import (
+                _series_info_map_for,
+                format_ref_price_caption_block,
+                format_series_info_caption_block,
+            )
 
             lots = _lot_items_map_for(db, [product.id]).get(product.id, [])
+            si = _series_info_map_for(db, [product.id]).get(product.id)
+            include_ref = (si is None) or bool(si.get("include_ref_price_in_desc", True))
+            include_info = (si is not None) and bool(si.get("include_series_info_in_desc", True))
+
             if lots:
                 lines = ["Detalle por tomo:"]
                 for it in lots:
@@ -168,24 +179,44 @@ def _caption_for(product: Product, db: Session | None = None) -> str:
                         st_str = ""
                     lines.append(f"• {lbl}{pub_str}{p_str}{st_str}")
                 lot_block = "\n".join(lines)
+
+            if include_ref and lots and "Referencia Buscalibre:" not in desc:
+                rm = compute_ref_metrics(int(product.price or 0), product.title, product.publisher, lots)
+                rb = format_ref_price_caption_block(
+                    rm.get("ref_total_price"),
+                    int(product.price or 0),
+                    rm.get("savings_amount"),
+                    rm.get("savings_percent"),
+                    rm.get("ref_url"),
+                )
+                if rb:
+                    extra_blocks.append(rb)
+
+            if include_info and si and "Sobre la serie:" not in desc:
+                sb = format_series_info_caption_block(si)
+                if sb:
+                    extra_blocks.append(sb)
         except Exception:
             lot_block = ""
 
+    injected_parts = [b for b in ([lot_block] if (lot_block and "Detalle por tomo:" not in desc) else []) + extra_blocks if b]
+    injected = "\n\n".join(injected_parts)
+
     if desc.startswith("[Santiago]"):
-        if lot_block and "Detalle por tomo:" not in desc:
+        if injected:
             marker = "REGALOS Y MAS!"
             if marker in desc:
                 idx = desc.index(marker)
-                return (desc[:idx].rstrip() + "\n\n" + lot_block + "\n\n‐---------------------------------\n" + desc[idx:])[:2150]
-            return (desc + "\n\n" + lot_block)[:2150]
+                return (desc[:idx].rstrip() + "\n\n" + injected + "\n\n‐---------------------------------\n" + desc[idx:])[:2150]
+            return (desc + "\n\n" + injected)[:2150]
         return desc[:2150]
     from app.api.routes.admin import _build_fb_description_server
 
     base = _build_fb_description_server(
         product.title, product.publisher or "Editorial", "1", 1, int(product.price), "Manga", product.sku
     )
-    if lot_block:
-        base = base.replace("REGALOS Y MAS!", f"{lot_block}\n\nREGALOS Y MAS!") if "REGALOS Y MAS!" in base else f"{base}\n\n{lot_block}"
+    if injected:
+        base = base.replace("REGALOS Y MAS!", f"{injected}\n\nREGALOS Y MAS!") if "REGALOS Y MAS!" in base else f"{base}\n\n{injected}"
     return base[:2150]
 
 
@@ -364,9 +395,13 @@ def sync_product_edit_to_facebook(
     fb_title = _format_fb_title(product.title, product.publisher)
     cur_desc = (product.description or "").strip()
     if cur_desc.startswith("[Santiago]"):
-        fb_description = _sync_description_price(cur_desc, old_price, int(product.price)) or cur_desc
+        synced_price_desc = _sync_description_price(cur_desc, old_price, int(product.price)) or cur_desc
+        old_desc_tmp = product.description
+        product.description = synced_price_desc
+        fb_description = _caption_for(product, db=db)
+        product.description = old_desc_tmp
     else:
-        fb_description = _caption_for(product)
+        fb_description = _caption_for(product, db=db)
 
     rows = _load_channel_rows(db, [product.sku])
     mp_row = rows.get((product.sku, "marketplace"))

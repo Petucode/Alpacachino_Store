@@ -77,6 +77,18 @@ export function BuscalibreIntegrationCard({
     }
   };
 
+  const handleEnrichSeries = async () => {
+    setBusy("enrich");
+    try {
+      await api.post("/admin/series-info/enrich-all", { only_missing: true });
+      onNotify("ok", "Enriquecimiento de info de series iniciado (Wikipedia ES + AniList + Whakoom + ListadoManga + Cómics).");
+    } catch (err) {
+      onNotify("error", mensajeError(err, "No se pudo iniciar el enriquecimiento de series."));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleExportExcel = async () => {
     setBusy("export");
     try {
@@ -229,6 +241,14 @@ export function BuscalibreIntegrationCard({
               onClick={() => void handleAutoPopulate(false)}
             >
               {busy === "populate" ? "Calculando…" : "⚡ Completar faltantes"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secundario !py-1.5 !px-3 text-xs font-semibold"
+              disabled={busy !== null}
+              onClick={() => void handleEnrichSeries()}
+            >
+              {busy === "enrich" ? "Enriqueciendo…" : "📖 Info series"}
             </button>
             <button
               type="button"

@@ -65,6 +65,22 @@ export interface TomoLote {
   ref_source?: string | null;
 }
 
+export interface SeriesInfo {
+  synopsis?: string | null;
+  genres?: string | null;
+  total_volumes?: number | null;
+  series_status?: string | null;
+  edition_region?: string | null;
+  whakoom_url?: string | null;
+  listadomanga_url?: string | null;
+  comics_db_url?: string | null;
+  anilist_url?: string | null;
+  custom_info_url?: string | null;
+  source?: string | null;
+  include_ref_price_in_desc?: boolean;
+  include_series_info_in_desc?: boolean;
+}
+
 export interface ProductoAdmin {
   id: string;
   sku: string;
@@ -84,6 +100,7 @@ export interface ProductoAdmin {
   savings_percent?: number | null;
   ref_url?: string | null;
   ref_volumes_count?: number;
+  series_info?: SeriesInfo | null;
   category_id: string | null;
   category: Categoria | null;
   inventory_quantity: number;

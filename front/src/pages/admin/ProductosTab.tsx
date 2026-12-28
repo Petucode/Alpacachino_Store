@@ -691,6 +691,21 @@ function FormularioProducto({
   const [syncInstagram, setSyncInstagram] = useState(true);
   const [publishFacebook, setPublishFacebook] = useState(false);
   const [publishInstagram, setPublishInstagram] = useState(false);
+  const [seriesInfo, setSeriesInfo] = useState({
+    synopsis: producto?.series_info?.synopsis ?? "",
+    genres: producto?.series_info?.genres ?? "",
+    total_volumes: producto?.series_info?.total_volumes ? String(producto.series_info.total_volumes) : "",
+    series_status: producto?.series_info?.series_status ?? "",
+    edition_region: producto?.series_info?.edition_region ?? "",
+    whakoom_url: producto?.series_info?.whakoom_url ?? "",
+    listadomanga_url: producto?.series_info?.listadomanga_url ?? "",
+    comics_db_url: producto?.series_info?.comics_db_url ?? "",
+    anilist_url: producto?.series_info?.anilist_url ?? "",
+    custom_info_url: producto?.series_info?.custom_info_url ?? "",
+    include_ref_price_in_desc: producto?.series_info?.include_ref_price_in_desc ?? true,
+    include_series_info_in_desc: producto?.series_info?.include_series_info_in_desc ?? true,
+  });
+  const [buscandoInfo, setBuscandoInfo] = useState(false);
   const [archivo, setArchivo] = useState<File | null>(null);
   const [subiendoExtra, setSubiendoExtra] = useState(false);
   const [buscadorPacks, setBuscadorPacks] = useState(false);
@@ -827,6 +842,22 @@ function FormularioProducto({
       cover_url: b.cover_url.trim() || null,
     };
 
+    const seriesInfoPayload = {
+      synopsis: seriesInfo.synopsis.trim() || null,
+      genres: seriesInfo.genres.trim() || null,
+      total_volumes: seriesInfo.total_volumes ? Math.max(1, Number(seriesInfo.total_volumes) || 1) : null,
+      series_status: seriesInfo.series_status.trim() || null,
+      edition_region: seriesInfo.edition_region.trim() || null,
+      whakoom_url: seriesInfo.whakoom_url.trim() || null,
+      listadomanga_url: seriesInfo.listadomanga_url.trim() || null,
+      comics_db_url: seriesInfo.comics_db_url.trim() || null,
+      anilist_url: seriesInfo.anilist_url.trim() || null,
+      custom_info_url: seriesInfo.custom_info_url.trim() || null,
+      source: "manual",
+      include_ref_price_in_desc: seriesInfo.include_ref_price_in_desc,
+      include_series_info_in_desc: seriesInfo.include_series_info_in_desc,
+    };
+
     setGuardando(true);
     let id = producto?.id ?? "";
     try {
@@ -835,6 +866,7 @@ function FormularioProducto({
           ...comunes,
           extra_images: extraImages,
           lot_items: lotItems,
+          series_info: seriesInfoPayload,
           render_sold_marks: true,
           sync_facebook: syncFacebook,
           sync_instagram: syncInstagram,
@@ -846,6 +878,7 @@ function FormularioProducto({
           stock: Math.max(0, Math.floor(Number(b.stock) || 0)),
           extra_images: extraImages,
           lot_items: lotItems,
+          series_info: seriesInfoPayload,
           publish_facebook: publishFacebook,
           publish_instagram: publishInstagram,
         });
@@ -944,6 +977,155 @@ function FormularioProducto({
         <label className="etiqueta-campo" htmlFor="p-desc">Descripción</label>
         <textarea id="p-desc" className="campo min-h-24" {...campo("description")} />
       </div>
+
+      {/* Referencia Buscalibre e Info editorial de la serie / tomo */}
+      <fieldset className="rounded-xl border border-humo p-4 space-y-3 bg-nube/30">
+        <legend className="px-2 text-sm font-medium text-tinta-suave">
+          Referencia Buscalibre e Info de la serie (Web + Marketplace + IG + Página FB)
+        </legend>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSeriesInfo((s) => ({ ...s, include_ref_price_in_desc: !s.include_ref_price_in_desc }))}
+            className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition-colors ${
+              seriesInfo.include_ref_price_in_desc
+                ? "bg-exito text-white"
+                : "bg-nube-hondo text-tinta-suave"
+            }`}
+          >
+            💰 Referencia Buscalibre: {seriesInfo.include_ref_price_in_desc ? "SÍ" : "NO"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSeriesInfo((s) => ({ ...s, include_series_info_in_desc: !s.include_series_info_in_desc }))}
+            className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition-colors ${
+              seriesInfo.include_series_info_in_desc
+                ? "bg-morado text-white"
+                : "bg-nube-hondo text-tinta-suave"
+            }`}
+          >
+            📖 Info de la serie / tomo: {seriesInfo.include_series_info_in_desc ? "SÍ" : "NO"}
+          </button>
+
+          <button
+            type="button"
+            disabled={buscandoInfo || !b.title.trim()}
+            onClick={async () => {
+              setBuscandoInfo(true);
+              setError(null);
+              try {
+                const catName = categorias?.find((c) => c.id === b.category_id)?.name ?? null;
+                const res = await api.post("/admin/series-info/lookup", {
+                  title: b.title.trim(),
+                  publisher: b.publisher.trim() || null,
+                  category_name: catName,
+                });
+                const d = res.data.series_info as Record<string, unknown>;
+                setSeriesInfo((prev) => ({
+                  ...prev,
+                  synopsis: String(d.synopsis ?? prev.synopsis ?? ""),
+                  genres: String(d.genres ?? prev.genres ?? ""),
+                  total_volumes: d.total_volumes ? String(d.total_volumes) : prev.total_volumes,
+                  series_status: String(d.series_status ?? prev.series_status ?? ""),
+                  edition_region: String(d.edition_region ?? prev.edition_region ?? ""),
+                  whakoom_url: String(d.whakoom_url ?? prev.whakoom_url ?? ""),
+                  listadomanga_url: String(d.listadomanga_url ?? ""),
+                  comics_db_url: String(d.comics_db_url ?? ""),
+                  anilist_url: String(d.anilist_url ?? ""),
+                }));
+              } catch (err) {
+                setError(mensajeError(err, "No se pudo consultar la info de la serie."));
+              } finally {
+                setBuscandoInfo(false);
+              }
+            }}
+            className="btn btn-secundario !py-1.5 !px-3 text-xs font-semibold ml-auto"
+          >
+            {buscandoInfo ? "Buscando…" : "🔍 Buscar info automática"}
+          </button>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-3 text-xs">
+          <div>
+            <label className="block text-[10px] font-semibold uppercase text-tinta-suave">Región edición</label>
+            <input className="campo !py-1 !text-xs" value={seriesInfo.edition_region} onChange={(e) => setSeriesInfo((s) => ({ ...s, edition_region: e.target.value }))} placeholder="Argentina / México / España" />
+          </div>
+          <div>
+            <label className="block text-[10px] font-semibold uppercase text-tinta-suave">Tomos totales serie</label>
+            <input type="number" min={1} className="campo !py-1 !text-xs" value={seriesInfo.total_volumes} onChange={(e) => setSeriesInfo((s) => ({ ...s, total_volumes: e.target.value }))} placeholder="Ej: 10" />
+          </div>
+          <div>
+            <label className="block text-[10px] font-semibold uppercase text-tinta-suave">Estado</label>
+            <input className="campo !py-1 !text-xs" value={seriesInfo.series_status} onChange={(e) => setSeriesInfo((s) => ({ ...s, series_status: e.target.value }))} placeholder="Finalizada / En publicación" />
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-[10px] font-semibold uppercase text-tinta-suave">Sinopsis / reseña breve</label>
+          <textarea rows={2} className="campo !py-1.5 !text-xs" value={seriesInfo.synopsis} onChange={(e) => setSeriesInfo((s) => ({ ...s, synopsis: e.target.value }))} placeholder="Breve descripción para el comprador…" />
+        </div>
+
+        <div className="grid gap-2 sm:grid-cols-2 text-xs">
+          <div>
+            <label className="block text-[10px] font-semibold uppercase text-tinta-suave">Géneros</label>
+            <input className="campo !py-1 !text-xs" value={seriesInfo.genres} onChange={(e) => setSeriesInfo((s) => ({ ...s, genres: e.target.value }))} placeholder="Acción, Aventura, Fantasía" />
+          </div>
+          <div>
+            <label className="block text-[10px] font-semibold uppercase text-tinta-suave">Link Whakoom (Arg/Mex/Esp/Cómics)</label>
+            <input type="url" className="campo !py-1 !text-xs font-mono" value={seriesInfo.whakoom_url} onChange={(e) => setSeriesInfo((s) => ({ ...s, whakoom_url: e.target.value }))} placeholder="https://www.whakoom.com/..." />
+          </div>
+          <div>
+            <label className="block text-[10px] font-semibold uppercase text-tinta-suave">Link Listado Manga (Ed. España)</label>
+            <input type="url" className="campo !py-1 !text-xs font-mono" value={seriesInfo.listadomanga_url} onChange={(e) => setSeriesInfo((s) => ({ ...s, listadomanga_url: e.target.value }))} placeholder="https://www.listadomanga.es/..." />
+          </div>
+          <div>
+            <label className="block text-[10px] font-semibold uppercase text-tinta-suave">Link Cómics (League of Comic Geeks)</label>
+            <input type="url" className="campo !py-1 !text-xs font-mono" value={seriesInfo.comics_db_url} onChange={(e) => setSeriesInfo((s) => ({ ...s, comics_db_url: e.target.value }))} placeholder="https://leagueofcomicgeeks.com/..." />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-2 pt-1">
+          <button
+            type="button"
+            className="btn btn-secundario !py-1 !px-2.5 text-[11px]"
+            onClick={() => {
+              const parts: string[] = [];
+              if (seriesInfo.include_series_info_in_desc) {
+                if (seriesInfo.synopsis.trim()) parts.push(`📖 Sobre la serie:\n${seriesInfo.synopsis.trim()}`);
+                const meta = [
+                  seriesInfo.genres.trim() ? `Géneros: ${seriesInfo.genres.trim()}` : "",
+                  seriesInfo.total_volumes ? `Tomos totales: ${seriesInfo.total_volumes}${seriesInfo.series_status ? ` (${seriesInfo.series_status})` : ""}` : "",
+                  seriesInfo.edition_region.trim() ? `Edición: ${seriesInfo.edition_region.trim()}` : "",
+                ].filter(Boolean);
+                if (meta.length) parts.push(meta.join(" · "));
+                const link = seriesInfo.custom_info_url.trim() || seriesInfo.whakoom_url.trim() || seriesInfo.listadomanga_url.trim() || seriesInfo.comics_db_url.trim();
+                if (link) parts.push(`Más info del tomo y serie: ${link}`);
+              }
+              if (seriesInfo.include_ref_price_in_desc && producto?.ref_total_price && producto.ref_total_price > (Number(b.price) || 0)) {
+                const sav = producto.savings_amount ?? producto.ref_total_price - (Number(b.price) || 0);
+                parts.push(
+                  `💰 Referencia Buscalibre: $${producto.ref_total_price.toLocaleString("es-CL")} — ¡Ahorras $${sav.toLocaleString("es-CL")} (${producto.savings_percent ?? 0}% menos)!` +
+                    (producto.ref_url ? `\nComparar: ${producto.ref_url}` : ""),
+                );
+              }
+              if (parts.length === 0) return;
+              const block = parts.join("\n");
+              setB((prev) => {
+                const cur = prev.description.trim();
+                const cleaned = cur
+                  .replace(/\n*📖 Sobre la serie:[\s\S]*?(?=\n\n|$)/g, "")
+                  .replace(/\n*💰 Referencia Buscalibre:[\s\S]*?(?=\n\n|$)/g, "")
+                  .trim();
+                return { ...prev, description: cleaned ? `${cleaned}\n\n${block}` : block };
+              });
+            }}
+          >
+            + Pegar bloques activos en la descripción
+          </button>
+        </div>
+      </fieldset>
 
       <EditorTomosLote
         tituloProducto={b.title}

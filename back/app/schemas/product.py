@@ -49,6 +49,26 @@ class LotItemOut(LotItemIn):
     position: int = 0
 
 
+class SeriesInfoIn(BaseModel):
+    synopsis: Optional[str] = Field(default=None, max_length=2000)
+    genres: Optional[str] = Field(default=None, max_length=300)
+    total_volumes: Optional[int] = Field(default=None, ge=1, le=500)
+    series_status: Optional[str] = Field(default=None, max_length=60)
+    edition_region: Optional[str] = Field(default=None, max_length=60)
+    whakoom_url: Optional[str] = Field(default=None, max_length=600)
+    listadomanga_url: Optional[str] = Field(default=None, max_length=600)
+    comics_db_url: Optional[str] = Field(default=None, max_length=600)
+    anilist_url: Optional[str] = Field(default=None, max_length=600)
+    custom_info_url: Optional[str] = Field(default=None, max_length=600)
+    source: Optional[str] = Field(default="manual", max_length=20)
+    include_ref_price_in_desc: bool = True
+    include_series_info_in_desc: bool = True
+
+
+class SeriesInfoOut(SeriesInfoIn):
+    pass
+
+
 class ProductCreate(BaseModel):
     sku: str = Field(min_length=1, max_length=40)
     title: str = Field(min_length=1, max_length=200)
@@ -62,6 +82,7 @@ class ProductCreate(BaseModel):
     stock: int = Field(default=0, ge=0)
     extra_images: list[str] = Field(default_factory=list)
     lot_items: list[LotItemIn] = Field(default_factory=list)
+    series_info: Optional[SeriesInfoIn] = None
     publish_facebook: bool = False
     publish_instagram: bool = False
 
@@ -78,6 +99,7 @@ class ProductUpdate(BaseModel):
     is_active: Optional[bool] = None
     extra_images: Optional[list[str]] = None
     lot_items: Optional[list[LotItemIn]] = None
+    series_info: Optional[SeriesInfoIn] = None
     render_sold_marks: bool = True
     sync_facebook: bool = True
     sync_instagram: bool = True
@@ -108,6 +130,7 @@ class ProductOut(BaseModel):
     savings_percent: Optional[int] = None
     ref_url: Optional[str] = None
     ref_volumes_count: int = 0
+    series_info: Optional[SeriesInfoOut] = None
     is_active: bool
     created_at: datetime
 

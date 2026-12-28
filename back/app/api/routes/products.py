@@ -405,6 +405,7 @@ def _product_out(
     lot_items: list[dict] | None = None,
     original_cover_url: str | None = None,
     affiliate_id: str | None = None,
+    series_info: dict | None = None,
 ) -> ProductOut:
     from app.api.routes.reference_pricing import compute_ref_metrics
 
@@ -436,6 +437,7 @@ def _product_out(
         savings_percent=ref_m["savings_percent"],
         ref_url=ref_m["ref_url"],
         ref_volumes_count=ref_m["ref_volumes_count"],
+        series_info=series_info,
         is_active=p.is_active,
         created_at=p.created_at,
     )
@@ -512,9 +514,17 @@ def list_products(
     ratings = _ratings_for(db, [p.id for p in items])
     aff_id = _active_affiliate_id(db)
     lot_map = _lot_items_map_for(db, [p.id for p in items], affiliate_id=aff_id)
+    from app.api.routes.series_info import _series_info_map_for
+    si_map = _series_info_map_for(db, [p.id for p in items])
 
     out_items = [
-        _product_out(p, *ratings.get(p.id, (None, 0)), lot_items=lot_map.get(p.id, []), affiliate_id=aff_id)
+        _product_out(
+            p,
+            *ratings.get(p.id, (None, 0)),
+            lot_items=lot_map.get(p.id, []),
+            affiliate_id=aff_id,
+            series_info=si_map.get(p.id),
+        )
         for p in items
     ]
 
@@ -708,8 +718,11 @@ def list_products_admin(
     )
     ratings = _ratings_for(db, [p.id for p in items])
     gallery_map = _gallery_map_for(db, [p.id for p in items])
-    lot_map = _lot_items_map_for(db, [p.id for p in items])
+    aff_id = _active_affiliate_id(db)
+    lot_map = _lot_items_map_for(db, [p.id for p in items], affiliate_id=aff_id)
     orig_map = _originals_map_for(db, [p.id for p in items])
+    from app.api.routes.series_info import _series_info_map_for
+    si_map = _series_info_map_for(db, [p.id for p in items])
     chan_rows = _load_channel_rows(db, [p.sku for p in items])
 
     out_items = []
@@ -727,6 +740,8 @@ def list_products_admin(
                 channels=ch_dict,
                 lot_items=lot_map.get(p.id, []),
                 original_cover_url=orig_map.get(p.id),
+                affiliate_id=aff_id,
+                series_info=si_map.get(p.id),
             )
         )
 
@@ -815,7 +830,9 @@ def get_product(sku_or_id: str, db: Session = Depends(get_db)):
     aff_id = _active_affiliate_id(db)
     lot_items = _lot_items_map_for(db, [product.id], affiliate_id=aff_id).get(product.id, [])
     orig_url = _originals_map_for(db, [product.id]).get(product.id)
-    return _product_out(product, *rating, extra_images=extra, lot_items=lot_items, original_cover_url=orig_url, affiliate_id=aff_id)
+    from app.api.routes.series_info import _series_info_map_for
+    si = _series_info_map_for(db, [product.id]).get(product.id)
+    return _product_out(product, *rating, extra_images=extra, lot_items=lot_items, original_cover_url=orig_url, affiliate_id=aff_id, series_info=si)
 
 
 # ─── Admin routes ───
@@ -829,7 +846,7 @@ def create_product(
     if db.query(Product).filter(Product.sku == payload.sku).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "El SKU ya existe")
 
-    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "lot_items", "publish_facebook", "publish_instagram"}))
+    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "lot_items", "series_info", "publish_facebook", "publish_instagram"}))
     db.add(product)
     db.flush()
 
@@ -850,6 +867,10 @@ def create_product(
             marked = _render_marked_cover(orig_url, product.sku, sold_with_pos)
             if marked:
                 product.cover_url = marked
+    saved_si = None
+    if payload.series_info is not None:
+        from app.api.routes.series_info import upsert_series_info
+        saved_si = upsert_series_info(db, product.id, payload.series_info.model_dump())
     db.commit()
     db.refresh(product)
 
@@ -895,7 +916,7 @@ def create_product(
         except Exception:  # noqa: BLE001
             pass
 
-    return _product_out(product, extra_images=extra_clean, lot_items=saved_lot, original_cover_url=orig_url)
+    return _product_out(product, extra_images=extra_clean, lot_items=saved_lot, original_cover_url=orig_url, series_info=saved_si)
 
 
 @router.patch("/admin/{product_id}", response_model=ProductOut)
@@ -919,6 +940,7 @@ def update_product(
     sync_instagram = data.pop("sync_instagram", True)
     extra_images_in = data.pop("extra_images", None)
     lot_items_in = data.pop("lot_items", None)
+    series_info_in = data.pop("series_info", None)
     render_sold_marks = data.pop("render_sold_marks", True)
     was_active = bool(product.is_active)
     old_title = product.title
@@ -969,11 +991,21 @@ def update_product(
     else:
         saved_lot = _lot_items_map_for(db, [product.id]).get(product.id, [])
 
+    series_info_changed = False
+    saved_si = None
+    if series_info_in is not None:
+        from app.api.routes.series_info import upsert_series_info
+        saved_si = upsert_series_info(db, product.id, series_info_in)
+        series_info_changed = True
+    else:
+        from app.api.routes.series_info import _series_info_map_for
+        saved_si = _series_info_map_for(db, [product.id]).get(product.id)
+
     db.commit()
     db.refresh(product)
 
     cover_changed = (old_cover != product.cover_url or gallery_changed)
-    any_change = cover_changed or lot_items_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url"))
+    any_change = cover_changed or lot_items_changed or series_info_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url"))
     if sync_facebook and any_change:
         try:
             from app.api.routes.admin_channels import sync_product_edit_to_facebook
@@ -1022,7 +1054,7 @@ def update_product(
             pass
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
-    return _product_out(product, *rating, extra_images=new_gallery, lot_items=saved_lot, original_cover_url=orig_url)
+    return _product_out(product, *rating, extra_images=new_gallery, lot_items=saved_lot, original_cover_url=orig_url, series_info=saved_si)
 
 
 @router.delete("/admin/{product_id}", status_code=204)

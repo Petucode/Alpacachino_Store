@@ -39,6 +39,20 @@ interface Product {
   savings_percent?: number | null;
   ref_url?: string | null;
   ref_volumes_count?: number;
+  series_info?: {
+    synopsis?: string | null;
+    genres?: string | null;
+    total_volumes?: number | null;
+    series_status?: string | null;
+    edition_region?: string | null;
+    whakoom_url?: string | null;
+    listadomanga_url?: string | null;
+    comics_db_url?: string | null;
+    anilist_url?: string | null;
+    custom_info_url?: string | null;
+    include_ref_price_in_desc?: boolean;
+    include_series_info_in_desc?: boolean;
+  } | null;
   category: { name: string } | null;
   inventory_quantity: number;
   inventory_reserved: number;
@@ -196,7 +210,8 @@ export default function ProductDetail() {
             {clp(producto.price)}
           </p>
 
-          {typeof producto.ref_total_price === "number" &&
+          {producto.series_info?.include_ref_price_in_desc !== false &&
+            typeof producto.ref_total_price === "number" &&
             producto.ref_total_price > Number(producto.price) && (
               <div className="mt-3 rounded-xl border border-exito/30 bg-exito-tenue/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-0.5 text-sm">
@@ -328,7 +343,9 @@ export default function ProductDetail() {
                           {clp(Number(t.unit_price))}
                         </span>
                       )}
-                      {typeof t.ref_price === "number" && t.ref_price > 0 && (
+                      {producto.series_info?.include_ref_price_in_desc !== false &&
+                        typeof t.ref_price === "number" &&
+                        t.ref_price > 0 && (
                         <span className="text-[11px] text-tinta-suave whitespace-nowrap">
                           Ref. <span className="line-through">{clp(t.ref_price)}</span>
                           {!t.is_sold && Number(t.unit_price) > 0 && t.ref_price > Number(t.unit_price) && (
@@ -338,7 +355,7 @@ export default function ProductDetail() {
                           )}
                         </span>
                       )}
-                      {t.ref_url && (
+                      {producto.series_info?.include_ref_price_in_desc !== false && t.ref_url && (
                         <a
                           href={t.ref_url}
                           target="_blank"
@@ -361,6 +378,81 @@ export default function ProductDetail() {
               </ul>
             </div>
           )}
+
+          {producto.series_info &&
+            producto.series_info.include_series_info_in_desc !== false &&
+            (producto.series_info.synopsis ||
+              producto.series_info.whakoom_url ||
+              producto.series_info.listadomanga_url ||
+              producto.series_info.comics_db_url ||
+              producto.series_info.custom_info_url) && (
+              <div className="panel mt-6 p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-display text-lg font-extrabold">📖 Sobre la serie y ficha editorial</h2>
+                  <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+                    {producto.series_info.edition_region && (
+                      <span className="rounded-full bg-morado-tenue px-2.5 py-0.5 text-morado-texto">
+                        Edición {producto.series_info.edition_region}
+                      </span>
+                    )}
+                    {producto.series_info.total_volumes && (
+                      <span className="rounded-full bg-nube-hondo px-2.5 py-0.5 text-tinta">
+                        {producto.series_info.total_volumes} tomos
+                      </span>
+                    )}
+                    {producto.series_info.series_status && (
+                      <span className="rounded-full bg-exito-tenue px-2.5 py-0.5 text-exito">
+                        {producto.series_info.series_status}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {producto.series_info.synopsis && (
+                  <p className="text-sm leading-relaxed text-tinta-suave">
+                    {producto.series_info.synopsis}
+                  </p>
+                )}
+
+                {producto.series_info.genres && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {producto.series_info.genres.split(",").map((g) => (
+                      <span key={g.trim()} className="rounded-full border border-humo bg-nube/60 px-2.5 py-0.5 text-[11px] text-tinta-suave">
+                        {g.trim()}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {producto.series_info.custom_info_url && (
+                    <a href={producto.series_info.custom_info_url} target="_blank" rel="noopener noreferrer" className="btn btn-primario !py-1.5 !px-3 text-xs">
+                      Ficha de la serie ↗
+                    </a>
+                  )}
+                  {producto.series_info.whakoom_url && (
+                    <a href={producto.series_info.whakoom_url} target="_blank" rel="noopener noreferrer" className="btn btn-secundario !py-1.5 !px-3 text-xs">
+                      Whakoom (Arg/Mex/Esp/Cómics) ↗
+                    </a>
+                  )}
+                  {producto.series_info.listadomanga_url && (
+                    <a href={producto.series_info.listadomanga_url} target="_blank" rel="noopener noreferrer" className="btn btn-secundario !py-1.5 !px-3 text-xs">
+                      Listado Manga (Esp) ↗
+                    </a>
+                  )}
+                  {producto.series_info.comics_db_url && (
+                    <a href={producto.series_info.comics_db_url} target="_blank" rel="noopener noreferrer" className="btn btn-secundario !py-1.5 !px-3 text-xs">
+                      League of Comic Geeks ↗
+                    </a>
+                  )}
+                  {producto.series_info.anilist_url && (
+                    <a href={producto.series_info.anilist_url} target="_blank" rel="noopener noreferrer" className="btn btn-secundario !py-1.5 !px-3 text-xs">
+                      AniList ↗
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
 
           {producto.description && (
             <div className="mt-8">
