@@ -22,7 +22,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session, joinedload
 
@@ -32,7 +32,7 @@ from app.models.product import Product
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/admin/integrations/buscalibre", tags=["buscalibre"])
+router = APIRouter(tags=["buscalibre"])
 
 DEFAULT_AFFILIATE_ID = "eca8fc2a1ffd96a20372"
 
@@ -90,9 +90,60 @@ CREATE TABLE IF NOT EXISTS reference_pricing_config (
     show_on_catalog boolean NOT NULL DEFAULT true,
     show_affiliate_links boolean NOT NULL DEFAULT true,
     editorial_defaults_json text NOT NULL,
+    check_schedule text NOT NULL DEFAULT 'manual',
+    commission_rate_pct numeric(5,2) NOT NULL DEFAULT 5.00,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 """
+_EXTRA_DDLS = [
+    "ALTER TABLE reference_pricing_config ADD COLUMN IF NOT EXISTS check_schedule text NOT NULL DEFAULT 'manual'",
+    "ALTER TABLE reference_pricing_config ADD COLUMN IF NOT EXISTS commission_rate_pct numeric(5,2) NOT NULL DEFAULT 5.00",
+    """
+    CREATE TABLE IF NOT EXISTS buscalibre_affiliate_clicks (
+        id serial PRIMARY KEY,
+        sku text,
+        product_title text,
+        volume_label text,
+        source text NOT NULL DEFAULT 'product_banner',
+        is_sold_item boolean NOT NULL DEFAULT false,
+        target_url text,
+        clicked_at timestamptz NOT NULL DEFAULT now()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS buscalibre_affiliate_payouts (
+        id serial PRIMARY KEY,
+        period_label text NOT NULL,
+        reported_clicks integer NOT NULL DEFAULT 0,
+        confirmed_sales integer NOT NULL DEFAULT 0,
+        commission_clp integer NOT NULL DEFAULT 0,
+        status text NOT NULL DEFAULT 'pendiente',
+        notes text,
+        created_at timestamptz NOT NULL DEFAULT now()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS buscalibre_watchlist (
+        id serial PRIMARY KEY,
+        title text NOT NULL,
+        volume_label text,
+        publisher text,
+        isbn text,
+        source text NOT NULL DEFAULT 'manual',
+        target_price_clp integer NOT NULL DEFAULT 9000,
+        last_seen_price_clp integer,
+        discount_pct integer,
+        buscalibre_url text,
+        status text NOT NULL DEFAULT 'watching',
+        notes text,
+        last_checked_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now()
+    )
+    """,
+    "ALTER TABLE buscalibre_affiliate_clicks ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE buscalibre_affiliate_payouts ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE buscalibre_watchlist ENABLE ROW LEVEL SECURITY",
+]
 _ddl_done = False
 
 
@@ -102,6 +153,8 @@ def ensure_ref_pricing_table(db: Session) -> None:
         return
     db.execute(text(_CFG_DDL))
     db.execute(text("ALTER TABLE reference_pricing_config ENABLE ROW LEVEL SECURITY"))
+    for stmt in _EXTRA_DDLS:
+        db.execute(text(stmt))
     row = db.execute(text("SELECT id FROM reference_pricing_config WHERE id = 1")).first()
     if not row:
         db.execute(
@@ -119,7 +172,8 @@ def get_ref_pricing_config(db: Session) -> dict:
     ensure_ref_pricing_table(db)
     row = db.execute(
         text(
-            "SELECT affiliate_id, show_on_catalog, show_affiliate_links, editorial_defaults_json, updated_at "
+            "SELECT affiliate_id, show_on_catalog, show_affiliate_links, editorial_defaults_json, "
+            "       COALESCE(check_schedule, 'manual'), COALESCE(commission_rate_pct, 5.00), updated_at "
             "FROM reference_pricing_config WHERE id = 1"
         )
     ).first()
@@ -129,6 +183,8 @@ def get_ref_pricing_config(db: Session) -> dict:
             "show_on_catalog": True,
             "show_affiliate_links": True,
             "editorial_defaults": dict(DEFAULT_EDITORIAL_PRICES),
+            "check_schedule": "manual",
+            "commission_rate_pct": 5.0,
             "updated_at": None,
         }
     try:
@@ -148,7 +204,9 @@ def get_ref_pricing_config(db: Session) -> dict:
         "show_on_catalog": bool(row[1]),
         "show_affiliate_links": bool(row[2]),
         "editorial_defaults": merged,
-        "updated_at": row[4].isoformat() if row[4] else None,
+        "check_schedule": str(row[4] or "manual"),
+        "commission_rate_pct": float(row[5] if row[5] is not None else 5.0),
+        "updated_at": row[6].isoformat() if row[6] else None,
     }
 
 
@@ -543,13 +601,63 @@ class RefPricingConfigUpdate(BaseModel):
     show_on_catalog: Optional[bool] = None
     show_affiliate_links: Optional[bool] = None
     editorial_defaults: Optional[dict[str, int]] = None
+    check_schedule: Optional[str] = Field(default=None, pattern="^(manual|daily|weekly)$")
+    commission_rate_pct: Optional[float] = Field(default=None, ge=0, le=50)
 
 
 class AutoPopulateBody(BaseModel):
     overwrite_editorial: bool = False
 
 
-@router.get("/status")
+class TrackClickBody(BaseModel):
+    sku: Optional[str] = Field(default=None, max_length=60)
+    product_title: Optional[str] = Field(default=None, max_length=220)
+    volume_label: Optional[str] = Field(default=None, max_length=100)
+    source: str = Field(default="product_banner", max_length=40)
+    is_sold_item: bool = False
+    target_url: Optional[str] = Field(default=None, max_length=700)
+
+
+class PayoutCreateBody(BaseModel):
+    period_label: str = Field(..., min_length=2, max_length=60)
+    reported_clicks: int = Field(default=0, ge=0)
+    confirmed_sales: int = Field(default=0, ge=0)
+    commission_clp: int = Field(default=0, ge=0)
+    status: str = Field(default="pendiente", pattern="^(pendiente|pagado)$")
+    notes: Optional[str] = Field(default=None, max_length=400)
+
+
+class BuildLinkBody(BaseModel):
+    raw_url_or_query: str = Field(..., min_length=1, max_length=500)
+    volume_label: Optional[str] = Field(default=None, max_length=80)
+    publisher: Optional[str] = Field(default=None, max_length=80)
+
+
+class WatchlistCreateBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    volume_label: Optional[str] = Field(default=None, max_length=80)
+    publisher: Optional[str] = Field(default=None, max_length=100)
+    isbn: Optional[str] = Field(default=None, max_length=30)
+    source: str = Field(default="manual", max_length=40)
+    target_price_clp: int = Field(default=9000, ge=0)
+    last_seen_price_clp: Optional[int] = Field(default=None, ge=0)
+    buscalibre_url: Optional[str] = Field(default=None, max_length=600)
+    notes: Optional[str] = Field(default=None, max_length=400)
+
+
+class WatchlistUpdateBody(BaseModel):
+    target_price_clp: Optional[int] = Field(default=None, ge=0)
+    last_seen_price_clp: Optional[int] = Field(default=None, ge=0)
+    buscalibre_url: Optional[str] = Field(default=None, max_length=600)
+    status: Optional[str] = Field(default=None, pattern="^(watching|deal_found|bought|paused)$")
+    notes: Optional[str] = Field(default=None, max_length=400)
+
+
+class WatchlistBulkBody(BaseModel):
+    items: list[WatchlistCreateBody] = Field(..., min_length=1, max_length=50)
+
+
+@router.get("/admin/integrations/buscalibre/status")
 def get_buscalibre_status(db: Session = Depends(get_db), _=Depends(require_admin)):
     from app.api.routes.products import ensure_lot_items_table
 
@@ -584,6 +692,20 @@ def get_buscalibre_status(db: Session = Depends(get_db), _=Depends(require_admin
     total_savings = max(0, total_ref_val - total_store_val)
     avg_pct = int(round((total_savings / total_ref_val) * 100)) if total_ref_val > 0 and total_savings > 0 else 0
 
+    aff_row = db.execute(
+        text(
+            "SELECT "
+            "  (SELECT count(*) FROM buscalibre_affiliate_clicks), "
+            "  (SELECT count(*) FROM buscalibre_affiliate_clicks WHERE clicked_at >= now() - interval '7 days'), "
+            "  (SELECT count(*) FROM buscalibre_affiliate_clicks WHERE clicked_at >= now() - interval '30 days'), "
+            "  (SELECT count(*) FROM buscalibre_affiliate_clicks WHERE is_sold_item = true), "
+            "  (SELECT COALESCE(sum(commission_clp), 0) FROM buscalibre_affiliate_payouts), "
+            "  (SELECT COALESCE(sum(confirmed_sales), 0) FROM buscalibre_affiliate_payouts), "
+            "  (SELECT count(*) FROM buscalibre_watchlist WHERE status IN ('watching', 'deal_found')), "
+            "  (SELECT count(*) FROM buscalibre_watchlist WHERE status = 'deal_found')"
+        )
+    ).first()
+
     return {
         "config": cfg,
         "summary": {
@@ -596,11 +718,22 @@ def get_buscalibre_status(db: Session = Depends(get_db), _=Depends(require_admin
             "total_savings": total_savings,
             "avg_savings_percent": avg_pct,
         },
+        "affiliate_stats": {
+            "clicks_total": int(aff_row[0] or 0) if aff_row else 0,
+            "clicks_7d": int(aff_row[1] or 0) if aff_row else 0,
+            "clicks_30d": int(aff_row[2] or 0) if aff_row else 0,
+            "clicks_sold_items": int(aff_row[3] or 0) if aff_row else 0,
+            "total_commission_clp": int(aff_row[4] or 0) if aff_row else 0,
+            "confirmed_sales_total": int(aff_row[5] or 0) if aff_row else 0,
+            "watchlist_total": int(aff_row[6] or 0) if aff_row else 0,
+            "watchlist_deals": int(aff_row[7] or 0) if aff_row else 0,
+        },
         "affiliate_home_url": f"https://www.buscalibre.cl?afiliado={cfg['affiliate_id']}",
+        "affiliate_portal_url": "https://www.buscalibre.cl/afiliados",
     }
 
 
-@router.put("/config")
+@router.put("/admin/integrations/buscalibre/config")
 def update_buscalibre_config(
     body: RefPricingConfigUpdate = Body(...),
     db: Session = Depends(get_db),
@@ -611,6 +744,12 @@ def update_buscalibre_config(
     new_aff = (data.get("affiliate_id") or cfg["affiliate_id"]).strip() or DEFAULT_AFFILIATE_ID
     show_cat = cfg["show_on_catalog"] if data.get("show_on_catalog") is None else bool(data["show_on_catalog"])
     show_lnk = cfg["show_affiliate_links"] if data.get("show_affiliate_links") is None else bool(data["show_affiliate_links"])
+    new_sched = data.get("check_schedule") or cfg.get("check_schedule") or "manual"
+    new_comm = (
+        float(data["commission_rate_pct"])
+        if data.get("commission_rate_pct") is not None
+        else float(cfg.get("commission_rate_pct") or 5.0)
+    )
     new_defs = cfg["editorial_defaults"]
     if isinstance(data.get("editorial_defaults"), dict):
         merged = dict(new_defs)
@@ -625,7 +764,8 @@ def update_buscalibre_config(
         text(
             "UPDATE reference_pricing_config SET "
             "  affiliate_id = :aff, show_on_catalog = :sc, show_affiliate_links = :sl, "
-            "  editorial_defaults_json = :defs, updated_at = now() "
+            "  editorial_defaults_json = :defs, check_schedule = :sched, "
+            "  commission_rate_pct = :comm, updated_at = now() "
             "WHERE id = 1"
         ),
         {
@@ -633,10 +773,11 @@ def update_buscalibre_config(
             "sc": show_cat,
             "sl": show_lnk,
             "defs": json.dumps(new_defs, ensure_ascii=False),
+            "sched": new_sched,
+            "comm": round(new_comm, 2),
         },
     )
 
-    # Si cambió el código de afiliado, actualizar enlaces ya guardados
     if new_aff != cfg["affiliate_id"]:
         rows = db.execute(text("SELECT id, ref_url FROM product_lot_items WHERE ref_url IS NOT NULL AND ref_url LIKE '%buscalibre%'")).all()
         for r_id, r_url in rows:
@@ -644,10 +785,17 @@ def update_buscalibre_config(
             db.execute(text("UPDATE product_lot_items SET ref_url = :u WHERE id = :id"), {"u": upd, "id": r_id})
 
     db.commit()
-    return {"ok": True, "affiliate_id": new_aff, "show_on_catalog": show_cat, "show_affiliate_links": show_lnk}
+    return {
+        "ok": True,
+        "affiliate_id": new_aff,
+        "show_on_catalog": show_cat,
+        "show_affiliate_links": show_lnk,
+        "check_schedule": new_sched,
+        "commission_rate_pct": round(new_comm, 2),
+    }
 
 
-@router.post("/auto-populate")
+@router.post("/admin/integrations/buscalibre/auto-populate")
 def auto_populate_all_buscalibre(
     body: AutoPopulateBody = Body(default=AutoPopulateBody()),
     db: Session = Depends(get_db),
@@ -680,7 +828,7 @@ def auto_populate_all_buscalibre(
     }
 
 
-@router.get("/export-excel")
+@router.get("/admin/integrations/buscalibre/export-excel")
 def export_buscalibre_excel(db: Session = Depends(get_db), _=Depends(require_admin)):
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -734,7 +882,7 @@ def export_buscalibre_excel(db: Session = Depends(get_db), _=Depends(require_adm
     )
 
 
-@router.post("/import-excel")
+@router.post("/admin/integrations/buscalibre/import-excel")
 async def import_buscalibre_excel(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
@@ -781,3 +929,543 @@ async def import_buscalibre_excel(
             skipped += 1
     db.commit()
     return {"ok": True, "updated": updated, "skipped": skipped}
+
+
+# ── Tracking propio de clics afiliados (público) ─────────────────────────────
+
+
+@router.post("/buscalibre/track-click")
+def track_buscalibre_click(body: TrackClickBody = Body(...), db: Session = Depends(get_db)):
+    """Registra clics salientes hacia Buscalibre desde la tienda sin bloquear al comprador."""
+    try:
+        ensure_ref_pricing_table(db)
+        if not body.sku and not body.target_url and not body.product_title:
+            return {"ok": False}
+        db.execute(
+            text(
+                "INSERT INTO buscalibre_affiliate_clicks "
+                "  (sku, product_title, volume_label, source, is_sold_item, target_url) "
+                "VALUES (:sku, :title, :vol, :src, :sold, :url)"
+            ),
+            {
+                "sku": (body.sku or "").strip()[:60] or None,
+                "title": (body.product_title or "").strip()[:220] or None,
+                "vol": (body.volume_label or "").strip()[:100] or None,
+                "src": (body.source or "product_banner").strip()[:40],
+                "sold": bool(body.is_sold_item),
+                "url": (body.target_url or "").strip()[:700] or None,
+            },
+        )
+        db.commit()
+        return {"ok": True}
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        return {"ok": False}
+
+
+# ── Analítica, comisiones y generador de enlaces afiliados ───────────────────
+
+
+@router.get("/admin/integrations/buscalibre/analytics")
+def buscalibre_analytics(db: Session = Depends(get_db), _=Depends(require_admin)):
+    ensure_ref_pricing_table(db)
+    t_row = db.execute(
+        text(
+            "SELECT "
+            "  count(*) FILTER (WHERE clicked_at >= date_trunc('day', now())), "
+            "  count(*) FILTER (WHERE clicked_at >= now() - interval '7 days'), "
+            "  count(*) FILTER (WHERE clicked_at >= now() - interval '30 days'), "
+            "  count(*), "
+            "  count(*) FILTER (WHERE is_sold_item = true) "
+            "FROM buscalibre_affiliate_clicks"
+        )
+    ).first()
+
+    src_rows = db.execute(
+        text(
+            "SELECT source, count(*) FROM buscalibre_affiliate_clicks "
+            "WHERE clicked_at >= now() - interval '30 days' "
+            "GROUP BY source ORDER BY count(*) DESC"
+        )
+    ).all()
+
+    top_rows = db.execute(
+        text(
+            "SELECT COALESCE(sku, '—'), COALESCE(max(product_title), 'Sin título'), "
+            "       count(*) AS cnt, max(clicked_at) AS last_at, "
+            "       count(*) FILTER (WHERE is_sold_item = true) AS sold_cnt "
+            "FROM buscalibre_affiliate_clicks "
+            "WHERE clicked_at >= now() - interval '30 days' "
+            "GROUP BY sku ORDER BY cnt DESC LIMIT 12"
+        )
+    ).all()
+
+    daily_rows = db.execute(
+        text(
+            "SELECT to_char(date_trunc('day', clicked_at), 'YYYY-MM-DD') AS d, count(*) "
+            "FROM buscalibre_affiliate_clicks "
+            "WHERE clicked_at >= now() - interval '14 days' "
+            "GROUP BY d ORDER BY d ASC"
+        )
+    ).all()
+
+    payout_rows = db.execute(
+        text(
+            "SELECT id, period_label, reported_clicks, confirmed_sales, commission_clp, status, notes, created_at "
+            "FROM buscalibre_affiliate_payouts ORDER BY id DESC LIMIT 30"
+        )
+    ).all()
+
+    total_comm = sum(int(r[4] or 0) for r in payout_rows)
+    total_sales = sum(int(r[3] or 0) for r in payout_rows)
+
+    return {
+        "totals": {
+            "clicks_today": int(t_row[0] or 0) if t_row else 0,
+            "clicks_7d": int(t_row[1] or 0) if t_row else 0,
+            "clicks_30d": int(t_row[2] or 0) if t_row else 0,
+            "clicks_total": int(t_row[3] or 0) if t_row else 0,
+            "clicks_sold_items": int(t_row[4] or 0) if t_row else 0,
+        },
+        "by_source": [{"source": r[0], "clicks": int(r[1] or 0)} for r in src_rows],
+        "top_products": [
+            {
+                "sku": r[0],
+                "title": r[1],
+                "clicks": int(r[2] or 0),
+                "last_click_at": r[3].isoformat() if r[3] else None,
+                "sold_clicks": int(r[4] or 0),
+            }
+            for r in top_rows
+        ],
+        "daily_clicks": [{"date": r[0], "clicks": int(r[1] or 0)} for r in daily_rows],
+        "payouts": [
+            {
+                "id": r[0],
+                "period_label": r[1],
+                "reported_clicks": int(r[2] or 0),
+                "confirmed_sales": int(r[3] or 0),
+                "commission_clp": int(r[4] or 0),
+                "status": r[5],
+                "notes": r[6],
+                "created_at": r[7].isoformat() if r[7] else None,
+            }
+            for r in payout_rows
+        ],
+        "payout_totals": {
+            "total_commission_clp": total_comm,
+            "total_sales": total_sales,
+        },
+    }
+
+
+@router.post("/admin/integrations/buscalibre/payouts")
+def buscalibre_add_payout(
+    body: PayoutCreateBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    ensure_ref_pricing_table(db)
+    pid = db.execute(
+        text(
+            "INSERT INTO buscalibre_affiliate_payouts "
+            "  (period_label, reported_clicks, confirmed_sales, commission_clp, status, notes) "
+            "VALUES (:p, :cl, :sa, :co, :st, :no) RETURNING id"
+        ),
+        {
+            "p": body.period_label.strip(),
+            "cl": body.reported_clicks,
+            "sa": body.confirmed_sales,
+            "co": body.commission_clp,
+            "st": body.status,
+            "no": (body.notes or "").strip() or None,
+        },
+    ).scalar()
+    db.commit()
+    return {"ok": True, "id": pid}
+
+
+@router.delete("/admin/integrations/buscalibre/payouts/{payout_id}")
+def buscalibre_delete_payout(
+    payout_id: int, db: Session = Depends(get_db), _=Depends(require_admin)
+):
+    ensure_ref_pricing_table(db)
+    db.execute(text("DELETE FROM buscalibre_affiliate_payouts WHERE id = :id"), {"id": payout_id})
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/admin/integrations/buscalibre/build-link")
+def buscalibre_build_link(
+    body: BuildLinkBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    cfg = get_ref_pricing_config(db)
+    raw = body.raw_url_or_query.strip()
+    if raw.lower().startswith(("http://", "https://")) and "buscalibre" in raw.lower():
+        url = ensure_buscalibre_affiliate_url(raw, cfg["affiliate_id"])
+    else:
+        url = build_buscalibre_search_url(
+            raw, body.volume_label, body.publisher, affiliate_id=cfg["affiliate_id"]
+        )
+    return {"ok": True, "affiliate_id": cfg["affiliate_id"], "url": url}
+
+
+# ── Radar de ofertas y productos faltantes ───────────────────────────────────
+
+
+@router.get("/admin/integrations/buscalibre/watchlist")
+def buscalibre_list_watchlist(db: Session = Depends(get_db), _=Depends(require_admin)):
+    ensure_ref_pricing_table(db)
+    rows = db.execute(
+        text(
+            "SELECT id, title, volume_label, publisher, isbn, source, target_price_clp, "
+            "       last_seen_price_clp, discount_pct, buscalibre_url, status, notes, "
+            "       last_checked_at, created_at "
+            "FROM buscalibre_watchlist "
+            "ORDER BY (CASE WHEN status = 'deal_found' THEN 0 WHEN status = 'watching' THEN 1 ELSE 2 END), id DESC"
+        )
+    ).all()
+    return {
+        "items": [
+            {
+                "id": r[0],
+                "title": r[1],
+                "volume_label": r[2],
+                "publisher": r[3],
+                "isbn": r[4],
+                "source": r[5],
+                "target_price_clp": int(r[6] or 0),
+                "last_seen_price_clp": int(r[7]) if r[7] is not None else None,
+                "discount_pct": int(r[8]) if r[8] is not None else None,
+                "buscalibre_url": r[9],
+                "status": r[10],
+                "notes": r[11],
+                "last_checked_at": r[12].isoformat() if r[12] else None,
+                "created_at": r[13].isoformat() if r[13] else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+def _insert_watchlist_item(db: Session, cfg: dict, body: WatchlistCreateBody) -> int:
+    aff = cfg["affiliate_id"]
+    url = (
+        ensure_buscalibre_affiliate_url(body.buscalibre_url, aff)
+        if body.buscalibre_url and body.buscalibre_url.strip()
+        else build_buscalibre_search_url(body.title, body.volume_label, body.publisher, affiliate_id=aff)
+    )
+    status = "watching"
+    disc = None
+    if body.last_seen_price_clp is not None and body.last_seen_price_clp > 0:
+        if body.last_seen_price_clp <= body.target_price_clp:
+            status = "deal_found"
+        retail = estimate_volume_ref_price(
+            title=body.title,
+            publisher=body.publisher,
+            editorial_defaults=cfg["editorial_defaults"],
+        )
+        if retail > body.last_seen_price_clp:
+            disc = int(round(((retail - body.last_seen_price_clp) / retail) * 100))
+
+    return int(
+        db.execute(
+            text(
+                "INSERT INTO buscalibre_watchlist "
+                "  (title, volume_label, publisher, isbn, source, target_price_clp, "
+                "   last_seen_price_clp, discount_pct, buscalibre_url, status, notes, last_checked_at) "
+                "VALUES (:t, :v, :p, :isbn, :src, :tp, :lsp, :disc, :url, :st, :no, "
+                "        CASE WHEN :lsp IS NOT NULL THEN now() ELSE NULL END) "
+                "RETURNING id"
+            ),
+            {
+                "t": body.title.strip(),
+                "v": (body.volume_label or "").strip() or None,
+                "p": (body.publisher or "").strip() or None,
+                "isbn": (body.isbn or "").strip() or None,
+                "src": (body.source or "manual").strip()[:40],
+                "tp": int(body.target_price_clp),
+                "lsp": body.last_seen_price_clp,
+                "disc": disc,
+                "url": url,
+                "st": status,
+                "no": (body.notes or "").strip() or None,
+            },
+        ).scalar()
+    )
+
+
+@router.post("/admin/integrations/buscalibre/watchlist")
+def buscalibre_add_watchlist(
+    body: WatchlistCreateBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    cfg = get_ref_pricing_config(db)
+    wid = _insert_watchlist_item(db, cfg, body)
+    db.commit()
+    return {"ok": True, "id": wid}
+
+
+@router.post("/admin/integrations/buscalibre/watchlist/bulk")
+def buscalibre_bulk_watchlist(
+    body: WatchlistBulkBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    cfg = get_ref_pricing_config(db)
+    ids = [_insert_watchlist_item(db, cfg, item) for item in body.items]
+    db.commit()
+    return {"ok": True, "added": len(ids), "ids": ids}
+
+
+@router.patch("/admin/integrations/buscalibre/watchlist/{item_id}")
+def buscalibre_update_watchlist(
+    item_id: int,
+    body: WatchlistUpdateBody = Body(...),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    cfg = get_ref_pricing_config(db)
+    cur = db.execute(
+        text(
+            "SELECT title, publisher, target_price_clp, last_seen_price_clp, status "
+            "FROM buscalibre_watchlist WHERE id = :id"
+        ),
+        {"id": item_id},
+    ).first()
+    if not cur:
+        raise HTTPException(404, "Ítem no encontrado en el radar.")
+
+    title, pub, cur_tp, cur_lsp, cur_st = cur
+    new_tp = body.target_price_clp if body.target_price_clp is not None else int(cur_tp or 0)
+    new_lsp = body.last_seen_price_clp if body.last_seen_price_clp is not None else cur_lsp
+    new_st = body.status or cur_st
+
+    if body.status is None and new_lsp is not None and new_lsp > 0 and cur_st in ("watching", "deal_found"):
+        new_st = "deal_found" if new_lsp <= new_tp else "watching"
+
+    disc = None
+    if new_lsp is not None and new_lsp > 0:
+        retail = estimate_volume_ref_price(
+            title=title, publisher=pub, editorial_defaults=cfg["editorial_defaults"]
+        )
+        if retail > new_lsp:
+            disc = int(round(((retail - new_lsp) / retail) * 100))
+
+    sets = [
+        "target_price_clp = :tp",
+        "last_seen_price_clp = :lsp",
+        "discount_pct = :disc",
+        "status = :st",
+    ]
+    params: dict = {"id": item_id, "tp": new_tp, "lsp": new_lsp, "disc": disc, "st": new_st}
+    if body.last_seen_price_clp is not None:
+        sets.append("last_checked_at = now()")
+    if body.buscalibre_url is not None:
+        sets.append("buscalibre_url = :url")
+        params["url"] = ensure_buscalibre_affiliate_url(body.buscalibre_url, cfg["affiliate_id"])
+    if body.notes is not None:
+        sets.append("notes = :no")
+        params["no"] = body.notes.strip() or None
+
+    db.execute(text(f"UPDATE buscalibre_watchlist SET {', '.join(sets)} WHERE id = :id"), params)
+    db.commit()
+    return {"ok": True, "status": new_st, "discount_pct": disc}
+
+
+@router.delete("/admin/integrations/buscalibre/watchlist/{item_id}")
+def buscalibre_delete_watchlist(
+    item_id: int, db: Session = Depends(get_db), _=Depends(require_admin)
+):
+    ensure_ref_pricing_table(db)
+    db.execute(text("DELETE FROM buscalibre_watchlist WHERE id = :id"), {"id": item_id})
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/admin/integrations/buscalibre/detect-missing")
+def buscalibre_detect_missing(db: Session = Depends(get_db), _=Depends(require_admin)):
+    """Detecta tomos vendidos (reposición) y brechas numéricas en tus series activas."""
+    from app.api.routes.products import ensure_lot_items_table
+
+    ensure_lot_items_table(db)
+    cfg = get_ref_pricing_config(db)
+    aff = cfg["affiliate_id"]
+
+    existing_keys = {
+        ((r[0] or "").strip().lower(), (r[1] or "").strip().lower())
+        for r in db.execute(text("SELECT title, COALESCE(volume_label, '') FROM buscalibre_watchlist")).all()
+    }
+
+    rows = db.execute(
+        text(
+            "SELECT p.title, COALESCE(li.publisher, p.publisher, ''), li.volume_label, li.is_sold, li.ref_price "
+            "FROM product_lot_items li "
+            "JOIN products p ON p.id = li.product_id "
+            "WHERE p.is_active = true "
+            "ORDER BY p.title ASC, li.position ASC"
+        )
+    ).all()
+
+    suggestions: list[dict] = []
+    seen_sugg: set[tuple[str, str]] = set()
+    series_nums: dict[str, dict] = {}
+
+    for p_title, pub, vol_lbl, is_sold, ref_p in rows:
+        base = _clean_series_title(p_title)
+        key_base = base.lower()
+        vl = (vol_lbl or "").strip()
+
+        if is_sold and vl:
+            k = (key_base, vl.lower())
+            if k not in existing_keys and k not in seen_sugg:
+                seen_sugg.add(k)
+                retail = int(ref_p or 0) or estimate_volume_ref_price(
+                    title=base, publisher=pub, editorial_defaults=cfg["editorial_defaults"]
+                )
+                suggestions.append({
+                    "title": base,
+                    "volume_label": vl,
+                    "publisher": pub or None,
+                    "source": "sold_restock",
+                    "target_price_clp": max(4990, int(round(retail * 0.72 / 500.0) * 500)),
+                    "buscalibre_url": build_buscalibre_search_url(base, vl, pub, affiliate_id=aff),
+                    "reason": "Tomo vendido en tu tienda (reposición)",
+                })
+
+        m = re.search(r"\b(\d{1,3})\b", vl)
+        if m:
+            num = int(m.group(1))
+            if 0 < num < 200:
+                entry = series_nums.setdefault(key_base, {"title": base, "pub": pub, "nums": set(), "ref": int(ref_p or 0)})
+                entry["nums"].add(num)
+
+    # Buscar brechas numéricas dentro de cada serie (ej: 1, 2, 4 -> falta 3)
+    for key_base, info in series_nums.items():
+        nums = sorted(info["nums"])
+        if len(nums) < 2:
+            continue
+        lo, hi = nums[0], nums[-1]
+        if hi - lo > 35:
+            continue
+        for missing_n in range(lo, hi + 1):
+            if missing_n in info["nums"]:
+                continue
+            vl = f"Tomo {missing_n}"
+            k = (key_base, vl.lower())
+            if k in existing_keys or k in seen_sugg:
+                continue
+            seen_sugg.add(k)
+            retail = info["ref"] or estimate_volume_ref_price(
+                title=info["title"], publisher=info["pub"], editorial_defaults=cfg["editorial_defaults"]
+            )
+            suggestions.append({
+                "title": info["title"],
+                "volume_label": vl,
+                "publisher": info["pub"] or None,
+                "source": "series_gap",
+                "target_price_clp": max(4990, int(round(retail * 0.72 / 500.0) * 500)),
+                "buscalibre_url": build_buscalibre_search_url(info["title"], vl, info["pub"], affiliate_id=aff),
+                "reason": f"Falta en secuencia ({lo}–{hi})",
+            })
+            if len(suggestions) >= 25:
+                break
+        if len(suggestions) >= 25:
+            break
+
+    return {"ok": True, "suggestions": suggestions[:25]}
+
+
+@router.post("/admin/integrations/buscalibre/watchlist/check-deals")
+def buscalibre_check_deals(db: Session = Depends(get_db), _=Depends(require_admin)):
+    """Intenta revisar precios públicos de forma respetuosa (sin evadir anti-bot/CAPTCHA)."""
+    import httpx
+
+    ensure_ref_pricing_table(db)
+    cfg = get_ref_pricing_config(db)
+    rows = db.execute(
+        text(
+            "SELECT id, title, publisher, target_price_clp, buscalibre_url "
+            "FROM buscalibre_watchlist "
+            "WHERE status IN ('watching', 'deal_found') AND buscalibre_url IS NOT NULL "
+            "  AND buscalibre_url NOT LIKE '%/libros/search%' "
+            "ORDER BY COALESCE(last_checked_at, '1970-01-01'::timestamptz) ASC "
+            "LIMIT 8"
+        )
+    ).all()
+
+    if not rows:
+        return {
+            "ok": True,
+            "checked": 0,
+            "updated": 0,
+            "antibot_blocked": 0,
+            "message": (
+                "No hay URLs directas de ficha de producto en el radar (solo enlaces de búsqueda). "
+                "Puedes pegar la URL exacta de un libro o actualizar el precio visto manualmente."
+            ),
+        }
+
+    updated = blocked = 0
+    for wid, title, pub, target_p, url in rows:
+        try:
+            with httpx.Client(
+                timeout=10,
+                follow_redirects=True,
+                headers={"User-Agent": "AlpacachinoPriceCheck/1.0 (+https://alpacachino-store.vercel.app)"},
+            ) as client:
+                res = client.get(url)
+            body_low = res.text[:2500].lower()
+            if res.status_code in (403, 429, 503) or "cloudflare" in body_low or "captcha" in body_low:
+                blocked += 1
+                db.execute(
+                    text("UPDATE buscalibre_watchlist SET last_checked_at = now() WHERE id = :id"),
+                    {"id": wid},
+                )
+                continue
+
+            # Extraer precio público estándar CLP (JSON-LD o meta product:price:amount)
+            m_price = re.search(
+                r'(?:"price"\s*:\s*"?(\d{4,6})"?|property="product:price:amount"\s+content="(\d{4,6})")',
+                res.text,
+            )
+            if m_price:
+                found = int(m_price.group(1) or m_price.group(2))
+                if 1500 <= found <= 250000:
+                    st = "deal_found" if found <= int(target_p or 0) else "watching"
+                    retail = estimate_volume_ref_price(
+                        title=title, publisher=pub, editorial_defaults=cfg["editorial_defaults"]
+                    )
+                    disc = int(round(((retail - found) / retail) * 100)) if retail > found else None
+                    db.execute(
+                        text(
+                            "UPDATE buscalibre_watchlist SET last_seen_price_clp = :p, discount_pct = :d, "
+                            "  status = :st, last_checked_at = now() WHERE id = :id"
+                        ),
+                        {"p": found, "d": disc, "st": st, "id": wid},
+                    )
+                    updated += 1
+                    continue
+
+            db.execute(
+                text("UPDATE buscalibre_watchlist SET last_checked_at = now() WHERE id = :id"),
+                {"id": wid},
+            )
+        except Exception:
+            blocked += 1
+
+    db.commit()
+    return {
+        "ok": True,
+        "checked": len(rows),
+        "updated": updated,
+        "antibot_blocked": blocked,
+        "message": (
+            f"Revisados {len(rows)}: {updated} precios actualizados, {blocked} bloqueados por protección anti-bot."
+            if blocked
+            else f"Revisados {len(rows)}: {updated} precios actualizados correctamente."
+        ),
+    }

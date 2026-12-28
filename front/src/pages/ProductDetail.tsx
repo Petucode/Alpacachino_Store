@@ -76,6 +76,17 @@ function detalle(err: unknown, porDefecto: string): string {
   return porDefecto;
 }
 
+function trackBuscalibreClick(payload: {
+  sku: string;
+  product_title: string;
+  volume_label?: string;
+  source: string;
+  is_sold_item?: boolean;
+  target_url: string;
+}) {
+  void api.post("/buscalibre/track-click", payload).catch(() => {});
+}
+
 export default function ProductDetail() {
   const { sku } = useParams<{ sku: string }>();
   const { add } = useCart();
@@ -235,6 +246,14 @@ export default function ProductDetail() {
                     href={producto.ref_url}
                     target="_blank"
                     rel="noopener noreferrer sponsored"
+                    onClick={() =>
+                      trackBuscalibreClick({
+                        sku: producto.sku,
+                        product_title: producto.title,
+                        source: "product_banner",
+                        target_url: producto.ref_url!,
+                      })
+                    }
                     className="btn btn-secundario !py-1.5 !px-3 text-xs font-semibold shrink-0"
                   >
                     Comparar en Buscalibre ↗
@@ -360,6 +379,16 @@ export default function ProductDetail() {
                           href={t.ref_url}
                           target="_blank"
                           rel="noopener noreferrer sponsored"
+                          onClick={() =>
+                            trackBuscalibreClick({
+                              sku: producto.sku,
+                              product_title: producto.title,
+                              volume_label: t.volume_label,
+                              source: t.is_sold ? "sold_tomo" : "lot_item",
+                              is_sold_item: Boolean(t.is_sold),
+                              target_url: t.ref_url!,
+                            })
+                          }
                           className="rounded-full border border-humo bg-superficie px-2.5 py-0.5 text-[11px] font-semibold text-tinta-suave hover:border-morado hover:text-morado-texto whitespace-nowrap"
                         >
                           {t.is_sold ? "Buscar en Buscalibre ↗" : "Buscalibre ↗"}
