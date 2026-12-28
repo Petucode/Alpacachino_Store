@@ -18,6 +18,7 @@ import ProductosTab from "./admin/ProductosTab";
 import WhatsAppTab from "./admin/WhatsAppTab";
 import TelegramTab from "./admin/TelegramTab";
 import WhakoomPermutaTab from "./admin/WhakoomPermutaTab";
+import AntigravityTab from "./admin/AntigravityPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -105,6 +106,7 @@ type Tab =
   | "whatsapp"
   | "telegram"
   | "permuta"
+  | "antigravity"
   | "correo"
   | "integraciones"
   | "monitoreo";
@@ -195,6 +197,16 @@ export default function Admin() {
   });
   const permutaBadge = permutaStatus?.summary?.pending_offers ?? 0;
 
+  const { data: agStatus } = useQuery({
+    queryKey: ["admin-antigravity-status"],
+    queryFn: async () =>
+      (await api.get("/admin/integrations/antigravity/status")).data as {
+        running_count?: number;
+      },
+    refetchInterval: 15000,
+  });
+  const agBadge = agStatus?.running_count ?? 0;
+
   const tabs: Array<{ id: Tab; label: string; badge?: number }> = [
     { id: "resumen", label: "Resumen" },
     { id: "productos", label: "Productos" },
@@ -203,6 +215,7 @@ export default function Admin() {
     { id: "pedidos", label: "Pedidos" },
     { id: "envios", label: "Envíos (BlueX / Starken / Express)" },
     { id: "permuta", label: "Permuta / Whakoom", badge: permutaBadge },
+    { id: "antigravity", label: "Antigravity", badge: agBadge },
     { id: "moderacion", label: "Moderación" },
     { id: "usuarios", label: "Usuarios" },
     { id: "mensajes", label: "Mensajes", badge: inboxBadge },
@@ -303,6 +316,7 @@ export default function Admin() {
         {tab === "whatsapp" && <WhatsAppTab />}
         {tab === "telegram" && <TelegramTab />}
         {tab === "permuta" && <WhakoomPermutaTab />}
+        {tab === "antigravity" && <AntigravityTab />}
         {tab === "correo" && <CorreoTab initialSubTab={emailSubTab} />}
         {tab === "integraciones" && (
           <IntegracionesTab
@@ -313,6 +327,7 @@ export default function Admin() {
             onGoToWhatsApp={() => setTab("whatsapp")}
             onGoToTelegram={() => setTab("telegram")}
             onGoToPermuta={() => setTab("permuta")}
+            onGoToAntigravity={() => setTab("antigravity")}
             onGoToMonitoreo={() => setTab("monitoreo")}
           />
         )}

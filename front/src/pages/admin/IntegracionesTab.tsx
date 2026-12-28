@@ -19,6 +19,7 @@ import { ExpressDeliveryIntegrationCard } from "./ExpressDeliveryPanel";
 import { WhakoomIntegrationCard } from "./WhakoomPermutaTab";
 import { GitHubIntegrationCard } from "./GitHubPanel";
 import { SupabaseIntegrationCard } from "./SupabasePanel";
+import { AntigravityIntegrationCard } from "./AntigravityPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -226,12 +227,14 @@ export default function IntegracionesTab({
   onGoToWhatsApp,
   onGoToTelegram,
   onGoToPermuta,
+  onGoToAntigravity,
   onGoToMonitoreo,
 }: {
   onGoToEmail?: (subTab?: "bandeja" | "campanas" | "cuentas") => void;
   onGoToWhatsApp?: () => void;
   onGoToTelegram?: () => void;
   onGoToPermuta?: () => void;
+  onGoToAntigravity?: () => void;
   onGoToMonitoreo?: () => void;
 } = {}) {
   const queryClient = useQueryClient();
@@ -504,6 +507,7 @@ export default function IntegracionesTab({
         <SupabaseIntegrationCard
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
+        <AntigravityIntegrationCard onOpenTab={onGoToAntigravity} />
         {PLATFORMS.map((platform) => {
           const integration = integracionesMap.get(platform.id);
           const isConnected = integration?.is_connected ?? false;
