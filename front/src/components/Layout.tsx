@@ -4,7 +4,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-do
 import Alpaca from "./Alpaca";
 import WebChatWidget from "./WebChatWidget";
 import WhatsAppButton from "./WhatsAppButton";
-import { urlBotonWhatsApp } from "../lib/whatsapp";
+import { formatearTelefono, urlBotonWhatsApp, urlTelefono, urlWhatsApp } from "../lib/whatsapp";
 import { useAuth } from "../store/auth";
 import { useCart } from "../store/cart";
 import { useConfig } from "../api/config";
@@ -273,6 +273,31 @@ export default function Layout() {
                   </a>
                 </li>
               )}
+              {(() => {
+                const telNum = config?.whatsapp?.phone || config?.seller?.phone || import.meta.env.VITE_WHATSAPP_NUMBER;
+                const tUrl = urlTelefono(telNum);
+                const wUrl = urlWhatsApp(telNum);
+                const label = formatearTelefono(telNum);
+                if (!tUrl && !wUrl) return null;
+                return (
+                  <>
+                    {tUrl && (
+                      <li>
+                        <a href={tUrl} className="hover:text-white">
+                          📞 Llamar ({label})
+                        </a>
+                      </li>
+                    )}
+                    {wUrl && (
+                      <li>
+                        <a href={wUrl} target="_blank" rel="noopener noreferrer" className="hover:text-white">
+                          💬 WhatsApp
+                        </a>
+                      </li>
+                    )}
+                  </>
+                );
+              })()}
             </ul>
           </div>
         </div>
@@ -281,7 +306,7 @@ export default function Layout() {
           {/* Con el botón de WhatsApp activo se deja espacio abajo para que no tape el texto en celular. */}
           <div
             className={`contenedor flex flex-wrap items-center justify-between gap-2 pt-5 text-xs text-nocturno-texto/60 ${
-              urlBotonWhatsApp ? "pb-20 sm:pb-5" : "pb-5"
+              urlBotonWhatsApp || config?.whatsapp?.phone || config?.seller?.phone ? "pb-20 sm:pb-5" : "pb-5"
             }`}
           >
             <p>© {new Date().getFullYear()} AlpacachinoStore</p>

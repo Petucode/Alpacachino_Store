@@ -30,5 +30,21 @@ export function urlWhatsApp(
   return limpio ? `https://wa.me/${limpio}?text=${encodeURIComponent(mensaje)}` : null;
 }
 
+/** URL `tel:+...` para llamar directamente al número de WhatsApp / tienda. */
+export function urlTelefono(numero: string | undefined): string | null {
+  const limpio = normalizarNumero(numero);
+  return limpio ? `tel:+${limpio}` : null;
+}
+
+/** Formatea un número internacional (ej: 56912345678 -> +56 9 1234 5678). */
+export function formatearTelefono(numero: string | undefined): string | null {
+  const limpio = normalizarNumero(numero);
+  if (!limpio) return null;
+  if (limpio.startsWith("56") && limpio.length === 11) {
+    return `+56 ${limpio.slice(2, 3)} ${limpio.slice(3, 7)} ${limpio.slice(7)}`;
+  }
+  return `+${limpio}`;
+}
+
 /** URL del botón flotante; `null` si `VITE_WHATSAPP_NUMBER` no está definida o no es válida. */
 export const urlBotonWhatsApp = urlWhatsApp(import.meta.env.VITE_WHATSAPP_NUMBER);

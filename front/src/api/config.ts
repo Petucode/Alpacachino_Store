@@ -22,6 +22,7 @@ export interface PublicConfig {
   payment_provider: string;
   terms_version: string;
   seller: { name: string; email: string; phone: string };
+  whatsapp?: { phone: string; connected: boolean };
   payment_instructions: PaymentInstructions | null;
 }
 
@@ -33,6 +34,6 @@ export function useConfig() {
       const res = await api.get("/config");
       return res.data as PublicConfig;
     },
-    staleTime: 1000 * 60 * 60,
+    staleTime: 1000 * 60 * 5,
   });
 }
