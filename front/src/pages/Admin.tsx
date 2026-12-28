@@ -15,6 +15,7 @@ import ModeracionTab from "./admin/ModeracionTab";
 import MonitoreoTab from "./admin/MonitoreoTab";
 import ProductosTab from "./admin/ProductosTab";
 import WhatsAppTab from "./admin/WhatsAppTab";
+import TelegramTab from "./admin/TelegramTab";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -100,6 +101,7 @@ type Tab =
   | "usuarios"
   | "mensajes"
   | "whatsapp"
+  | "telegram"
   | "correo"
   | "integraciones"
   | "monitoreo";
@@ -170,6 +172,16 @@ export default function Admin() {
   });
   const waBadge = waStatus?.counts?.unread_total ?? 0;
 
+  const { data: tgStatus } = useQuery({
+    queryKey: ["admin-telegram-status"],
+    queryFn: async () =>
+      (await api.get("/admin/integrations/telegram/status")).data as {
+        counts?: { unread_total?: number };
+      },
+    refetchInterval: 15000,
+  });
+  const tgBadge = tgStatus?.counts?.unread_total ?? 0;
+
   const tabs: Array<{ id: Tab; label: string; badge?: number }> = [
     { id: "resumen", label: "Resumen" },
     { id: "productos", label: "Productos" },
@@ -181,6 +193,7 @@ export default function Admin() {
     { id: "usuarios", label: "Usuarios" },
     { id: "mensajes", label: "Mensajes", badge: inboxBadge },
     { id: "whatsapp", label: "WhatsApp", badge: waBadge },
+    { id: "telegram", label: "Telegram", badge: tgBadge },
     { id: "correo", label: "Correo", badge: emailBadge },
     { id: "integraciones", label: "Integraciones" },
     { id: "monitoreo", label: "Monitoreo" },
@@ -261,6 +274,7 @@ export default function Admin() {
         {tab === "usuarios" && <UsersTab />}
         {tab === "mensajes" && <MensajesTab />}
         {tab === "whatsapp" && <WhatsAppTab />}
+        {tab === "telegram" && <TelegramTab />}
         {tab === "correo" && <CorreoTab initialSubTab={emailSubTab} />}
         {tab === "integraciones" && (
           <IntegracionesTab
@@ -269,6 +283,7 @@ export default function Admin() {
               setTab("correo");
             }}
             onGoToWhatsApp={() => setTab("whatsapp")}
+            onGoToTelegram={() => setTab("telegram")}
           />
         )}
         {tab === "monitoreo" && <MonitoreoTab />}
