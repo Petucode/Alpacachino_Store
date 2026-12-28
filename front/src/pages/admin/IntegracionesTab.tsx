@@ -16,6 +16,7 @@ import { AmazonIntegrationCard } from "./AmazonPanel";
 import { PayPalIntegrationCard } from "./PayPalPanel";
 import { AdsIntegrationCard } from "./AdsPanel";
 import { ExpressDeliveryIntegrationCard } from "./ExpressDeliveryPanel";
+import { WhakoomIntegrationCard } from "./WhakoomPermutaTab";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -222,11 +223,13 @@ export default function IntegracionesTab({
   onGoToEmail,
   onGoToWhatsApp,
   onGoToTelegram,
+  onGoToPermuta,
   onGoToMonitoreo,
 }: {
   onGoToEmail?: (subTab?: "bandeja" | "campanas" | "cuentas") => void;
   onGoToWhatsApp?: () => void;
   onGoToTelegram?: () => void;
+  onGoToPermuta?: () => void;
   onGoToMonitoreo?: () => void;
 } = {}) {
   const queryClient = useQueryClient();
@@ -487,6 +490,10 @@ export default function IntegracionesTab({
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <ExpressDeliveryIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <WhakoomIntegrationCard
+          onOpenTab={onGoToPermuta}
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         {PLATFORMS.map((platform) => {

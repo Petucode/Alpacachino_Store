@@ -17,6 +17,7 @@ import MonitoreoTab from "./admin/MonitoreoTab";
 import ProductosTab from "./admin/ProductosTab";
 import WhatsAppTab from "./admin/WhatsAppTab";
 import TelegramTab from "./admin/TelegramTab";
+import WhakoomPermutaTab from "./admin/WhakoomPermutaTab";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -103,6 +104,7 @@ type Tab =
   | "mensajes"
   | "whatsapp"
   | "telegram"
+  | "permuta"
   | "correo"
   | "integraciones"
   | "monitoreo";
@@ -183,13 +185,24 @@ export default function Admin() {
   });
   const tgBadge = tgStatus?.counts?.unread_total ?? 0;
 
+  const { data: permutaStatus } = useQuery({
+    queryKey: ["admin-whakoom-status"],
+    queryFn: async () =>
+      (await api.get("/admin/integrations/whakoom/status")).data as {
+        summary?: { pending_offers?: number };
+      },
+    refetchInterval: 30000,
+  });
+  const permutaBadge = permutaStatus?.summary?.pending_offers ?? 0;
+
   const tabs: Array<{ id: Tab; label: string; badge?: number }> = [
     { id: "resumen", label: "Resumen" },
     { id: "productos", label: "Productos" },
     { id: "categorias", label: "Categorías" },
     { id: "inventario", label: "Inventario" },
     { id: "pedidos", label: "Pedidos" },
-    { id: "envios", label: "Envíos (BlueX / Starken)" },
+    { id: "envios", label: "Envíos (BlueX / Starken / Express)" },
+    { id: "permuta", label: "Permuta / Whakoom", badge: permutaBadge },
     { id: "moderacion", label: "Moderación" },
     { id: "usuarios", label: "Usuarios" },
     { id: "mensajes", label: "Mensajes", badge: inboxBadge },
@@ -289,6 +302,7 @@ export default function Admin() {
         {tab === "mensajes" && <MensajesTab />}
         {tab === "whatsapp" && <WhatsAppTab />}
         {tab === "telegram" && <TelegramTab />}
+        {tab === "permuta" && <WhakoomPermutaTab />}
         {tab === "correo" && <CorreoTab initialSubTab={emailSubTab} />}
         {tab === "integraciones" && (
           <IntegracionesTab
@@ -298,6 +312,7 @@ export default function Admin() {
             }}
             onGoToWhatsApp={() => setTab("whatsapp")}
             onGoToTelegram={() => setTab("telegram")}
+            onGoToPermuta={() => setTab("permuta")}
             onGoToMonitoreo={() => setTab("monitoreo")}
           />
         )}

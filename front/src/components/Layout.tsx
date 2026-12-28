@@ -12,6 +12,7 @@ import { useTema } from "../lib/tema";
 
 const NAVEGACION = [
   { a: "/catalogo", texto: "Catálogo" },
+  { a: "/permuta", texto: "Permuta" },
   { a: "/envios", texto: "Envíos" },
   { a: "/foro", texto: "Foro" },
 ];
