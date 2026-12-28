@@ -18,6 +18,7 @@ import { AdsIntegrationCard } from "./AdsPanel";
 import { ExpressDeliveryIntegrationCard } from "./ExpressDeliveryPanel";
 import { WhakoomIntegrationCard } from "./WhakoomPermutaTab";
 import { GitHubIntegrationCard } from "./GitHubPanel";
+import { SupabaseIntegrationCard } from "./SupabasePanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -498,6 +499,9 @@ export default function IntegracionesTab({
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <GitHubIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <SupabaseIntegrationCard
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         {PLATFORMS.map((platform) => {
