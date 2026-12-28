@@ -34,7 +34,7 @@ from app.services import social_media as sm
 
 router = APIRouter()
 
-CHANNELS = ("marketplace", "instagram", "facebook_page", "tiktok", "yapo")
+CHANNELS = ("marketplace", "instagram", "facebook_page", "tiktok", "yapo", "pulga")
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS product_channel_posts (
@@ -573,6 +573,55 @@ def sync_product_edit_to_yapo(
     return {"yapo": "edit_queued", "pc_online": pc_online}
 
 
+def sync_product_edit_to_pulga(
+    db: Session,
+    product: Product,
+    old_title: str,
+    old_price: int,
+    *,
+    cover_changed: bool = False,
+    extra_images: list[str] | None = None,
+) -> dict:
+    """Encola actualización de un producto ya publicado en Pulga.cl vía el bot local del PC."""
+    from app.api.routes.admin import _enqueue_bridge_command
+
+    ensure_channel_table(db)
+    rows = _load_channel_rows(db, [product.sku])
+    pg_row = rows.get((product.sku, "pulga"))
+    if not pg_row or pg_row.get("status") in ("deleted", "delete_queued"):
+        return {"pulga": "skipped"}
+
+    job_id = uuid.uuid4().hex[:10]
+    caption = _caption_for(product, db)
+    imgs = [u for u in [product.cover_url, *(extra_images or [])] if u][:10]
+    pc_online = _enqueue_bridge_command(
+        db,
+        "PG_EDIT",
+        {
+            "job_id": job_id,
+            "sku": product.sku,
+            "url": pg_row.get("url"),
+            "old_title": old_title,
+            "old_price": int(old_price),
+            "title": product.title,
+            "price": int(product.price),
+            "description": caption,
+            "cover_changed": bool(cover_changed),
+            "images": imgs,
+        },
+    )
+    _upsert(
+        db,
+        product.sku,
+        "pulga",
+        external_id=pg_row.get("external_id"),
+        url=pg_row.get("url"),
+        status="edit_queued",
+        note=f"edit_job:{job_id}",
+    )
+    return {"pulga": "edit_queued", "pc_online": pc_online}
+
+
 class ChannelEditProductBody(BaseModel):
     title: str
     publisher: str | None = None
@@ -822,6 +871,14 @@ def retire_skus(db: Session, skus: list[str], channels: list[str]) -> dict:
                             note="Eliminación en cola del bot TikTok del PC")
                     out["queued_tiktok"] = out.get("queued_tiktok", [])
                     out["queued_tiktok"].append({"sku": sku, "channel": ch, "url": info.get("url")})
+                elif ch == "pulga":
+                    from app.api.routes.admin import _enqueue_bridge_command
+
+                    _enqueue_bridge_command(db, "PG_DELETE", {"sku": sku, "url": info.get("url")})
+                    _upsert(db, sku, ch, external_id=info.get("external_id"), url=info.get("url"), status="delete_queued",
+                            note="Eliminación en cola del bot Pulga.cl del PC")
+                    out["queued_pulga"] = out.get("queued_pulga", [])
+                    out["queued_pulga"].append({"sku": sku, "channel": ch, "url": info.get("url")})
             except Exception as exc:  # noqa: BLE001
                 out["failed"].append({"sku": sku, "channel": ch, "error": str(exc)[:200]})
         db.commit()
@@ -992,6 +1049,30 @@ def mark_skus_sold(db: Session, items: list[dict]) -> dict:
                 out.setdefault("tiktok", []).append({"sku": sku, "status": "delete_queued"})
             except Exception as exc:  # noqa: BLE001
                 out["failed"].append({"sku": sku, "channel": "tiktok", "error": str(exc)[:200]})
+
+        # 6. Pulga.cl -> eliminar / marcar vendido
+        pg_info = rows.get((sku, "pulga"))
+        if pg_info and pg_info.get("status") not in ("deleted", "delete_queued"):
+            try:
+                pc_on = _enqueue_bridge_command(
+                    db,
+                    "PG_DELETE",
+                    {"sku": sku, "title": title, "url": pg_info.get("url")},
+                )
+                if pc_on:
+                    out["pc_online"] = True
+                _upsert(
+                    db,
+                    sku,
+                    "pulga",
+                    external_id=pg_info.get("external_id"),
+                    url=pg_info.get("url"),
+                    status="delete_queued",
+                    note="Eliminación por venta en cola del bot Pulga.cl",
+                )
+                out.setdefault("pulga", []).append({"sku": sku, "status": "delete_queued"})
+            except Exception as exc:  # noqa: BLE001
+                out["failed"].append({"sku": sku, "channel": "pulga", "error": str(exc)[:200]})
 
     db.commit()
     return out

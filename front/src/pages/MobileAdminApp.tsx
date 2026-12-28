@@ -232,6 +232,21 @@ function MobileChannelBadges({ channels }: { channels?: Record<string, CanalEsta
         </span>
       ) : null}
 
+      {channels?.pulga?.status === "published" ? (
+        <a
+          href={channels.pulga.url || "https://pulga.cl/"}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="rounded-full bg-[#00A884]/15 text-[#00A884] px-2 py-0.5 text-[10px] font-bold"
+        >
+          Pulga ↗
+        </a>
+      ) : channels?.pulga?.status === "queued" || channels?.pulga?.status === "edit_queued" ? (
+        <span className="rounded-full bg-[#00A884]/10 text-[#00A884] px-2 py-0.5 text-[10px] font-bold">
+          ⏳ Pulga
+        </span>
+      ) : null}
+
       {channels?.tiktok?.status === "published" ? (
         <a
           href={channels.tiktok.url || "https://www.tiktok.com/@alpacachino_store"}
@@ -270,9 +285,11 @@ function MobileProductEditor({
   const [syncFacebook, setSyncFacebook] = useState(true);
   const [syncInstagram, setSyncInstagram] = useState(true);
   const [syncYapo, setSyncYapo] = useState(true);
+  const [syncPulga, setSyncPulga] = useState(true);
   const [publishFacebook, setPublishFacebook] = useState(false);
   const [publishInstagram, setPublishInstagram] = useState(false);
   const [publishYapo, setPublishYapo] = useState(false);
+  const [publishPulga, setPublishPulga] = useState(false);
   const [showTomos, setShowTomos] = useState(false);
   const [showSeriesInfo, setShowSeriesInfo] = useState(false);
   const [buscandoInfo, setBuscandoInfo] = useState(false);
@@ -493,6 +510,7 @@ function MobileProductEditor({
           sync_facebook: syncFacebook,
           sync_instagram: syncInstagram,
           sync_yapo: syncYapo,
+          sync_pulga: syncPulga,
         });
       } else {
         const res = await api.post("/products/admin", {
@@ -505,6 +523,7 @@ function MobileProductEditor({
           publish_facebook: publishFacebook,
           publish_instagram: publishInstagram,
           publish_yapo: publishYapo,
+          publish_pulga: publishPulga,
         });
         id = res.data.id;
       }
@@ -533,19 +552,21 @@ function MobileProductEditor({
       if (syncFacebook) destinos.push("Facebook");
       if (syncInstagram) destinos.push("Instagram");
       if (syncYapo) destinos.push("Yapo.cl");
+      if (syncPulga) destinos.push("Pulga.cl");
       const notaPc =
-        (syncFacebook || syncInstagram || syncYapo) && !pcOnline
+        (syncFacebook || syncInstagram || syncYapo || syncPulga) && !pcOnline
           ? " (en cola hasta que el PC de casa esté online)"
           : "";
       onSaved(
         `✅ «${b.title.trim()}» actualizado en: ${destinos.join(", ")}${notaPc}.`,
-        (syncFacebook || syncInstagram || syncYapo) && !pcOnline ? "atencion" : "ok",
+        (syncFacebook || syncInstagram || syncYapo || syncPulga) && !pcOnline ? "atencion" : "ok",
       );
     } else {
       const colas = [
         publishFacebook ? "Facebook Marketplace" : "",
         publishInstagram ? "Instagram" : "",
         publishYapo ? "Yapo.cl" : "",
+        publishPulga ? "Pulga.cl" : "",
       ].filter(Boolean);
       onSaved(
         `✅ «${b.title.trim()}» creado en Web + Drive${colas.length ? ` y encolado en ${colas.join(" + ")}` : ""}.`,
@@ -1026,6 +1047,21 @@ function MobileProductEditor({
                 </span>
               </span>
             </label>
+
+            <label className="flex items-start gap-3 rounded-xl border border-humo bg-[#00A884]/5 p-3.5 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-5 w-5 accent-[#00A884]"
+                checked={syncPulga}
+                onChange={(e) => setSyncPulga(e.target.checked)}
+              />
+              <span className="text-sm leading-snug">
+                <b className="block text-tinta">🟢 Pulga.cl</b>
+                <span className="text-xs text-tinta-suave">
+                  Actualiza título, precio, descripción y fotos en Pulga.cl.
+                </span>
+              </span>
+            </label>
           </>
         ) : (
           <>
@@ -1070,6 +1106,21 @@ function MobileProductEditor({
                 <b className="block text-tinta">🟠 Encolar en Yapo.cl</b>
                 <span className="text-xs text-tinta-suave">
                   Deja el aviso en cola para publicarse en tu próxima corrida de Yapo.cl.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-3 rounded-xl border border-humo bg-[#00A884]/5 p-3.5 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-5 w-5 accent-[#00A884]"
+                checked={publishPulga}
+                onChange={(e) => setPublishPulga(e.target.checked)}
+              />
+              <span className="text-sm leading-snug">
+                <b className="block text-tinta">🟢 Encolar en Pulga.cl</b>
+                <span className="text-xs text-tinta-suave">
+                  Deja la publicación en cola para tu próxima corrida de Pulga.cl.
                 </span>
               </span>
             </label>

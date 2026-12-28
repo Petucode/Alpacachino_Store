@@ -7,7 +7,7 @@ import { mensajeError } from "./comun";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
-type MonitorChannel = "marketplace" | "instagram" | "facebook_page" | "tiktok" | "yapo";
+type MonitorChannel = "marketplace" | "instagram" | "facebook_page" | "tiktok" | "yapo" | "pulga";
 
 interface RemoteBotLiveInfo {
   pid?: number | null;
@@ -94,6 +94,7 @@ interface RemoteBotTelemetry {
   facebook_page?: ChannelBotTelemetry;
   tiktok?: ChannelBotTelemetry;
   yapo?: ChannelBotTelemetry;
+  pulga?: ChannelBotTelemetry;
 }
 
 interface RemoteBotStateResponse {
@@ -282,6 +283,12 @@ export default function MonitoreoTab() {
   const ypPub = ypTel.stats?.published_total ?? 0;
   const ypPend = ypTel.stats?.pending_total ?? 0;
 
+  const pgTel = tel.pulga ?? {};
+  const pgAlive = Boolean(pgTel.alive);
+  const pgState = pgAlive ? (pgTel.live?.state ?? "ACTIVO") : "DETENIDO";
+  const pgPub = pgTel.stats?.published_total ?? 0;
+  const pgPend = pgTel.stats?.pending_total ?? 0;
+
   const cards: Array<{
     key: MonitorChannel;
     title: string;
@@ -342,6 +349,16 @@ export default function MonitoreoTab() {
       pub: ypPub,
       pend: ypPend,
     },
+    {
+      key: "pulga",
+      title: "🟢 Pulga.cl",
+      subtitle: "Marketplace segunda mano",
+      accent: "text-[#00A884]",
+      borderActive: "border-[#00A884] bg-[#00A884]/5",
+      state: pgState,
+      pub: pgPub,
+      pend: pgPend,
+    },
   ];
 
   return (
@@ -377,7 +394,7 @@ export default function MonitoreoTab() {
       )}
 
       {/* Selector de Canal a Monitorear */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
         {cards.map((c) => {
           const active = canal === c.key;
           return (
@@ -482,6 +499,24 @@ export default function MonitoreoTab() {
           onSendCommand={sendCommand}
         />
       )}
+
+      {canal === "pulga" && (
+        <ChannelBotLivePanel
+          channel="pulga"
+          prefix="PG"
+          title="Control Remoto en Vivo · Pulga.cl"
+          subtitle="Supervisa publicaciones, ediciones y retiros por venta en Pulga.cl. Ajusta tiempos, pausa/reanuda y mira Chrome en directo."
+          accentBorder="border-[#00A884]/35"
+          accentText="text-[#00A884]"
+          profileUrl="https://pulga.cl/"
+          profileLabel="Ver Pulga.cl →"
+          pcOnline={pcOnline}
+          heartbeatAt={botData?.heartbeat_at ?? null}
+          data={pgTel}
+          isLoading={isLoading}
+          onSendCommand={sendCommand}
+        />
+      )}
     </div>
   );
 }
@@ -503,8 +538,8 @@ function ChannelBotLivePanel({
   isLoading,
   onSendCommand,
 }: {
-  channel: "instagram" | "facebook_page" | "tiktok" | "yapo";
-  prefix: "IG" | "FP" | "TT" | "YP";
+  channel: "instagram" | "facebook_page" | "tiktok" | "yapo" | "pulga";
+  prefix: "IG" | "FP" | "TT" | "YP" | "PG";
   title: string;
   subtitle: string;
   accentBorder: string;

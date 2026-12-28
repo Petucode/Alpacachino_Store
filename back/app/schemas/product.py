@@ -86,6 +86,7 @@ class ProductCreate(BaseModel):
     publish_facebook: bool = False
     publish_instagram: bool = False
     publish_yapo: bool = False
+    publish_pulga: bool = False
 
 
 class ProductUpdate(BaseModel):
@@ -105,6 +106,7 @@ class ProductUpdate(BaseModel):
     sync_facebook: bool = True
     sync_instagram: bool = True
     sync_yapo: bool = True
+    sync_pulga: bool = True
 
 
 class ProductOut(BaseModel):

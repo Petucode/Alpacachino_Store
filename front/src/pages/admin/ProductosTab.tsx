@@ -59,6 +59,7 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
   const ig = channels?.instagram;
   const tt = channels?.tiktok;
   const yp = channels?.yapo;
+  const pg = channels?.pulga;
 
   const directUrl = (mp?.status === "published" && mp.url) ? mp.url : (fp?.status === "published" && fp.url ? fp.url : null);
   const fbPublished = mp?.status === "published" || fp?.status === "published";
@@ -268,6 +269,20 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
       ) : yp?.status === "queued" || yp?.status === "edit_queued" ? (
         <span className="inline-flex items-center gap-1 rounded-full bg-[#FF6600]/10 text-[#FF6600] px-2 py-0.5 text-[11px] font-bold">
           ⏳ Yapo
+        </span>
+      ) : null}
+      {pg?.status === "published" ? (
+        <a
+          href={pg.url || "https://pulga.cl/"}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1 rounded-full bg-[#00A884]/15 text-[#00A884] px-2 py-0.5 text-[11px] font-bold hover:bg-[#00A884]/25 transition-colors"
+        >
+          Pulga ↗
+        </a>
+      ) : pg?.status === "queued" || pg?.status === "edit_queued" ? (
+        <span className="inline-flex items-center gap-1 rounded-full bg-[#00A884]/10 text-[#00A884] px-2 py-0.5 text-[11px] font-bold">
+          ⏳ Pulga
         </span>
       ) : null}
     </span>
@@ -720,9 +735,11 @@ function FormularioProducto({
   const [syncFacebook, setSyncFacebook] = useState(true);
   const [syncInstagram, setSyncInstagram] = useState(true);
   const [syncYapo, setSyncYapo] = useState(true);
+  const [syncPulga, setSyncPulga] = useState(true);
   const [publishFacebook, setPublishFacebook] = useState(false);
   const [publishInstagram, setPublishInstagram] = useState(false);
   const [publishYapo, setPublishYapo] = useState(false);
+  const [publishPulga, setPublishPulga] = useState(false);
   const [seriesInfo, setSeriesInfo] = useState({
     synopsis: producto?.series_info?.synopsis ?? "",
     genres: producto?.series_info?.genres ?? "",
@@ -903,6 +920,7 @@ function FormularioProducto({
           sync_facebook: syncFacebook,
           sync_instagram: syncInstagram,
           sync_yapo: syncYapo,
+          sync_pulga: syncPulga,
         });
       } else {
         const res = await api.post("/products/admin", {
@@ -915,6 +933,7 @@ function FormularioProducto({
           publish_facebook: publishFacebook,
           publish_instagram: publishInstagram,
           publish_yapo: publishYapo,
+          publish_pulga: publishPulga,
         });
         id = res.data.id;
       }
@@ -1362,6 +1381,20 @@ function FormularioProducto({
               </span>
             </span>
           </label>
+          <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-[#00A884]/5 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={syncPulga}
+              onChange={(e) => setSyncPulga(e.target.checked)}
+            />
+            <span>
+              <b className="text-tinta block">Sincronizar cambios también en Pulga.cl</b>
+              <span className="text-tinta-suave">
+                Actualiza título, precio, descripción y fotos de la publicación en Pulga.cl vía tu PC.
+              </span>
+            </span>
+          </label>
         </div>
       ) : (
         <div className="space-y-2">
@@ -1404,6 +1437,20 @@ function FormularioProducto({
               <b className="text-tinta block">Encolar este producto / pack para publicarse en Yapo.cl</b>
               <span className="text-tinta-suave">
                 Deja el aviso en cola para subirlo en tu próxima corrida del bot de Yapo.cl.
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-[#00A884]/5 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={publishPulga}
+              onChange={(e) => setPublishPulga(e.target.checked)}
+            />
+            <span>
+              <b className="text-tinta block">Encolar este producto / pack para publicarse en Pulga.cl</b>
+              <span className="text-tinta-suave">
+                Deja la publicación en cola para subirla en tu próxima corrida del bot de Pulga.cl.
               </span>
             </span>
           </label>

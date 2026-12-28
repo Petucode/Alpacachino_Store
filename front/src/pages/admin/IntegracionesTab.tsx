@@ -11,6 +11,7 @@ import { WhatsAppIntegrationCard } from "./WhatsAppTab";
 import { TelegramIntegrationCard } from "./TelegramTab";
 import { TikTokIntegrationCard } from "./TikTokPanel";
 import { YapoIntegrationCard } from "./YapoPanel";
+import { PulgaIntegrationCard } from "./PulgaPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -465,6 +466,10 @@ export default function IntegracionesTab({
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <YapoIntegrationCard
+          onGoToMonitoreo={onGoToMonitoreo}
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <PulgaIntegrationCard
           onGoToMonitoreo={onGoToMonitoreo}
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
