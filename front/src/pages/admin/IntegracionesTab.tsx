@@ -19,6 +19,12 @@ import { ExpressDeliveryIntegrationCard } from "./ExpressDeliveryPanel";
 import { WhakoomIntegrationCard } from "./WhakoomPermutaTab";
 import { GitHubIntegrationCard } from "./GitHubPanel";
 import { SupabaseIntegrationCard } from "./SupabasePanel";
+import {
+  FastAPIIntegrationCard,
+  RenderIntegrationCard,
+  VercelIntegrationCard,
+  CloudflareIntegrationCard,
+} from "./InfraPanels";
 import { AntigravityIntegrationCard } from "./AntigravityPanel";
 import { GeminiIntegrationCard } from "./GeminiPanel";
 
@@ -508,6 +514,18 @@ export default function IntegracionesTab({
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <SupabaseIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <FastAPIIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <RenderIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <VercelIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <CloudflareIntegrationCard
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <AntigravityIntegrationCard onOpenTab={onGoToAntigravity} />
