@@ -362,6 +362,7 @@ function BandejaSection({
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [replyText, setReplyText] = useState("");
   const [sendingReply, setSendingReply] = useState(false);
+  const [sugiriendoReply, setSugiriendoReply] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeForm, setComposeForm] = useState({ to: "", subject: "", body: "", coupon_code: "" });
   const [sendingNew, setSendingNew] = useState(false);
@@ -612,7 +613,42 @@ function BandejaSection({
               </div>
 
               <div className="space-y-2 pt-2 border-t border-humo">
-                <label className="text-xs font-semibold text-tinta">↩️ Responder a {selected.sender_email}</label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-tinta">↩️ Responder a {selected.sender_email}</label>
+                  <button
+                    type="button"
+                    disabled={sugiriendoReply}
+                    onClick={async () => {
+                      setSugiriendoReply(true);
+                      try {
+                        const res = await api.post("/admin/integrations/gemini/suggest-reply", {
+                          channel: "email",
+                          customer_name: selected.sender_name || selected.sender_email,
+                          subject: selected.subject,
+                          messages: [
+                            {
+                              sender: selected.sender_name || selected.sender_email,
+                              body: selected.body_text || selected.snippet || "",
+                            },
+                          ],
+                        });
+                        const sug = String(res.data?.reply ?? "").trim();
+                        if (sug) {
+                          setReplyText(sug);
+                          onNotify("ok", "Borrador redactado con Gemini (0 créditos Antigravity). Revísalo antes de enviar.");
+                        }
+                      } catch (err) {
+                        onNotify("error", mensajeError(err, "No se pudo redactar respuesta con Gemini."));
+                      } finally {
+                        setSugiriendoReply(false);
+                      }
+                    }}
+                    className="rounded-full bg-morado px-3 py-1 text-[11px] font-bold text-white hover:opacity-90 disabled:opacity-60"
+                    title="Usa tu API Key de Gemini para redactar la respuesta (0 créditos Antigravity)"
+                  >
+                    {sugiriendoReply ? "✨ Redactando…" : "✨ Redactar respuesta (Gemini)"}
+                  </button>
+                </div>
                 <textarea
                   rows={3}
                   className="campo text-sm"

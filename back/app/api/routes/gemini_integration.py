@@ -13,7 +13,10 @@ Seguridad:
 
 from __future__ import annotations
 
+import base64
+import io
 import json
+import re
 import time
 from decimal import Decimal
 from typing import Optional
@@ -530,6 +533,237 @@ def _extract_google_error(resp: httpx.Response) -> str:
     except Exception:
         pass
     return (resp.text or f"HTTP {resp.status_code}")[:400]
+
+
+def _extract_json_payload(raw_text: str) -> dict | list:
+    """Extrae JSON limpio incluso si Gemini lo envuelve en ```json ... ``` o texto breve."""
+    s = (raw_text or "").strip()
+    if not s:
+        raise ValueError("Respuesta vacía de Gemini.")
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", s, flags=re.IGNORECASE)
+    if fence:
+        s = fence.group(1).strip()
+    try:
+        return json.loads(s)
+    except Exception:
+        pass
+    first_obj = s.find("{")
+    last_obj = s.rfind("}")
+    first_arr = s.find("[")
+    last_arr = s.rfind("]")
+    candidates: list[str] = []
+    if first_obj != -1 and last_obj > first_obj:
+        candidates.append(s[first_obj : last_obj + 1])
+    if first_arr != -1 and last_arr > first_arr:
+        candidates.append(s[first_arr : last_arr + 1])
+    candidates.sort(key=len, reverse=True)
+    for cand in candidates:
+        try:
+            return json.loads(cand)
+        except Exception:
+            continue
+    raise ValueError("Gemini no devolvió un JSON válido.")
+
+
+def _download_image_as_inline_part(url: str) -> dict | None:
+    """Descarga y comprime una imagen a JPEG <=1280px para enviar como inline_data a Gemini Vision."""
+    raw_url = (url or "").strip()
+    if not raw_url or not raw_url.startswith(("http://", "https://")):
+        return None
+    try:
+        from PIL import Image, ImageOps
+
+        with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+            r = client.get(raw_url)
+        if r.status_code != 200 or not r.content:
+            return None
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(r.content))).convert("RGB")
+        im.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=84)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return {"inline_data": {"mime_type": "image/jpeg", "data": b64}}
+    except Exception:
+        return None
+
+
+def _num_from_label(label: str) -> int:
+    m = re.search(r"(\d{1,4})", str(label or ""))
+    return int(m.group(1)) if m else 999999
+
+
+def call_gemini_core(
+    db: Session,
+    *,
+    parts: list[dict],
+    system_instruction: str,
+    title: str,
+    prompt_preview: str,
+    model: str | None = None,
+    profile_id: int | None = None,
+    response_mime_type: str | None = None,
+    use_google_search: bool = False,
+    temperature: float = 0.3,
+    max_output_tokens: int = 3072,
+) -> dict:
+    """Núcleo reutilizable para llamar a la API Key propia de Gemini (0 créditos Antigravity)."""
+    ensure_gemini_tables(db)
+    row = _fetch_profile_row(db, profile_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Perfil de Gemini no encontrado.")
+    pid = int(row[0])
+    api_key = (row[2] or "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="No hay API Key de Gemini configurada. Ve a Admin → Gemini IA → API Keys y Cuotas y pega tu clave de Google AI Studio.",
+        )
+
+    tier = row[3] or "free"
+    chosen_model = (model or row[4] or "gemini-4-hydrogen").strip()
+    if chosen_model.startswith("models/"):
+        chosen_model = chosen_model[len("models/") :]
+
+    gen_cfg: dict = {
+        "temperature": temperature,
+        "maxOutputTokens": max_output_tokens,
+    }
+    if response_mime_type and not use_google_search:
+        gen_cfg["responseMimeType"] = response_mime_type
+
+    req_body: dict = {
+        "contents": [{"role": "user", "parts": parts}],
+        "systemInstruction": {"parts": [{"text": system_instruction}]},
+        "generationConfig": gen_cfg,
+    }
+    if use_google_search:
+        req_body["tools"] = [{"google_search": {}}]
+
+    preview = (prompt_preview or title).strip().replace("\n", " ")[:240]
+    url = f"{GEMINI_API_BASE}/models/{chosen_model}:generateContent"
+
+    t0 = time.perf_counter()
+    try:
+        with httpx.Client(timeout=90.0) as client:
+            resp = client.post(
+                url,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=req_body,
+            )
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        err_str = f"Error de conexión con Gemini: {exc}"[:400]
+        db.execute(
+            text(
+                "INSERT INTO gemini_usage_logs ("
+                "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
+                ") VALUES (:pid, :model, :title, :preview, :lat, 'error', :err)"
+            ),
+            {"pid": pid, "model": chosen_model, "title": title[:120], "preview": preview, "lat": latency_ms, "err": err_str},
+        )
+        db.commit()
+        raise HTTPException(status_code=502, detail=err_str)
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    if resp.status_code == 429:
+        err_msg = _extract_google_error(resp)
+        db.execute(
+            text(
+                "INSERT INTO gemini_usage_logs ("
+                "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
+                ") VALUES (:pid, :model, :title, :preview, :lat, 'rate_limited', :err)"
+            ),
+            {"pid": pid, "model": chosen_model, "title": title[:120], "preview": preview, "lat": latency_ms, "err": err_msg},
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=429,
+            detail="Límite de cuota de Gemini alcanzado (429). Cambia a Gemini 3.5 Flash-Lite o a otra cuenta en Gemini IA.",
+        )
+
+    if resp.status_code != 200:
+        err_msg = _extract_google_error(resp)
+        db.execute(
+            text(
+                "INSERT INTO gemini_usage_logs ("
+                "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
+                ") VALUES (:pid, :model, :title, :preview, :lat, 'error', :err)"
+            ),
+            {"pid": pid, "model": chosen_model, "title": title[:120], "preview": preview, "lat": latency_ms, "err": err_msg},
+        )
+        db.commit()
+        raise HTTPException(status_code=502, detail=f"Gemini respondió HTTP {resp.status_code}: {err_msg}")
+
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    text_chunks: list[str] = []
+    grounding_urls: list[str] = []
+    if candidates and isinstance(candidates[0], dict):
+        content = candidates[0].get("content") or {}
+        for p in content.get("parts") or []:
+            if not isinstance(p, dict) or p.get("thought") is True:
+                continue
+            if p.get("text"):
+                text_chunks.append(str(p["text"]))
+        gmeta = candidates[0].get("groundingMetadata") or {}
+        for ch in gmeta.get("groundingChunks") or []:
+            if isinstance(ch, dict):
+                web_uri = ((ch.get("web") or {}).get("uri") or "").strip()
+                if web_uri and web_uri not in grounding_urls:
+                    grounding_urls.append(web_uri)
+
+    response_text = "\n".join(text_chunks).strip()
+    meta = data.get("usageMetadata") or {}
+    prompt_tokens = int(meta.get("promptTokenCount") or 0)
+    output_tokens = int(meta.get("candidatesTokenCount") or 0)
+    thought_tokens = int(meta.get("thoughtsTokenCount") or 0)
+    total_tokens = int(meta.get("totalTokenCount") or (prompt_tokens + output_tokens + thought_tokens))
+    estimated_cost_usd = _estimate_cost_usd(chosen_model, prompt_tokens, output_tokens, thought_tokens, tier)
+    paid_equiv_usd = _estimate_paid_equivalent_usd(chosen_model, prompt_tokens, output_tokens, thought_tokens)
+
+    db.execute(
+        text(
+            "INSERT INTO gemini_usage_logs ("
+            "  profile_id, model, title, prompt_preview, response_text, "
+            "  prompt_tokens, output_tokens, thought_tokens, total_tokens, "
+            "  estimated_cost_usd, latency_ms, status"
+            ") VALUES ("
+            "  :pid, :model, :title, :preview, :resp, "
+            "  :p_tok, :o_tok, :th_tok, :t_tok, "
+            "  :cost, :lat, 'ok'"
+            ")"
+        ),
+        {
+            "pid": pid,
+            "model": chosen_model,
+            "title": title[:120],
+            "preview": preview,
+            "resp": response_text[:8000],
+            "p_tok": prompt_tokens,
+            "o_tok": output_tokens,
+            "th_tok": thought_tokens,
+            "t_tok": total_tokens,
+            "cost": estimated_cost_usd,
+            "lat": latency_ms,
+        },
+    )
+    db.commit()
+
+    return {
+        "text": response_text,
+        "grounding_urls": grounding_urls,
+        "model": chosen_model,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
+            "thought_tokens": thought_tokens,
+            "total_tokens": total_tokens,
+            "estimated_cost_usd": estimated_cost_usd,
+            "paid_equivalent_usd": paid_equiv_usd,
+            "latency_ms": latency_ms,
+        },
+        "remaining": _compute_usage_summary(db, row),
+    }
 
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
@@ -1138,3 +1372,540 @@ def clear_gemini_logs(
         db.execute(text("DELETE FROM gemini_usage_logs"))
     db.commit()
     return {"ok": True}
+
+
+# ── 5 Superpoderes Gemini API (0 créditos Antigravity) ───────────────────────
+
+class AnalyzeLotPhotosBody(BaseModel):
+    photo_urls: list[str] = Field(..., min_length=1, max_length=10)
+    title: str = Field(default="", max_length=200)
+    publisher: str = Field(default="", max_length=120)
+    price: float = Field(default=0, ge=0)
+    model: Optional[str] = Field(default=None, max_length=100)
+
+
+class EnrichSeriesBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    publisher: Optional[str] = Field(default=None, max_length=120)
+    category_name: Optional[str] = Field(default=None, max_length=80)
+    volume_labels: list[str] = Field(default_factory=list)
+    model: Optional[str] = Field(default=None, max_length=100)
+
+
+class BuscalibreLookupBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    publisher: Optional[str] = Field(default=None, max_length=120)
+    volume_labels: list[str] = Field(default_factory=list)
+    model: Optional[str] = Field(default=None, max_length=100)
+
+
+class GenerateDescriptionBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    author: Optional[str] = Field(default=None, max_length=120)
+    publisher: Optional[str] = Field(default=None, max_length=120)
+    price: float = Field(default=0, ge=0)
+    lot_items: list[dict] = Field(default_factory=list)
+    series_info: Optional[dict] = None
+    ref_total_price: Optional[int] = Field(default=None, ge=0)
+    savings_percent: Optional[int] = Field(default=None, ge=0)
+    current_description: Optional[str] = None
+    model: Optional[str] = Field(default=None, max_length=100)
+
+
+class SuggestReplyBody(BaseModel):
+    channel: str = Field(default="chat", max_length=40)
+    customer_name: Optional[str] = Field(default=None, max_length=120)
+    product_title: Optional[str] = Field(default=None, max_length=200)
+    product_sku: Optional[str] = Field(default=None, max_length=60)
+    subject: Optional[str] = Field(default=None, max_length=240)
+    messages: list[dict] = Field(default_factory=list)
+    tone: str = Field(default="amable", max_length=40)
+    extra_instruction: Optional[str] = Field(default=None, max_length=400)
+    model: Optional[str] = Field(default=None, max_length=100)
+
+
+@router.post("/analyze-lot-photos")
+def gemini_analyze_lot_photos(
+    body: AnalyzeLotPhotosBody,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Analiza 1 a 10 fotos de un lote/pack con Gemini Vision y devuelve todos los tomos, editorial, idioma y coordenadas (x, y)."""
+    clean_urls = [u.strip() for u in body.photo_urls if u and u.strip()][:10]
+    if not clean_urls:
+        raise HTTPException(status_code=400, detail="Debes enviar al menos una URL de foto válida.")
+
+    parts: list[dict] = [
+        {
+            "text": (
+                f"Analiza estas {len(clean_urls)} foto(s) de un producto/pack de Alpacachino Store.\n"
+                f"Contexto actual (opcional): título='{body.title}', editorial='{body.publisher}'.\n"
+                "Lee CADA tomo, lomo o portada visible en CADA foto (no omitas ninguno). "
+                "Indica en qué foto aparece (`photo_index`, empezando en 0) y las coordenadas normalizadas "
+                "(`mark_x`, `mark_y` entre 0.0 y 1.0, siendo 0,0 la esquina superior izquierda) del centro aproximado de ese tomo "
+                "para poder tacharlo con una X si se vende.\n"
+                "Responde EXCLUSIVAMENTE un objeto JSON válido con esta estructura exacta:\n"
+                '{"series_title":"...", "author":"...", "category_hint":"Manga|Cómic|Novela gráfica", '
+                '"items":[{"volume_label":"Tomo 1","publisher":"Panini Mex","language":"Español",'
+                '"condition":"Buen estado","details":null,"photo_index":0,"mark_x":0.25,"mark_y":0.35}]}'
+            )
+        }
+    ]
+    loaded_indices: list[int] = []
+    for idx, u in enumerate(clean_urls):
+        img_part = _download_image_as_inline_part(u)
+        if img_part is not None:
+            parts.append({"text": f"--- FOTO {idx + 1} (photo_index={idx}) ---"})
+            parts.append(img_part)
+            loaded_indices.append(idx)
+
+    if not loaded_indices:
+        raise HTTPException(status_code=400, detail="No se pudo descargar ninguna foto para analizar.")
+
+    sys_inst = (
+        "Eres un experto catalogador de mangas y cómics en Chile (Alpacachino Store). "
+        "Reconoces con precisión logotipos editoriales (Ivrea Arg, Ivrea Esp, Panini Mex, Panini Arg, Panini Esp, "
+        "Norma, Planeta, ECC, Milky Way, Ovni Press, VIZ Media, Seven Seas, Kodansha, Image Comics, DC Comics, Marvel, Dark Horse). "
+        "Devuelve SOLO JSON estricto sin explicaciones ni markdown."
+    )
+    res = call_gemini_core(
+        db,
+        parts=parts,
+        system_instruction=sys_inst,
+        title=f"Visión tomos: {body.title[:45] or 'Pack'} ({len(loaded_indices)} foto/s)",
+        prompt_preview=f"Análisis visual multi-foto ({len(loaded_indices)} fotos) de {body.title or 'producto'}",
+        model=body.model,
+        response_mime_type="application/json",
+        temperature=0.15,
+        max_output_tokens=4096,
+    )
+    try:
+        parsed = _extract_json_payload(res["text"])
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini no devolvió JSON válido: {exc}")
+
+    if isinstance(parsed, list):
+        raw_items = parsed
+        series_title = body.title.strip()
+        author = None
+        category_hint = None
+    else:
+        raw_items = parsed.get("items") or []
+        series_title = str(parsed.get("series_title") or body.title or "").strip()
+        author = str(parsed.get("author") or "").strip() or None
+        category_hint = str(parsed.get("category_hint") or "").strip() or None
+
+    valid_conditions = {"Nuevo", "Como nuevo", "Buen estado", "Con detalles"}
+    valid_langs = {"Español", "Inglés", "Japonés"}
+    max_pidx = len(clean_urls) - 1
+    seen: set[tuple[str, str]] = set()
+    clean_items: list[dict] = []
+
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        lbl = str(it.get("volume_label") or "").strip()[:80]
+        if not lbl:
+            continue
+        pub = str(it.get("publisher") or body.publisher or "").strip()[:120] or None
+        key = (lbl.lower(), (pub or "").lower())
+        if key in seen:
+            continue
+        seen.add(key)
+
+        lang = str(it.get("language") or "Español").strip()
+        if lang not in valid_langs:
+            lang = "Inglés" if "engl" in lang.lower() or "ingl" in lang.lower() else "Japonés" if "jap" in lang.lower() else "Español"
+        cond = str(it.get("condition") or "Buen estado").strip()
+        if cond not in valid_conditions:
+            cond = "Buen estado"
+
+        try:
+            pidx = max(0, min(max_pidx, int(it.get("photo_index") or 0)))
+        except Exception:
+            pidx = 0
+        try:
+            mx = round(max(0.02, min(0.98, float(it["mark_x"]))), 4) if it.get("mark_x") is not None else None
+        except Exception:
+            mx = None
+        try:
+            my = round(max(0.02, min(0.98, float(it["mark_y"]))), 4) if it.get("mark_y") is not None else None
+        except Exception:
+            my = None
+
+        clean_items.append(
+            {
+                "volume_label": lbl,
+                "publisher": pub,
+                "language": lang,
+                "unit_price": 0,
+                "condition": cond,
+                "details": str(it.get("details") or "").strip()[:280] or None,
+                "is_sold": False,
+                "mark_x": mx,
+                "mark_y": my,
+                "mark_size": 0.14,
+                "photo_index": pidx,
+            }
+        )
+
+    clean_items.sort(key=lambda x: (_num_from_label(x["volume_label"]), x["volume_label"]))
+    if body.price and body.price > 0 and clean_items:
+        unit = max(500, int(round(body.price / len(clean_items) / 500.0) * 500))
+        for item in clean_items:
+            item["unit_price"] = unit
+    for pos, item in enumerate(clean_items):
+        item["position"] = pos
+
+    return {
+        "ok": True,
+        "series_title": series_title,
+        "author": author,
+        "category_hint": category_hint,
+        "items": clean_items,
+        "photos_analyzed": len(loaded_indices),
+        "model": res["model"],
+        "usage": res["usage"],
+        "remaining": res["remaining"],
+    }
+
+
+@router.post("/enrich-series")
+def gemini_enrich_series(
+    body: EnrichSeriesBody,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Completa sinopsis en español, autor, géneros, tomos totales, estado y enlaces editoriales usando Gemini + Google Search."""
+    from app.api.routes.series_info import build_series_links
+
+    vols_txt = ", ".join(body.volume_labels[:25]) if body.volume_labels else ""
+    prompt = (
+        f"Busca información editorial exacta para la obra: '{body.title}' "
+        f"(editorial: '{body.publisher or 'desconocida'}', categoría: '{body.category_name or 'Manga/Cómic'}')."
+        + (f" Los tomos disponibles en el pack son: {vols_txt}." if vols_txt else "")
+        + "\nDevuelve EXCLUSIVAMENTE un objeto JSON válido con estas claves:\n"
+        '{"synopsis":"sinopsis atractiva en español de 2-3 frases (max 350 caracteres), sin spoilers", '
+        '"author":"nombre del autor/guionista", '
+        '"genres":"Acción, Fantasía, Drama", '
+        '"total_volumes": 25, '
+        '"series_status":"Finalizada|En publicación|En pausa|Tomo único", '
+        '"edition_region":"México|Argentina|España|Inglés / USA|Chile / Latam", '
+        '"whakoom_url":"https://www.whakoom.com/... o null", '
+        '"listadomanga_url":"https://www.listadomanga.es/... o null", '
+        '"comics_db_url":"https://leagueofcomicgeeks.com/... o null", '
+        '"anilist_url":"https://anilist.co/... o null"}'
+    )
+    res = call_gemini_core(
+        db,
+        parts=[{"text": prompt}],
+        system_instruction=(
+            "Eres un editor bibliográfico de mangas y cómics en español. "
+            "Usa Google Search para confirmar total de tomos, autor y estado real. "
+            "No inventes URLs: usa solo enlaces reales encontrados o null. Devuelve solo JSON válido."
+        ),
+        title=f"Ficha serie: {body.title[:45]}",
+        prompt_preview=prompt[:200],
+        model=body.model,
+        use_google_search=True,
+        temperature=0.25,
+        max_output_tokens=2048,
+    )
+    try:
+        parsed = _extract_json_payload(res["text"])
+        if not isinstance(parsed, dict):
+            parsed = {}
+    except Exception:
+        parsed = {}
+
+    fallback = build_series_links(body.title, body.publisher, body.category_name)
+
+    def _safe_url(val: object, domain_hint: str, fb: str | None) -> str | None:
+        s = str(val or "").strip()
+        if s.startswith("https://") and domain_hint in s.lower():
+            return s
+        return fb
+
+    total_vols = None
+    try:
+        tv = parsed.get("total_volumes")
+        if tv is not None and int(tv) > 0:
+            total_vols = min(500, int(tv))
+    except Exception:
+        total_vols = None
+
+    series_info = {
+        "synopsis": str(parsed.get("synopsis") or "").strip()[:1900] or None,
+        "genres": str(parsed.get("genres") or "").strip()[:280] or None,
+        "total_volumes": total_vols,
+        "series_status": str(parsed.get("series_status") or "").strip()[:60] or None,
+        "edition_region": str(parsed.get("edition_region") or fallback.get("edition_region") or "").strip()[:60] or None,
+        "whakoom_url": _safe_url(parsed.get("whakoom_url"), "whakoom.com", fallback.get("whakoom_url")),
+        "listadomanga_url": _safe_url(parsed.get("listadomanga_url"), "listadomanga.es", fallback.get("listadomanga_url")),
+        "comics_db_url": _safe_url(parsed.get("comics_db_url"), "leagueofcomicgeeks.com", fallback.get("comics_db_url")),
+        "anilist_url": _safe_url(parsed.get("anilist_url"), "anilist.co", None),
+        "source": "gemini",
+    }
+    return {
+        "ok": True,
+        "series_info": series_info,
+        "author": str(parsed.get("author") or "").strip() or None,
+        "model": res["model"],
+        "usage": res["usage"],
+        "remaining": res["remaining"],
+    }
+
+
+@router.post("/buscalibre-lookup")
+def gemini_buscalibre_lookup(
+    body: BuscalibreLookupBody,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Busca precios CLP y URLs reales de buscalibre.cl por tomo usando Google Search grounding e inyecta el código de afiliado."""
+    from app.api.routes.reference_pricing import (
+        build_buscalibre_search_url,
+        ensure_buscalibre_affiliate_url,
+        get_ref_pricing_config,
+    )
+
+    cfg = get_ref_pricing_config(db)
+    aff_id = cfg.get("affiliate_id") or "eca8fc2a1ffd96a20372"
+    vols = [v.strip() for v in body.volume_labels if v and v.strip()][:25]
+    if not vols:
+        vols = ["Tomo único"]
+
+    prompt = (
+        f"Busca en site:buscalibre.cl el precio actual en pesos chilenos (CLP) y el link directo de producto "
+        f"para la serie '{body.title}' (editorial: '{body.publisher or ''}') en estos tomos: {', '.join(vols)}.\n"
+        "Responde EXCLUSIVAMENTE un JSON válido con esta forma:\n"
+        '{"items":[{"volume_label":"Tomo 1","ref_price":11990,"ref_url":"https://www.buscalibre.cl/libro-.../p/...","note":"ok"}]}\n'
+        "Si no encuentras el precio exacto de un tomo, usa null en ref_price y null en ref_url."
+    )
+    res = call_gemini_core(
+        db,
+        parts=[{"text": prompt}],
+        system_instruction=(
+            "Eres un investigador de precios retail en Buscalibre Chile. "
+            "Usa Google Search grounding para consultar precios reales en CLP en buscalibre.cl. "
+            "Nunca inventes una URL /p/ si no apareció en la búsqueda; devuelve null en ese caso. Solo JSON válido."
+        ),
+        title=f"Buscalibre: {body.title[:45]} ({len(vols)} tomo/s)",
+        prompt_preview=prompt[:200],
+        model=body.model,
+        use_google_search=True,
+        temperature=0.2,
+        max_output_tokens=3072,
+    )
+    try:
+        parsed = _extract_json_payload(res["text"])
+        raw_items = parsed.get("items", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+    except Exception:
+        raw_items = []
+
+    grounding_bl = [u for u in res.get("grounding_urls", []) if "buscalibre.cl" in u.lower()]
+    by_label: dict[str, dict] = {}
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        vl = str(it.get("volume_label") or "").strip()
+        if vl:
+            by_label[vl.lower()] = it
+
+    out_items: list[dict] = []
+    for vl in vols:
+        found = by_label.get(vl.lower())
+        if not found:
+            n_target = _num_from_label(vl)
+            if n_target < 999999:
+                for k, cand in by_label.items():
+                    if _num_from_label(k) == n_target:
+                        found = cand
+                        break
+        ref_price: int | None = None
+        ref_url_raw: str | None = None
+        note = ""
+        if found:
+            try:
+                rp = int(round(float(found.get("ref_price")))) if found.get("ref_price") is not None else None
+                if rp and 1000 <= rp <= 500000:
+                    ref_price = rp
+            except Exception:
+                ref_price = None
+            ru = str(found.get("ref_url") or "").strip()
+            if ru.startswith("https://") and "buscalibre.cl" in ru.lower():
+                ref_url_raw = ru
+            note = str(found.get("note") or "")[:120]
+
+        final_url = ensure_buscalibre_affiliate_url(ref_url_raw, aff_id) if ref_url_raw else build_buscalibre_search_url(body.title, vl, body.publisher, affiliate_id=aff_id)
+        out_items.append(
+            {
+                "volume_label": vl,
+                "ref_price": ref_price,
+                "ref_url": final_url,
+                "is_exact_url": bool(ref_url_raw),
+                "ref_source": "gemini_buscalibre",
+                "note": note,
+            }
+        )
+
+    return {
+        "ok": True,
+        "affiliate_id": aff_id,
+        "items": out_items,
+        "grounding_buscalibre_urls": [ensure_buscalibre_affiliate_url(u, aff_id) for u in grounding_bl[:15]],
+        "model": res["model"],
+        "usage": res["usage"],
+        "remaining": res["remaining"],
+    }
+
+
+@router.post("/generate-description")
+def gemini_generate_description(
+    body: GenerateDescriptionBody,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Redacta una descripción comercial lista para Web + Facebook Marketplace + Instagram + Página FB."""
+    avail = [it for it in (body.lot_items or []) if not bool(it.get("is_sold"))]
+    sold_count = sum(1 for it in (body.lot_items or []) if bool(it.get("is_sold")))
+    vol_lines = []
+    for it in avail[:30]:
+        lbl = str(it.get("volume_label") or "Tomo").strip()
+        pub = str(it.get("publisher") or "").strip()
+        up = int(round(float(it.get("unit_price") or 0)))
+        cond = str(it.get("condition") or "Buen estado").strip()
+        det = str(it.get("details") or "").strip()
+        meta = f" ({pub})" if pub else ""
+        p_txt = f" — ${up:,}".replace(",", ".") if up > 0 else ""
+        d_txt = f" [{cond}: {det}]" if det else (f" [{cond}]" if cond != "Buen estado" else "")
+        vol_lines.append(f"• {lbl}{meta}{p_txt}{d_txt}")
+
+    si = body.series_info or {}
+    include_ref = si.get("include_ref_price_in_desc", True)
+    include_info = si.get("include_series_info_in_desc", True)
+    price_clp = int(round(body.price))
+
+    ctx_parts = [
+        f"Producto: {body.title}",
+        f"Autor: {body.author or 'No especificado'}",
+        f"Editorial: {body.publisher or 'No especificada'}",
+        f"Precio total lote: ${price_clp:,} CLP".replace(",", ".") if price_clp > 0 else "",
+    ]
+    if vol_lines:
+        ctx_parts.append("Tomos disponibles:\n" + "\n".join(vol_lines))
+    if sold_count:
+        ctx_parts.append(f"(Nota: {sold_count} tomo(s) ya vendidos — NO los incluyas como disponibles)")
+    if include_ref and body.ref_total_price and body.ref_total_price > price_clp:
+        ctx_parts.append(
+            f"Referencia Buscalibre: ${int(body.ref_total_price):,} CLP (ahorro {body.savings_percent or 0}%)".replace(",", ".")
+        )
+    if include_info and si.get("synopsis"):
+        ctx_parts.append(f"Sinopsis de referencia: {str(si['synopsis'])[:400]}")
+
+    prompt = (
+        "Redacta la descripción final de venta para Alpacachino Store (Chile) usando estos datos:\n\n"
+        + "\n".join([p for p in ctx_parts if p])
+        + "\n\nReglas obligatorias:\n"
+        "- Empieza en la primera línea con `[Santiago]`.\n"
+        "- Tono cercano, confiable y profesional de coleccionista en Chile (sin exagerar ni sonar spam).\n"
+        "- Si hay tomos listados, incluye una sección clara `Detalle por tomo:` con solo los disponibles.\n"
+        "- Si hay referencia Buscalibre en los datos, destaca el ahorro en una línea.\n"
+        "- Si hay sinopsis en los datos, incluye un bloque breve `Sobre la serie:`.\n"
+        "- Menciona entregas en estaciones de Metro de Santiago y envíos a todo Chile vía Blue Express y Starken.\n"
+        "- Termina con 5 hashtags relevantes en una línea.\n"
+        "- Máximo 1800 caracteres. Devuelve SOLO el texto final listo para pegar."
+    )
+    res = call_gemini_core(
+        db,
+        parts=[{"text": prompt}],
+        system_instruction="Eres el redactor comercial de Alpacachino Store (tienda chilena de mangas y cómics). Devuelve texto limpio sin markdown innecesario.",
+        title=f"Descripción: {body.title[:45]}",
+        prompt_preview=prompt[:200],
+        model=body.model,
+        temperature=0.55,
+        max_output_tokens=2048,
+    )
+    return {
+        "ok": True,
+        "description": res["text"].strip(),
+        "model": res["model"],
+        "usage": res["usage"],
+        "remaining": res["remaining"],
+    }
+
+
+@router.post("/suggest-reply")
+def gemini_suggest_reply(
+    body: SuggestReplyBody,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Sugiere una respuesta lista para enviar en chat web, Marketplace, Instagram o Correo usando stock real de Supabase."""
+    product_ctx = ""
+    if body.product_sku:
+        try:
+            row = db.execute(
+                text(
+                    "SELECT p.id, p.title, p.price, p.publisher, p.is_active, COALESCE(i.quantity, 0) "
+                    "FROM products p LEFT JOIN inventory i ON i.product_id = p.id "
+                    "WHERE p.sku = :sku LIMIT 1"
+                ),
+                {"sku": body.product_sku.strip()},
+            ).fetchone()
+            if row:
+                pid, ptitle, pprice, ppub, pactive, pqty = row
+                avail_vols = [
+                    r[0]
+                    for r in db.execute(
+                        text("SELECT volume_label FROM product_lot_items WHERE product_id = :pid AND is_sold = false ORDER BY position ASC LIMIT 30"),
+                        {"pid": pid},
+                    ).fetchall()
+                ]
+                status_txt = "DISPONIBLE" if (pactive and int(pqty) > 0) else "VENDIDO / AGOTADO"
+                product_ctx = (
+                    f"Datos reales en tienda ({body.product_sku}): {ptitle} | Editorial: {ppub or '-'} | "
+                    f"Precio: ${int(float(pprice or 0)):,} CLP | Estado: {status_txt} (stock {int(pqty)})".replace(",", ".")
+                )
+                if avail_vols:
+                    product_ctx += f" | Tomos disponibles: {', '.join(avail_vols)}"
+        except Exception:
+            pass
+
+    history_lines = []
+    for m in (body.messages or [])[-10:]:
+        sender = str(m.get("sender") or m.get("role") or "cliente")
+        txt = str(m.get("body") or m.get("text") or "").strip()
+        if txt:
+            history_lines.append(f"- {sender}: {txt[:400]}")
+
+    prompt = (
+        f"Canal: {body.channel} | Cliente: {body.customer_name or 'Cliente'}\n"
+        + (f"Asunto: {body.subject}\n" if body.subject else "")
+        + (f"Producto consultado: {body.product_title}\n" if body.product_title else "")
+        + (f"{product_ctx}\n" if product_ctx else "")
+        + f"Tono deseado: {body.tone}\n"
+        + (f"Instrucción extra: {body.extra_instruction}\n" if body.extra_instruction else "")
+        + "Conversación / mensaje:\n"
+        + ("\n".join(history_lines) if history_lines else "(Sin historial previo)")
+        + "\n\nRedacta UNA sola respuesta breve, clara y natural en español de Chile, lista para enviar directamente "
+        "(sin comillas, sin explicar qué hiciste). Si preguntan por envíos, menciona Blue Express o Starken a todo Chile "
+        "y entregas en Metro Santiago. Si el producto figura agotado, indícalo amablemente."
+    )
+    res = call_gemini_core(
+        db,
+        parts=[{"text": prompt}],
+        system_instruction="Eres atención al cliente de Alpacachino Store (Chile). Responde breve, cercano, honesto y usando solo datos confirmados.",
+        title=f"Respuesta ({body.channel}): {(body.customer_name or body.product_title or 'Cliente')[:35]}",
+        prompt_preview=prompt[:200],
+        model=body.model,
+        temperature=0.55,
+        max_output_tokens=1024,
+    )
+    return {
+        "ok": True,
+        "reply": res["text"].strip(),
+        "model": res["model"],
+        "usage": res["usage"],
+        "remaining": res["remaining"],
+    }

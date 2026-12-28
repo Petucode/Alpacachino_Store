@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
+import { api } from "../../api/client";
 import { clp } from "../../lib/format";
-import type { TomoLote } from "./comun";
+import { mensajeError, type TomoLote } from "./comun";
 
 const ESTADOS_TOMO = ["Nuevo", "Como nuevo", "Buen estado", "Con detalles"];
 const IDIOMAS_TOMO = ["Español", "Inglés", "Japonés"];
@@ -531,6 +532,7 @@ export default function EditorTomosLote({
   onAplicarPrecioLote,
   onAplicarEditorialLote,
   onAplicarTituloLote,
+  onAplicarAutor,
   onActualizarDescripcionCompleta,
   onCopiarADescripcion,
   onDetectarTodosLosTomos,
@@ -546,6 +548,7 @@ export default function EditorTomosLote({
   onAplicarPrecioLote: (nuevoPrecio: number) => void;
   onAplicarEditorialLote: (nuevaEditorial: string) => void;
   onAplicarTituloLote?: (nuevoTitulo: string) => void;
+  onAplicarAutor?: (nuevoAutor: string) => void;
   onActualizarDescripcionCompleta?: (nuevaDescripcion: string) => void;
   onCopiarADescripcion: (texto: string) => void;
   onDetectarTodosLosTomos?: () => void;
@@ -555,6 +558,9 @@ export default function EditorTomosLote({
   const [tamanoDefault, setTamanoDefault] = useState(0.14);
   const [customPubIdx, setCustomPubIdx] = useState<Set<number>>(new Set());
   const [autoSyncTexto, setAutoSyncTexto] = useState(true);
+  const [analizandoFotos, setAnalizandoFotos] = useState(false);
+  const [buscandoBuscalibre, setBuscandoBuscalibre] = useState(false);
+  const [avisoGemini, setAvisoGemini] = useState<{ tono: "ok" | "error"; texto: string } | null>(null);
   const imgRef = useRef<HTMLDivElement>(null);
 
   const allPhotos = (photoUrls && photoUrls.length > 0 ? photoUrls : coverUrl ? [coverUrl] : []).filter(
@@ -719,6 +725,153 @@ export default function EditorTomosLote({
     }
   };
 
+  const analizarFotosConGemini = async () => {
+    if (allPhotos.length === 0) return;
+    setAvisoGemini(null);
+    setAnalizandoFotos(true);
+    try {
+      const res = await api.post("/admin/integrations/gemini/analyze-lot-photos", {
+        photo_urls: allPhotos,
+        title: tituloProducto.trim(),
+        publisher: editorialProducto.trim(),
+        price: precioLote,
+      });
+      const data = res.data as {
+        series_title?: string;
+        author?: string | null;
+        photos_analyzed?: number;
+        items?: TomoLote[];
+      };
+      const detected = data.items ?? [];
+      if (detected.length === 0) {
+        setAvisoGemini({ tono: "error", texto: "Gemini no pudo identificar tomos visibles en las fotos." });
+        return;
+      }
+
+      // Preservar estado vendido / precio individual / ref Buscalibre de tomos ya existentes
+      const existingByNum = new Map<string, TomoLote>();
+      for (const ex of items) {
+        existingByNum.set((ex.volume_label || "").trim().toLowerCase(), ex);
+      }
+      const merged = detected.map((d, position) => {
+        const match = existingByNum.get((d.volume_label || "").trim().toLowerCase());
+        return {
+          ...d,
+          is_sold: match?.is_sold ?? false,
+          unit_price: match && match.unit_price > 0 ? match.unit_price : d.unit_price,
+          ref_price: match?.ref_price ?? d.ref_price ?? null,
+          ref_url: match?.ref_url ?? d.ref_url ?? null,
+          ref_source: match?.ref_source ?? d.ref_source ?? "buscalibre",
+          position,
+        };
+      });
+
+      setCustomPubIdx(new Set());
+      aplicarCambios(merged, true);
+      setUbicandoIdx(null);
+
+      // Actualizar título si está vacío o si ya contiene una cláusula de tomos
+      if (onAplicarTituloLote) {
+        const nextTitle = actualizarTituloConTomosDisponibles(tituloProducto, merged);
+        if (nextTitle !== tituloProducto) {
+          onAplicarTituloLote(nextTitle);
+        } else if (data.series_title) {
+          const clausula = formatearClausulaTomos(merged.filter((i) => !i.is_sold), false);
+          if (clausula) onAplicarTituloLote(`${data.series_title} — ${clausula}`);
+        }
+      }
+      if (onAplicarAutor && data.author) {
+        onAplicarAutor(data.author);
+      }
+      if (onActualizarDescripcionCompleta && descripcionProducto !== undefined) {
+        const nuevoTitulo = onAplicarTituloLote
+          ? actualizarTituloConTomosDisponibles(tituloProducto, merged)
+          : tituloProducto;
+        onActualizarDescripcionCompleta(
+          actualizarDescripcionConTomos(descripcionProducto, tituloProducto, nuevoTitulo, merged, precioLote)
+        );
+      }
+
+      setAvisoGemini({
+        tono: "ok",
+        texto: `Gemini analizó ${data.photos_analyzed ?? allPhotos.length} foto(s) y detectó ${merged.length} tomo(s) con ubicación lista para X (0 créditos Antigravity).`,
+      });
+    } catch (err) {
+      setAvisoGemini({
+        tono: "error",
+        texto: mensajeError(err, "No se pudo analizar las fotos con Gemini."),
+      });
+    } finally {
+      setAnalizandoFotos(false);
+    }
+  };
+
+  const buscarBuscalibreConGemini = async () => {
+    const baseTitle = tituloProducto.trim();
+    if (!baseTitle) {
+      setAvisoGemini({ tono: "error", texto: "Escribe primero el título del producto para buscar en Buscalibre." });
+      return;
+    }
+    setAvisoGemini(null);
+    setBuscandoBuscalibre(true);
+    try {
+      const availLabels = items.filter((i) => !i.is_sold).map((i) => i.volume_label);
+      const res = await api.post("/admin/integrations/gemini/buscalibre-lookup", {
+        title: baseTitle,
+        publisher: editorialProducto.trim() || null,
+        volume_labels: availLabels,
+      });
+      const found = (res.data?.items ?? []) as Array<{
+        volume_label: string;
+        ref_price: number | null;
+        ref_url: string | null;
+        is_exact_url?: boolean;
+        ref_source?: string;
+      }>;
+      if (found.length === 0) {
+        setAvisoGemini({ tono: "error", texto: "Gemini no encontró resultados en Buscalibre para estos tomos." });
+        return;
+      }
+
+      let updatedCount = 0;
+      let priceCount = 0;
+      const byLbl = new Map<string, (typeof found)[0]>();
+      for (const f of found) byLbl.set(f.volume_label.trim().toLowerCase(), f);
+
+      const next = items.map((it) => {
+        if (it.is_sold) return it;
+        const match = byLbl.get(it.volume_label.trim().toLowerCase());
+        if (!match) return it;
+        // Respetar precios exactos ingresados manualmente
+        const keepExact = it.ref_source === "buscalibre_exact" && Boolean(it.ref_price) && Boolean(it.ref_url);
+        if (keepExact) return it;
+        const nextPrice = match.ref_price ?? it.ref_price ?? null;
+        const nextUrl = match.ref_url ?? it.ref_url ?? null;
+        if (match.ref_price) priceCount++;
+        if (nextPrice !== it.ref_price || nextUrl !== it.ref_url) updatedCount++;
+        return {
+          ...it,
+          ref_price: nextPrice,
+          ref_url: nextUrl,
+          ref_source: "gemini_buscalibre",
+        };
+      });
+
+      onChange(next);
+      setAvisoGemini({
+        tono: "ok",
+        texto: `Buscalibre actualizado con Gemini: ${updatedCount} tomo(s) con link de afiliado (${priceCount} con precio real CLP encontrado · 0 créditos Antigravity).`,
+      });
+    } catch (err) {
+      setAvisoGemini({
+        tono: "error",
+        texto: mensajeError(err, "No se pudo consultar Buscalibre con Gemini."),
+      });
+    } finally {
+      setBuscandoBuscalibre(false);
+    }
+  };
+
   return (
     <fieldset className="rounded-xl border border-humo p-4 space-y-4">
       <legend className="px-2 text-sm font-medium text-tinta-suave">
@@ -753,6 +906,28 @@ export default function EditorTomosLote({
           >
             + Agregar tomo
           </button>
+          {allPhotos.length > 0 && (
+            <button
+              type="button"
+              disabled={analizandoFotos}
+              onClick={() => void analizarFotosConGemini()}
+              className="rounded-full bg-morado px-3.5 py-1.5 text-xs font-bold text-white hover:opacity-90 disabled:opacity-60 transition-opacity"
+              title="Lee todas las fotos del producto usando tu API Key propia de Gemini (0 créditos Antigravity)"
+            >
+              {analizandoFotos ? "👁️ Analizando fotos…" : `👁️ Analizar ${allPhotos.length} foto(s) (Gemini)`}
+            </button>
+          )}
+          {items.length > 0 && (
+            <button
+              type="button"
+              disabled={buscandoBuscalibre}
+              onClick={() => void buscarBuscalibreConGemini()}
+              className="rounded-full bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:opacity-90 disabled:opacity-60 transition-opacity"
+              title="Busca precios CLP y links reales en buscalibre.cl con tu código de afiliado usando Gemini + Google Search (0 créditos Antigravity)"
+            >
+              {buscandoBuscalibre ? "💰 Buscando…" : "💰 Precios Buscalibre (Gemini)"}
+            </button>
+          )}
           {items.length > 0 && (
             <>
               <button
@@ -826,6 +1001,18 @@ export default function EditorTomosLote({
           </div>
         )}
       </div>
+
+      {avisoGemini && (
+        <div
+          className={`rounded-lg px-3 py-2 text-xs font-medium ${
+            avisoGemini.tono === "ok"
+              ? "bg-exito-tenue text-exito"
+              : "bg-alerta-tenue text-alerta"
+          }`}
+        >
+          {avisoGemini.texto}
+        </div>
+      )}
 
       {items.length === 0 ? (
         <p className="rounded-lg bg-nube/60 px-4 py-3 text-xs text-tinta-suave">

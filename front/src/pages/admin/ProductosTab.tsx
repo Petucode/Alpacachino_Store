@@ -807,6 +807,9 @@ function FormularioProducto({
     include_series_info_in_desc: producto?.series_info?.include_series_info_in_desc ?? true,
   });
   const [buscandoInfo, setBuscandoInfo] = useState(false);
+  const [buscandoInfoGemini, setBuscandoInfoGemini] = useState(false);
+  const [generandoDescGemini, setGenerandoDescGemini] = useState(false);
+  const [avisoGeminiForm, setAvisoGeminiForm] = useState<string | null>(null);
   const [archivo, setArchivo] = useState<File | null>(null);
   const [subiendoExtra, setSubiendoExtra] = useState(false);
   const [buscadorPacks, setBuscadorPacks] = useState(false);
@@ -1235,7 +1238,47 @@ function FormularioProducto({
       </div>
 
       <div>
-        <label className="etiqueta-campo" htmlFor="p-desc">Descripción</label>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+          <label className="etiqueta-campo !mb-0" htmlFor="p-desc">Descripción</label>
+          <button
+            type="button"
+            disabled={generandoDescGemini || !b.title.trim()}
+            onClick={async () => {
+              setGenerandoDescGemini(true);
+              setError(null);
+              setAvisoGeminiForm(null);
+              try {
+                const res = await api.post("/admin/integrations/gemini/generate-description", {
+                  title: b.title.trim(),
+                  author: b.author.trim() || null,
+                  publisher: b.publisher.trim() || null,
+                  price: Number(b.price) || 0,
+                  lot_items: lotItems,
+                  series_info: seriesInfo,
+                  ref_total_price: producto?.ref_total_price ?? null,
+                  savings_percent: producto?.savings_percent ?? null,
+                  current_description: b.description.trim() || null,
+                });
+                const textOut = String(res.data?.description ?? "").trim();
+                if (textOut) {
+                  setB((prev) => ({ ...prev, description: textOut }));
+                  setAvisoGeminiForm("Descripción redactada con tu API de Gemini (0 créditos Antigravity).");
+                }
+              } catch (err) {
+                setError(mensajeError(err, "No se pudo generar la descripción con Gemini."));
+              } finally {
+                setGenerandoDescGemini(false);
+              }
+            }}
+            className="rounded-full bg-morado px-3 py-1 text-[11px] font-bold text-white hover:opacity-90 disabled:opacity-60 transition-opacity"
+            title="Usa tu API Key de Gemini para redactar la descripción lista para Web, Marketplace, IG y Página FB (0 créditos Antigravity)"
+          >
+            {generandoDescGemini ? "✨ Redactando…" : "✨ Mejorar descripción (Gemini)"}
+          </button>
+        </div>
+        {avisoGeminiForm && (
+          <p className="mb-1.5 text-[11px] font-medium text-exito">{avisoGeminiForm}</p>
+        )}
         <textarea id="p-desc" className="campo min-h-24" {...campo("description")} />
       </div>
 
@@ -1272,6 +1315,52 @@ function FormularioProducto({
 
           <button
             type="button"
+            disabled={buscandoInfoGemini || !b.title.trim()}
+            onClick={async () => {
+              setBuscandoInfoGemini(true);
+              setError(null);
+              setAvisoGeminiForm(null);
+              try {
+                const catName = categorias?.find((c) => c.id === b.category_id)?.name ?? null;
+                const availVols = lotItems.filter((it) => !it.is_sold).map((it) => it.volume_label);
+                const res = await api.post("/admin/integrations/gemini/enrich-series", {
+                  title: b.title.trim(),
+                  publisher: b.publisher.trim() || null,
+                  category_name: catName,
+                  volume_labels: availVols,
+                });
+                const d = (res.data?.series_info ?? {}) as Record<string, unknown>;
+                const foundAuthor = String(res.data?.author ?? "").trim();
+                setSeriesInfo((prev) => ({
+                  ...prev,
+                  synopsis: String(d.synopsis ?? prev.synopsis ?? ""),
+                  genres: String(d.genres ?? prev.genres ?? ""),
+                  total_volumes: d.total_volumes ? String(d.total_volumes) : prev.total_volumes,
+                  series_status: String(d.series_status ?? prev.series_status ?? ""),
+                  edition_region: String(d.edition_region ?? prev.edition_region ?? ""),
+                  whakoom_url: String(d.whakoom_url ?? prev.whakoom_url ?? ""),
+                  listadomanga_url: String(d.listadomanga_url ?? prev.listadomanga_url ?? ""),
+                  comics_db_url: String(d.comics_db_url ?? prev.comics_db_url ?? ""),
+                  anilist_url: String(d.anilist_url ?? prev.anilist_url ?? ""),
+                }));
+                if (foundAuthor) {
+                  setB((prev) => ({ ...prev, author: prev.author.trim() ? prev.author : foundAuthor }));
+                }
+                setAvisoGeminiForm("Sinopsis y ficha editorial completadas con Gemini + Google Search (0 créditos Antigravity).");
+              } catch (err) {
+                setError(mensajeError(err, "No se pudo consultar Gemini para la ficha de la serie."));
+              } finally {
+                setBuscandoInfoGemini(false);
+              }
+            }}
+            className="rounded-full bg-morado px-3 py-1.5 text-xs font-bold text-white hover:opacity-90 disabled:opacity-60 transition-opacity ml-auto"
+            title="Completa sinopsis en español, autor, géneros, tomos totales y enlaces usando Gemini + Google Search (0 créditos Antigravity)"
+          >
+            {buscandoInfoGemini ? "✨ Buscando…" : "✨ Sinopsis + Ficha (Gemini)"}
+          </button>
+
+          <button
+            type="button"
             disabled={buscandoInfo || !b.title.trim()}
             onClick={async () => {
               setBuscandoInfo(true);
@@ -1302,7 +1391,7 @@ function FormularioProducto({
                 setBuscandoInfo(false);
               }
             }}
-            className="btn btn-secundario !py-1.5 !px-3 text-xs font-semibold ml-auto"
+            className="btn btn-secundario !py-1.5 !px-3 text-xs font-semibold"
           >
             {buscandoInfo ? "Buscando…" : "🔍 Buscar info automática"}
           </button>
@@ -1406,6 +1495,7 @@ function FormularioProducto({
         onAplicarPrecioLote={(nuevoPrecio) => setB((prev) => ({ ...prev, price: String(Math.round(nuevoPrecio)) }))}
         onAplicarEditorialLote={(nuevaEd) => setB((prev) => ({ ...prev, publisher: nuevaEd }))}
         onAplicarTituloLote={(nuevoTitulo) => setB((prev) => ({ ...prev, title: nuevoTitulo }))}
+        onAplicarAutor={(nuevoAutor) => setB((prev) => ({ ...prev, author: prev.author.trim() ? prev.author : nuevoAutor }))}
         onActualizarDescripcionCompleta={(nuevaDesc) => setB((prev) => ({ ...prev, description: nuevaDesc }))}
         onCopiarADescripcion={(texto) => {
           setB((prev) => {
@@ -1606,10 +1696,9 @@ function FormularioProducto({
                 {(productosPack?.items ?? [])
                   .filter((cand) => cand.id !== producto?.id && Boolean(cand.cover_url))
                   .map((cand) => {
-                    const already =
-                      absorbedProducts.some((x) => x.id === cand.id) ||
-                      cand.cover_url === b.cover_url.trim() ||
-                      extraImages.includes(cand.cover_url ?? "");
+                    const alreadyAbsorbed = absorbedProducts.some((x) => x.id === cand.id);
+                    const photoAlreadyIn =
+                      cand.cover_url === b.cover_url.trim() || extraImages.includes(cand.cover_url ?? "");
                     return (
                       <div key={cand.id} className="rounded-lg border border-humo bg-superficie p-2 flex items-center justify-between gap-2 text-xs">
                         <div className="flex items-center gap-2 min-w-0">
@@ -1619,16 +1708,21 @@ function FormularioProducto({
                             <p className="text-[11px] text-tinta-suave">
                               {cand.sku} · {clp(Number(cand.price) || 0)}
                               {cand.lot_items?.length ? ` · ${cand.lot_items.length} tomos` : ""}
+                              {photoAlreadyIn && !alreadyAbsorbed ? " · Foto ya agregada" : ""}
                             </p>
                           </div>
                         </div>
                         <button
                           type="button"
-                          disabled={already || extraImages.length >= 9}
+                          disabled={alreadyAbsorbed || (!photoAlreadyIn && extraImages.length >= 9)}
                           className="btn btn-secundario !py-1 !px-2 text-[11px] shrink-0"
                           onClick={() => agregarFotoDeProducto(cand)}
                         >
-                          {already ? "✓ Sumado" : "+ Sumar al Pack"}
+                          {alreadyAbsorbed
+                            ? "✓ Sumado"
+                            : photoAlreadyIn
+                              ? "+ Fusionar tomos"
+                              : "+ Sumar al Pack"}
                         </button>
                       </div>
                     );

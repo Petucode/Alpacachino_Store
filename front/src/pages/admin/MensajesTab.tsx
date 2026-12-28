@@ -101,6 +101,8 @@ export default function MensajesTab() {
   const [replyDraft, setReplyDraft] = useState("");
   const [replyingCommentId, setReplyingCommentId] = useState<number | null>(null);
   const [commentReplyDraft, setCommentReplyDraft] = useState("");
+  const [sugiriendoChat, setSugiriendoChat] = useState(false);
+  const [sugiriendoCommentId, setSugiriendoCommentId] = useState<number | null>(null);
   const [editingCommentId, setEditingCommentId] = useState<number | null>(null);
   const [commentEditDraft, setCommentEditDraft] = useState("");
   const [editingField, setEditingField] = useState<"body" | "reply_text">("reply_text");
@@ -523,6 +525,37 @@ export default function MensajesTab() {
                       className="campo !py-2 !text-xs flex-1"
                     />
                     <button
+                      type="button"
+                      disabled={sugiriendoChat}
+                      onClick={async () => {
+                        setSugiriendoChat(true);
+                        try {
+                          const conv = threadData.conversation;
+                          const hist = (threadData.messages ?? []).slice(-8).map((m) => ({
+                            sender: m.direction === "outbound" ? "tienda" : m.sender_name || conv.customer_name,
+                            body: m.body,
+                          }));
+                          const res = await api.post("/admin/integrations/gemini/suggest-reply", {
+                            channel: conv.channel,
+                            customer_name: conv.customer_name,
+                            product_title: conv.product_title,
+                            product_sku: conv.product_sku,
+                            messages: hist,
+                          });
+                          const sug = String(res.data?.reply ?? "").trim();
+                          if (sug) setReplyDraft(sug);
+                        } catch (e) {
+                          setAviso({ tono: "error", texto: mensajeError(e, "No se pudo sugerir respuesta con Gemini.") });
+                        } finally {
+                          setSugiriendoChat(false);
+                        }
+                      }}
+                      title="Sugerir respuesta con tu API Key de Gemini usando stock/precio real (0 créditos Antigravity)"
+                      className="rounded-full bg-morado px-3 py-2 text-xs font-bold text-white hover:opacity-90 disabled:opacity-60 shrink-0"
+                    >
+                      {sugiriendoChat ? "✨…" : "✨ Gemini"}
+                    </button>
+                    <button
                       type="submit"
                       disabled={sendReply.isPending || !replyDraft.trim()}
                       className="btn btn-primario !py-2 !px-4 text-xs font-bold shrink-0"
@@ -645,6 +678,32 @@ export default function MensajesTab() {
                         placeholder={`Responder a ${cm.author_name}…`}
                         className="campo !py-1.5 !text-xs flex-1"
                       />
+                      <button
+                        type="button"
+                        disabled={sugiriendoCommentId === cm.id}
+                        onClick={async () => {
+                          setSugiriendoCommentId(cm.id);
+                          try {
+                            const res = await api.post("/admin/integrations/gemini/suggest-reply", {
+                              channel: `comentario_${cm.channel}`,
+                              customer_name: cm.author_name,
+                              product_title: cm.product_title,
+                              product_sku: cm.product_sku,
+                              messages: [{ sender: cm.author_name, body: cm.body }],
+                            });
+                            const sug = String(res.data?.reply ?? "").trim();
+                            if (sug) setCommentReplyDraft(sug);
+                          } catch (e) {
+                            setAviso({ tono: "error", texto: mensajeError(e, "No se pudo sugerir respuesta con Gemini.") });
+                          } finally {
+                            setSugiriendoCommentId(null);
+                          }
+                        }}
+                        title="Sugerir respuesta con Gemini (0 créditos Antigravity)"
+                        className="rounded-full bg-morado px-2.5 py-1.5 text-xs font-bold text-white hover:opacity-90 disabled:opacity-60 shrink-0"
+                      >
+                        {sugiriendoCommentId === cm.id ? "✨…" : "✨ Gemini"}
+                      </button>
                       <button
                         type="button"
                         disabled={sendCommentReply.isPending || !commentReplyDraft.trim()}

@@ -633,6 +633,39 @@ export default function GeminiTab() {
 
       {aviso && <Aviso tono={aviso.tono}>{aviso.texto}</Aviso>}
 
+      {/* Integraciones activas de Gemini en toda la tienda */}
+      <div className="panel p-4 border border-morado/30 bg-morado-tenue/20 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-bold text-tinta flex items-center gap-1.5">
+            <GeminiIcon className="h-4 w-4 text-morado" />
+            Integraciones activas de Gemini en tu tienda (0 créditos de Antigravity)
+          </p>
+          {!activeProfile.has_api_key && (
+            <button
+              type="button"
+              onClick={() => setSubTab("config")}
+              className="rounded-full bg-alerta px-3 py-1 text-[11px] font-bold text-white hover:opacity-90"
+            >
+              ⚠️ Falta API Key — Configurar ahora
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 text-[11px]">
+          {[
+            { icon: "👁️", title: "Visión de Tomos", desc: "Lee todas las fotos del pack, editorial, idioma y coordenadas X." },
+            { icon: "📖", title: "Sinopsis y Ficha", desc: "Sinopsis en español, autor, géneros y links Whakoom/ListadoManga." },
+            { icon: "💰", title: "Precios Buscalibre", desc: "Busca precios CLP y URLs reales con tu código de afiliado." },
+            { icon: "✨", title: "Descripciones [Santiago]", desc: "Redacta copy listo para Web, Marketplace, IG y Página FB." },
+            { icon: "💬", title: "Respuestas Chat/Correo", desc: "Sugiere respuestas con stock y precio real de Supabase." },
+          ].map((f) => (
+            <div key={f.title} className="rounded-lg border border-humo bg-superficie p-2.5 space-y-0.5">
+              <p className="font-bold text-tinta">{f.icon} {f.title}</p>
+              <p className="text-tinta-suave leading-snug">{f.desc}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+
       {/* Panel de Créditos / Cuota Restante */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="panel p-4 space-y-2 border border-humo">
