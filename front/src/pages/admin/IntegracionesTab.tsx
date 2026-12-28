@@ -28,6 +28,7 @@ import {
 } from "./InfraPanels";
 import { AntigravityIntegrationCard } from "./AntigravityPanel";
 import { GeminiIntegrationCard } from "./GeminiPanel";
+import { GoogleAiStudioIntegrationCard } from "./GoogleAiStudioPanel";
 import { N8nIntegrationCard } from "./N8nPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
@@ -537,6 +538,7 @@ export default function IntegracionesTab({
         />
         <AntigravityIntegrationCard onOpenTab={onGoToAntigravity} />
         <GeminiIntegrationCard onOpenTab={onGoToGemini} />
+        <GoogleAiStudioIntegrationCard onOpenTab={onGoToGemini} />
         <N8nIntegrationCard onOpenTab={onGoToN8n} />
         {PLATFORMS.map((platform) => {
           const integration = integracionesMap.get(platform.id);

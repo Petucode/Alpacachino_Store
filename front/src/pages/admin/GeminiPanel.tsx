@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { Aviso } from "../../components/ui";
 import { mensajeError } from "./comun";
+import { GoogleAiStudioManager } from "./GoogleAiStudioPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -290,7 +291,7 @@ export function GeminiIntegrationCard({ onOpenTab }: { onOpenTab?: () => void })
 
 export default function GeminiTab() {
   const qc = useQueryClient();
-  const [subTab, setSubTab] = useState<"chat" | "config" | "history">("chat");
+  const [subTab, setSubTab] = useState<"chat" | "aistudio" | "config" | "history">("chat");
   const [aviso, setAviso] = useState<{ tono: "ok" | "error"; texto: string } | null>(null);
 
   // Chat state
@@ -641,13 +642,22 @@ export default function GeminiTab() {
             Integraciones activas de Gemini en tu tienda (0 créditos de Antigravity)
           </p>
           {!activeProfile.has_api_key && (
-            <button
-              type="button"
-              onClick={() => setSubTab("config")}
-              className="rounded-full bg-alerta px-3 py-1 text-[11px] font-bold text-white hover:opacity-90"
-            >
-              ⚠️ Falta API Key — Configurar ahora
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSubTab("aistudio")}
+                className="rounded-full bg-sky-600 px-3 py-1 text-[11px] font-bold text-white hover:opacity-90"
+              >
+                ☁️ Gestionar desde AI Studio
+              </button>
+              <button
+                type="button"
+                onClick={() => setSubTab("config")}
+                className="rounded-full bg-alerta px-3 py-1 text-[11px] font-bold text-white hover:opacity-90"
+              >
+                ⚠️ Pegar API Key manual
+              </button>
+            </div>
           )}
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 text-[11px]">
@@ -767,6 +777,7 @@ export default function GeminiTab() {
       <div className="flex flex-wrap gap-2 border-b border-humo">
         {[
           { id: "chat" as const, label: "💬 Chat / Consola IA" },
+          { id: "aistudio" as const, label: "☁️ Google AI Studio (API Keys)" },
           { id: "config" as const, label: `⚙️ API Keys y Cuotas (${profiles.length})` },
           { id: "history" as const, label: `📜 Historial de Uso (${recentLogs.length})` },
         ].map((t) => (
@@ -784,6 +795,9 @@ export default function GeminiTab() {
           </button>
         ))}
       </div>
+
+      {/* ── SUBTAB: GOOGLE AI STUDIO ─────────────────────────── */}
+      {subTab === "aistudio" && <GoogleAiStudioManager />}
 
       {/* ── SUBTAB: CHAT ─────────────────────────────────────── */}
       {subTab === "chat" && (
