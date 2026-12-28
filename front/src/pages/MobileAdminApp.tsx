@@ -247,6 +247,21 @@ function MobileChannelBadges({ channels }: { channels?: Record<string, CanalEsta
         </span>
       ) : null}
 
+      {channels?.amazon?.status === "published" ? (
+        <a
+          href={channels.amazon.url || "https://sellercentral.amazon.com/"}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="rounded-full bg-[#232F3E] text-[#FF9900] px-2 py-0.5 text-[10px] font-bold"
+        >
+          AMZ ↗
+        </a>
+      ) : channels?.amazon?.status === "sold_manual" || channels?.amazon?.status === "delete_manual" ? (
+        <span className="rounded-full bg-amber-500/15 text-amber-700 px-2 py-0.5 text-[10px] font-bold">
+          ⚠️ AMZ
+        </span>
+      ) : null}
+
       {channels?.tiktok?.status === "published" ? (
         <a
           href={channels.tiktok.url || "https://www.tiktok.com/@alpacachino_store"}
@@ -286,6 +301,7 @@ function MobileProductEditor({
   const [syncInstagram, setSyncInstagram] = useState(true);
   const [syncYapo, setSyncYapo] = useState(true);
   const [syncPulga, setSyncPulga] = useState(true);
+  const [syncAmazon, setSyncAmazon] = useState(true);
   const [publishFacebook, setPublishFacebook] = useState(false);
   const [publishInstagram, setPublishInstagram] = useState(false);
   const [publishYapo, setPublishYapo] = useState(false);
@@ -511,6 +527,7 @@ function MobileProductEditor({
           sync_instagram: syncInstagram,
           sync_yapo: syncYapo,
           sync_pulga: syncPulga,
+          sync_amazon: syncAmazon,
         });
       } else {
         const res = await api.post("/products/admin", {
@@ -1059,6 +1076,21 @@ function MobileProductEditor({
                 <b className="block text-tinta">🟢 Pulga.cl</b>
                 <span className="text-xs text-tinta-suave">
                   Actualiza título, precio, descripción y fotos en Pulga.cl.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-3 rounded-xl border border-humo bg-[#FF9900]/10 p-3.5 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-5 w-5 accent-[#FF9900]"
+                checked={syncAmazon}
+                onChange={(e) => setSyncAmazon(e.target.checked)}
+              />
+              <span className="text-sm leading-snug">
+                <b className="block text-tinta">📦 Amazon Seller Central</b>
+                <span className="text-xs text-tinta-suave">
+                  Actualiza precio USD y stock vía SP-API (si está conectada).
                 </span>
               </span>
             </label>

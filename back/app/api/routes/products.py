@@ -728,7 +728,7 @@ def list_products_admin(
     out_items = []
     for p in items:
         ch_dict = {}
-        for ch_name in ("marketplace", "facebook_page", "instagram"):
+        for ch_name in ("marketplace", "facebook_page", "instagram", "tiktok", "yapo", "pulga", "amazon"):
             info = chan_rows.get((p.sku, ch_name))
             if info:
                 ch_dict[ch_name] = info
@@ -964,6 +964,7 @@ def update_product(
     sync_instagram = data.pop("sync_instagram", True)
     sync_yapo = data.pop("sync_yapo", True)
     sync_pulga = data.pop("sync_pulga", True)
+    sync_amazon = data.pop("sync_amazon", True)
     extra_images_in = data.pop("extra_images", None)
     lot_items_in = data.pop("lot_items", None)
     series_info_in = data.pop("series_info", None)
@@ -1096,6 +1097,15 @@ def update_product(
         except Exception:  # noqa: BLE001 - nunca bloquear el guardado en tienda
             db.rollback()
 
+    if sync_amazon and any_change:
+        try:
+            from app.api.routes.admin_channels import sync_product_edit_to_amazon
+
+            sync_product_edit_to_amazon(db, product)
+            db.commit()
+        except Exception:  # noqa: BLE001 - nunca bloquear el guardado en tienda
+            db.rollback()
+
     if was_active and not product.is_active:
         try:
             from app.api.routes.google_drive import trigger_realtime_drive_sold
@@ -1139,7 +1149,7 @@ def delete_product(
     try:
         from app.api.routes.admin_channels import retire_skus
 
-        retire_skus(db, [sku_deleted], ["facebook_page", "marketplace", "instagram", "yapo", "tiktok", "pulga"])
+        retire_skus(db, [sku_deleted], ["facebook_page", "marketplace", "instagram", "yapo", "tiktok", "pulga", "amazon"])
     except Exception:  # noqa: BLE001 - nunca bloquear el borrado del producto
         db.rollback()
 

@@ -12,6 +12,7 @@ import { TelegramIntegrationCard } from "./TelegramTab";
 import { TikTokIntegrationCard } from "./TikTokPanel";
 import { YapoIntegrationCard } from "./YapoPanel";
 import { PulgaIntegrationCard } from "./PulgaPanel";
+import { AmazonIntegrationCard } from "./AmazonPanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -471,6 +472,9 @@ export default function IntegracionesTab({
         />
         <PulgaIntegrationCard
           onGoToMonitoreo={onGoToMonitoreo}
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <AmazonIntegrationCard
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         {PLATFORMS.map((platform) => {

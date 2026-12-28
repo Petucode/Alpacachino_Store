@@ -107,6 +107,7 @@ class ProductUpdate(BaseModel):
     sync_instagram: bool = True
     sync_yapo: bool = True
     sync_pulga: bool = True
+    sync_amazon: bool = True
 
 
 class ProductOut(BaseModel):

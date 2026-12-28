@@ -60,6 +60,7 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
   const tt = channels?.tiktok;
   const yp = channels?.yapo;
   const pg = channels?.pulga;
+  const amz = channels?.amazon;
 
   const directUrl = (mp?.status === "published" && mp.url) ? mp.url : (fp?.status === "published" && fp.url ? fp.url : null);
   const fbPublished = mp?.status === "published" || fp?.status === "published";
@@ -283,6 +284,28 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
       ) : pg?.status === "queued" || pg?.status === "edit_queued" ? (
         <span className="inline-flex items-center gap-1 rounded-full bg-[#00A884]/10 text-[#00A884] px-2 py-0.5 text-[11px] font-bold">
           ⏳ Pulga
+        </span>
+      ) : null}
+      {amz?.status === "published" ? (
+        <a
+          href={amz.url || "https://sellercentral.amazon.com/"}
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Publicado en Amazon Seller Central"
+          className="inline-flex items-center gap-1 rounded-full bg-[#232F3E] text-[#FF9900] px-2 py-0.5 text-[11px] font-bold hover:opacity-90 transition-opacity"
+        >
+          AMZ ↗
+        </a>
+      ) : amz?.status === "queued" ? (
+        <span className="inline-flex items-center gap-1 rounded-full bg-[#FF9900]/15 text-[#B45309] px-2 py-0.5 text-[11px] font-bold">
+          ⏳ AMZ
+        </span>
+      ) : amz?.status === "sold_manual" || amz?.status === "delete_manual" ? (
+        <span
+          title={amz.note || "Requiere ajuste manual en Seller Central"}
+          className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 text-amber-700 px-2 py-0.5 text-[11px] font-bold"
+        >
+          ⚠️ AMZ
         </span>
       ) : null}
     </span>
@@ -736,6 +759,7 @@ function FormularioProducto({
   const [syncInstagram, setSyncInstagram] = useState(true);
   const [syncYapo, setSyncYapo] = useState(true);
   const [syncPulga, setSyncPulga] = useState(true);
+  const [syncAmazon, setSyncAmazon] = useState(true);
   const [publishFacebook, setPublishFacebook] = useState(false);
   const [publishInstagram, setPublishInstagram] = useState(false);
   const [publishYapo, setPublishYapo] = useState(false);
@@ -921,6 +945,7 @@ function FormularioProducto({
           sync_instagram: syncInstagram,
           sync_yapo: syncYapo,
           sync_pulga: syncPulga,
+          sync_amazon: syncAmazon,
         });
       } else {
         const res = await api.post("/products/admin", {
@@ -1392,6 +1417,20 @@ function FormularioProducto({
               <b className="text-tinta block">Sincronizar cambios también en Pulga.cl</b>
               <span className="text-tinta-suave">
                 Actualiza título, precio, descripción y fotos de la publicación en Pulga.cl vía tu PC.
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2.5 rounded-xl border border-humo bg-[#FF9900]/10 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={syncAmazon}
+              onChange={(e) => setSyncAmazon(e.target.checked)}
+            />
+            <span>
+              <b className="text-tinta block">Sincronizar cambios también en Amazon (precio USD y stock)</b>
+              <span className="text-tinta-suave">
+                Si SP-API está conectada y el producto está publicado en Amazon, actualiza precio convertido y stock.
               </span>
             </span>
           </label>

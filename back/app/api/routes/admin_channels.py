@@ -34,7 +34,7 @@ from app.services import social_media as sm
 
 router = APIRouter()
 
-CHANNELS = ("marketplace", "instagram", "facebook_page", "tiktok", "yapo", "pulga")
+CHANNELS = ("marketplace", "instagram", "facebook_page", "tiktok", "yapo", "pulga", "amazon")
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS product_channel_posts (
@@ -622,6 +622,13 @@ def sync_product_edit_to_pulga(
     return {"pulga": "edit_queued", "pc_online": pc_online}
 
 
+def sync_product_edit_to_amazon(db: Session, product: Product) -> dict:
+    """Sincroniza edición de precio (CLP→USD) y stock hacia Amazon Seller Central (SP-API si conectada)."""
+    from app.api.routes.amazon import amazon_sync_edit
+
+    return amazon_sync_edit(db, product)
+
+
 class ChannelEditProductBody(BaseModel):
     title: str
     publisher: str | None = None
@@ -879,6 +886,11 @@ def retire_skus(db: Session, skus: list[str], channels: list[str]) -> dict:
                             note="Eliminación en cola del bot Pulga.cl del PC")
                     out["queued_pulga"] = out.get("queued_pulga", [])
                     out["queued_pulga"].append({"sku": sku, "channel": ch, "url": info.get("url")})
+                elif ch == "amazon":
+                    from app.api.routes.amazon import amazon_mark_zero_stock
+
+                    amz_res = amazon_mark_zero_stock(db, sku, delete_listing=True)
+                    out.setdefault("amazon", []).append(amz_res)
             except Exception as exc:  # noqa: BLE001
                 out["failed"].append({"sku": sku, "channel": ch, "error": str(exc)[:200]})
         db.commit()
@@ -1073,6 +1085,17 @@ def mark_skus_sold(db: Session, items: list[dict]) -> dict:
                 out.setdefault("pulga", []).append({"sku": sku, "status": "delete_queued"})
             except Exception as exc:  # noqa: BLE001
                 out["failed"].append({"sku": sku, "channel": "pulga", "error": str(exc)[:200]})
+
+        # 7. Amazon Seller Central -> stock 0 vía SP-API (o pendiente manual TSV)
+        amz_info = rows.get((sku, "amazon"))
+        if amz_info and amz_info.get("status") not in ("deleted", "sold"):
+            try:
+                from app.api.routes.amazon import amazon_mark_zero_stock
+
+                amz_res = amazon_mark_zero_stock(db, sku, delete_listing=False)
+                out.setdefault("amazon", []).append(amz_res)
+            except Exception as exc:  # noqa: BLE001
+                out["failed"].append({"sku": sku, "channel": "amazon", "error": str(exc)[:200]})
 
     db.commit()
     return out
