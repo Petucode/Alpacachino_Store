@@ -8,6 +8,7 @@ import { clp, fechaHora } from "../lib/format";
 import CategoriasTab from "./admin/CategoriasTab";
 import CorreoTab from "./admin/CorreoTab";
 import EnviosBlueExpressTab from "./admin/EnviosBlueExpressTab";
+import EnviosStarkenTab from "./admin/EnviosStarkenTab";
 import IntegracionesTab from "./admin/IntegracionesTab";
 import MensajesTab from "./admin/MensajesTab";
 import ModeracionTab from "./admin/ModeracionTab";
@@ -142,6 +143,7 @@ const PAGE_SIZE = 20;
 
 export default function Admin() {
   const [tab, setTab] = useState<Tab>("resumen");
+  const [shippingCourier, setShippingCourier] = useState<"bluex" | "starken">("bluex");
   const [emailSubTab, setEmailSubTab] = useState<"bandeja" | "campanas" | "cuentas">("bandeja");
 
   const { data: inboxSummary } = useQuery({
@@ -174,7 +176,7 @@ export default function Admin() {
     { id: "categorias", label: "Categorías" },
     { id: "inventario", label: "Inventario" },
     { id: "pedidos", label: "Pedidos" },
-    { id: "envios", label: "Envíos Blue Express" },
+    { id: "envios", label: "Envíos (BlueX / Starken)" },
     { id: "moderacion", label: "Moderación" },
     { id: "usuarios", label: "Usuarios" },
     { id: "mensajes", label: "Mensajes", badge: inboxBadge },
@@ -222,7 +224,39 @@ export default function Admin() {
         {tab === "categorias" && <CategoriasTab />}
         {tab === "inventario" && <InventoryTab />}
         {tab === "pedidos" && <OrdersTab />}
-        {tab === "envios" && <EnviosBlueExpressTab />}
+        {tab === "envios" && (
+          <div className="space-y-6">
+            <div className="inline-flex rounded-2xl border border-humo bg-superficie p-1.5 gap-1.5 shadow-sm">
+              <button
+                type="button"
+                onClick={() => setShippingCourier("bluex")}
+                className={`rounded-xl px-4 py-2 text-xs sm:text-sm font-bold transition-all ${
+                  shippingCourier === "bluex"
+                    ? "bg-[#1877F2] text-white shadow-sm"
+                    : "text-tinta-suave hover:text-tinta"
+                }`}
+              >
+                🔵 Blue Express
+              </button>
+              <button
+                type="button"
+                onClick={() => setShippingCourier("starken")}
+                className={`rounded-xl px-4 py-2 text-xs sm:text-sm font-bold transition-all ${
+                  shippingCourier === "starken"
+                    ? "bg-[#00843D] text-white shadow-sm"
+                    : "text-tinta-suave hover:text-tinta"
+                }`}
+              >
+                🟢 Starken
+              </button>
+            </div>
+            {shippingCourier === "bluex" ? (
+              <EnviosBlueExpressTab />
+            ) : (
+              <EnviosStarkenTab />
+            )}
+          </div>
+        )}
         {tab === "moderacion" && <ModeracionTab />}
         {tab === "usuarios" && <UsersTab />}
         {tab === "mensajes" && <MensajesTab />}
