@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import Alpaca from "../components/Alpaca";
 import { Aviso } from "../components/ui";
@@ -13,6 +13,9 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const { setTokens, setUser } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const nextRaw = searchParams.get("next");
+  const destino = nextRaw && nextRaw.startsWith("/") && !nextRaw.startsWith("//") ? nextRaw : "/";
 
   const enviar = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -28,7 +31,7 @@ export default function Login() {
       setTokens(access_token, refresh_token);
       const me = await api.get("/auth/me");
       setUser(me.data);
-      navigate("/");
+      navigate(destino, { replace: true });
     } catch (err: unknown) {
       const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data
         ?.detail;

@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 
@@ -21,6 +21,7 @@ import MyOrders from "./pages/MyOrders";
 import OrderDetail from "./pages/OrderDetail";
 import Account from "./pages/Account";
 import Admin from "./pages/Admin";
+import MobileAdminApp from "./pages/MobileAdminApp";
 import Legal from "./pages/Legal";
 import NotFound from "./pages/NotFound";
 
@@ -41,7 +42,11 @@ function ProtectedRoute({ children }: { children: ReactNode }) {
 /** Solo para administradores: exige sesión y rol admin. */
 function AdminRoute({ children }: { children: ReactNode }) {
   const { isAuthenticated, hasRole } = useAuth();
-  if (!isAuthenticated()) return <Navigate to="/login" replace />;
+  const location = useLocation();
+  if (!isAuthenticated()) {
+    const next = encodeURIComponent(location.pathname + location.search);
+    return <Navigate to={`/login?next=${next}`} replace />;
+  }
   return hasRole(["admin"]) ? <>{children}</> : <Navigate to="/" replace />;
 }
 
@@ -50,6 +55,14 @@ export default function App() {
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <Routes>
+          <Route
+            path="/app"
+            element={
+              <AdminRoute>
+                <MobileAdminApp />
+              </AdminRoute>
+            }
+          />
           <Route element={<Layout />}>
             <Route path="/" element={<Home />} />
             <Route path="/catalogo" element={<Catalog />} />

@@ -174,9 +174,14 @@ export default function Admin() {
   return (
     <div className="contenedor py-10">
       <div>
-        <h1 className="font-display text-3xl font-extrabold sm:text-4xl">
-          Panel de administración
-        </h1>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="font-display text-3xl font-extrabold sm:text-4xl">
+            Panel de administración
+          </h1>
+          <Link to="/app" className="btn btn-secundario !py-1.5 !px-3 text-xs">
+            📱 App Celular (Android)
+          </Link>
+        </div>
 
         <div className="mb-8 mt-6 flex flex-wrap gap-2 border-b border-humo">
           {tabs.map((t) => (
