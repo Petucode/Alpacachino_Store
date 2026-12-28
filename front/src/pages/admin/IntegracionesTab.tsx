@@ -7,6 +7,7 @@ import { mensajeError } from "./comun";
 import GoogleDrivePanel, { GoogleDriveIntegrationCard } from "./GoogleDrivePanel";
 import { EmailIntegrationCard } from "./CorreoTab";
 import { BuscalibreIntegrationCard } from "./BuscalibrePanel";
+import { WhatsAppIntegrationCard } from "./WhatsAppTab";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -211,8 +212,10 @@ type ActiveModal =
 
 export default function IntegracionesTab({
   onGoToEmail,
+  onGoToWhatsApp,
 }: {
   onGoToEmail?: (subTab?: "bandeja" | "campanas" | "cuentas") => void;
+  onGoToWhatsApp?: () => void;
 } = {}) {
   const queryClient = useQueryClient();
   const [aviso, setAviso] = useState<{ tono: "ok" | "error"; texto: string } | null>(null);
@@ -448,6 +451,7 @@ export default function IntegracionesTab({
         <BuscalibreIntegrationCard
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
+        <WhatsAppIntegrationCard onOpenWhatsAppTab={onGoToWhatsApp} />
         {PLATFORMS.map((platform) => {
           const integration = integracionesMap.get(platform.id);
           const isConnected = integration?.is_connected ?? false;

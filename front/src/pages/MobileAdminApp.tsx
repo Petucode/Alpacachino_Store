@@ -17,6 +17,7 @@ import {
 import EditorTomosLote from "./admin/EditorTomosLote";
 import MensajesTab from "./admin/MensajesTab";
 import MonitoreoTab from "./admin/MonitoreoTab";
+import WhatsAppTab from "./admin/WhatsAppTab";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -1047,6 +1048,7 @@ function MobileProductEditor({
 export default function MobileAdminApp() {
   const qc = useQueryClient();
   const [tab, setTab] = useState<MobileTab>("productos");
+  const [msgSource, setMsgSource] = useState<"redes" | "whatsapp">("redes");
   const [editando, setEditando] = useState<ProductoAdmin | null>(null);
   const [q, setQ] = useState("");
   const [fbFilter, setFbFilter] = useState<FiltroFB>("all");
@@ -1478,8 +1480,32 @@ export default function MobileAdminApp() {
             )}
           </div>
         ) : tab === "mensajes" ? (
-          <div className="overflow-x-hidden">
-            <MensajesTab />
+          <div className="space-y-3 overflow-x-hidden">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setMsgSource("redes")}
+                className={`rounded-xl py-2.5 text-xs font-bold border transition-colors ${
+                  msgSource === "redes"
+                    ? "bg-[#5b2ba6] text-white border-[#5b2ba6]"
+                    : "bg-superficie text-tinta border-humo"
+                }`}
+              >
+                🌐 Redes & Web
+              </button>
+              <button
+                type="button"
+                onClick={() => setMsgSource("whatsapp")}
+                className={`rounded-xl py-2.5 text-xs font-bold border transition-colors ${
+                  msgSource === "whatsapp"
+                    ? "bg-[#128C7E] text-white border-[#128C7E]"
+                    : "bg-superficie text-tinta border-humo"
+                }`}
+              >
+                💚 WhatsApp
+              </button>
+            </div>
+            {msgSource === "redes" ? <MensajesTab /> : <WhatsAppTab compact />}
           </div>
         ) : (
           <div className="overflow-x-hidden">
