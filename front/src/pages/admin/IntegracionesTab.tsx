@@ -27,6 +27,7 @@ export interface PlatformField {
   key: "credential_1" | "credential_2" | "credential_3" | "credential_4";
   label: string;
   isSecret?: boolean;
+  optional?: boolean;
   placeholder?: string;
 }
 
@@ -78,16 +79,17 @@ const PLATFORMS: PlatformConfig[] = [
   {
     id: "mercado_libre",
     name: "Mercado Libre",
-    description: "Sincroniza tu catálogo con Mercado Libre y gestiona ventas automáticamente.",
+    description: "Conecta tu cuenta de Mercado Libre Chile (solo lectura y estadísticas por ahora; no publica productos hasta que lo decidas).",
     colorBg: "rgba(255, 230, 0, 0.25)",
     colorText: "#2D3277",
     colorAccent: "#FFE600",
-    hasStats: false,
+    hasStats: true,
     hasPost: false,
     fields: [
-      { key: "credential_1", label: "Client ID", isSecret: false, placeholder: "123456789" },
-      { key: "credential_2", label: "Client Secret", isSecret: true, placeholder: "••••••••••••••••" },
-      { key: "credential_3", label: "Access Token", isSecret: true, placeholder: "APP_USR-..." },
+      { key: "credential_1", label: "App ID (Client ID)", isSecret: false, placeholder: "1234567890123456" },
+      { key: "credential_2", label: "Client Secret (Secret Key)", isSecret: true, placeholder: "••••••••••••••••" },
+      { key: "credential_3", label: "Access Token (opcional — se llena solo con OAuth)", isSecret: true, optional: true, placeholder: "APP_USR-..." },
+      { key: "credential_4", label: "Refresh Token (opcional — se llena solo con OAuth)", isSecret: true, optional: true, placeholder: "TG-..." },
     ],
   },
   {
@@ -352,7 +354,7 @@ export default function IntegracionesTab({
 
     const isConnected = integracionesMap.get(platform.id)?.is_connected ?? false;
     if (!isConnected) {
-      const faltantes = platform.fields.filter((f) => !formValues[f.key]?.trim());
+      const faltantes = platform.fields.filter((f) => !f.optional && !formValues[f.key]?.trim());
       if (faltantes.length > 0) {
         setErrorModal(`Completa los campos requeridos: ${faltantes.map((f) => f.label).join(", ")}.`);
         return;
@@ -648,6 +650,18 @@ export default function IntegracionesTab({
 
             {errorModal && <Aviso tono="error">{errorModal}</Aviso>}
 
+            {activeModal.platform.id === "mercado_libre" && (
+              <MercadoLibreOAuthHelper
+                formValues={formValues}
+                isConnected={Boolean(integracionesMap.get("mercado_libre")?.is_connected)}
+                onSuccess={(msg) => {
+                  queryClient.invalidateQueries({ queryKey: ["admin-integrations"] });
+                  setAviso({ tono: "ok", texto: msg });
+                }}
+                onError={(msg) => setErrorModal(msg)}
+              />
+            )}
+
             <form onSubmit={handleGuardar} className="space-y-4">
               {activeModal.platform.fields.map((f) => {
                 const masked = integracionesMap.get(activeModal.platform.id)?.[`${f.key}_masked` as keyof PlatformIntegration];
@@ -744,6 +758,11 @@ export default function IntegracionesTab({
             {!statsLoading && !statsError && statsData && activeModal.platform.id === "instagram" && (
               <StatsViewInstagram data={statsData} />
             )}
+
+            {/* Stats de Mercado Libre (solo lectura) */}
+            {!statsLoading && !statsError && statsData && activeModal.platform.id === "mercado_libre" && (
+              <StatsViewMercadoLibre data={statsData} />
+            )}
           </div>
         </div>
       )}
@@ -836,6 +855,173 @@ function StatCard({ label, value, sub }: { label: string; value: string | number
       <p className="text-xs text-tinta-suave mb-1">{label}</p>
       <p className="text-2xl font-bold font-display text-tinta">{value}</p>
       {sub && <p className="text-xs text-tinta-suave/70 mt-0.5">{sub}</p>}
+    </div>
+  );
+}
+
+function MercadoLibreOAuthHelper({
+  formValues,
+  isConnected,
+  onSuccess,
+  onError,
+}: {
+  formValues: Record<string, string>;
+  isConnected: boolean;
+  onSuccess: (msg: string) => void;
+  onError: (msg: string) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [copiedUri, setCopiedUri] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualCode, setManualCode] = useState("");
+  const [okMsg, setOkMsg] = useState<string | null>(null);
+
+  const redirectUri = "https://alpacachino-store-api.onrender.com/api/admin/integrations/mercado_libre/callback";
+
+  const copyUri = async () => {
+    try {
+      await navigator.clipboard.writeText(redirectUri);
+      setCopiedUri(true);
+      setTimeout(() => setCopiedUri(false), 2500);
+    } catch {
+      onError("No se pudo copiar automáticamente; selecciona la URL manualmente.");
+    }
+  };
+
+  const handleAuthorize = async () => {
+    setBusy(true);
+    setOkMsg(null);
+    onError("");
+    try {
+      const payload: Record<string, string> = {};
+      if (formValues.credential_1?.trim()) payload.credential_1 = formValues.credential_1.trim();
+      if (formValues.credential_2?.trim()) payload.credential_2 = formValues.credential_2.trim();
+      if (!isConnected && (!payload.credential_1 || !payload.credential_2)) {
+        onError("Ingresa primero tu App ID (Client ID) y Client Secret.");
+        setBusy(false);
+        return;
+      }
+      if (Object.keys(payload).length > 0) {
+        await api.put("/admin/integrations/mercado_libre", payload);
+      }
+      const res = await api.post("/admin/integrations/mercado_libre/oauth-start", { redirect_uri: redirectUri });
+      const authUrl = (res.data as { auth_url?: string }).auth_url;
+      if (!authUrl) throw new Error("No se generó la URL de autorización.");
+      window.open(authUrl, "_blank", "noopener,noreferrer");
+      const msg = "Se abrió Mercado Libre en una pestaña nueva. Autoriza el acceso y vuelve aquí; los tokens se guardan solos.";
+      setOkMsg(msg);
+      onSuccess(msg);
+    } catch (err) {
+      onError(mensajeError(err, "No se pudo iniciar la autorización OAuth con Mercado Libre."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExchangeManual = async () => {
+    if (!manualCode.trim()) return;
+    setBusy(true);
+    try {
+      const res = await api.post("/admin/integrations/mercado_libre/exchange-code", {
+        code: manualCode.trim(),
+        redirect_uri: redirectUri,
+      });
+      const d = res.data as { nickname?: string; site_id?: string };
+      setManualCode("");
+      const msg = `✅ Cuenta Mercado Libre conectada: @${d.nickname ?? "vendedor"} (${d.site_id ?? "MLC"}).`;
+      setOkMsg(msg);
+      onSuccess(msg);
+    } catch (err) {
+      onError(mensajeError(err, "No se pudo canjear el código TG-..."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="rounded-xl border border-humo bg-nube/60 p-4 space-y-3 text-xs">
+      <div className="font-bold text-tinta">Guía rápida Mercado Libre Chile (modo solo lectura)</div>
+      <ol className="list-decimal list-inside space-y-1 text-tinta-suave leading-relaxed">
+        <li>
+          Entra a{" "}
+          <a href="https://developers.mercadolibre.cl/devcenter" target="_blank" rel="noopener noreferrer" className="text-morado-texto font-semibold hover:underline">
+            Mercado Libre DevCenter ↗
+          </a>{" "}
+          → <b>Crear aplicación</b> (nombre: <i>Alpacachino Store</i>).
+        </li>
+        <li>Pega esta <b>Redirect URI</b> exacta y marca <b>Lectura / Escritura</b> + <b>Offline Access</b>:</li>
+      </ol>
+      <div className="flex items-center gap-2">
+        <input readOnly value={redirectUri} className="campo !py-1.5 !text-[11px] font-mono flex-1" />
+        <button type="button" onClick={() => void copyUri()} className="btn btn-secundario !py-1.5 !px-3 text-[11px] shrink-0">
+          {copiedUri ? "✅ Copiada" : "📋 Copiar URI"}
+        </button>
+      </div>
+      <p className="text-[11px] text-tinta-suave">
+        Luego pega abajo tu <b>App ID</b> y <b>Client Secret</b> y pulsa:
+      </p>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => void handleAuthorize()}
+        className="btn btn-primario !py-2 !px-4 text-xs font-semibold w-full"
+      >
+        {busy ? "Preparando autorización…" : "🔗 Guardar y Autorizar en Mercado Libre (1 clic)"}
+      </button>
+      {okMsg && <p className="text-[11px] font-semibold text-exito">{okMsg}</p>}
+      <div className="pt-1 border-t border-humo/60">
+        <button type="button" className="text-[11px] font-semibold text-morado-texto hover:underline" onClick={() => setManualOpen((v) => !v)}>
+          {manualOpen ? "▾ Ocultar canje manual" : "▸ ¿Copiaste un código TG-... manualmente?"}
+        </button>
+        {manualOpen && (
+          <div className="mt-2 flex gap-2">
+            <input
+              type="text"
+              className="campo !py-1 !text-xs font-mono flex-1"
+              placeholder="TG-xxxxxxxx..."
+              value={manualCode}
+              onChange={(e) => setManualCode(e.target.value)}
+            />
+            <button type="button" disabled={busy || !manualCode.trim()} onClick={() => void handleExchangeManual()} className="btn btn-secundario !py-1 !px-3 text-xs">
+              Canjear
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function StatsViewMercadoLibre({ data }: { data: Record<string, unknown> }) {
+  const profile = data.profile as Record<string, unknown> | undefined;
+  const listings = data.listings as Record<string, number> | undefined;
+  const questions = data.questions as Record<string, number> | undefined;
+
+  return (
+    <div className="space-y-5">
+      <div className="rounded-xl border border-humo bg-nube/50 px-3.5 py-2.5 text-xs text-tinta-suave">
+        ℹ️ Conexión verificada en <b className="text-tinta">modo solo lectura</b>. No se publicarán ni modificarán productos hasta que tú lo habilites.
+      </div>
+      {profile && (
+        <div>
+          <h4 className="text-sm font-semibold text-tinta-suave mb-3 uppercase tracking-wide">Cuenta Vendedor</h4>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <StatCard label="Usuario" value={profile.nickname ? `@${profile.nickname}` : "—"} />
+            <StatCard label="Sitio" value={String(profile.site_id ?? "MLC")} />
+            <StatCard label="Reputación" value={String(profile.reputation_level ?? "Sin nivel")} />
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mt-3">
+            <StatCard label="Publicaciones totales" value={listings?.total ?? 0} />
+            <StatCard label="Publicaciones activas" value={listings?.active ?? 0} />
+            <StatCard label="Preguntas sin responder" value={questions?.unanswered ?? 0} />
+          </div>
+          {Boolean(profile.permalink) && (
+            <a href={String(profile.permalink)} target="_blank" rel="noopener noreferrer" className="text-xs font-semibold text-morado-texto hover:underline mt-3 inline-block">
+              Ver perfil en Mercado Libre ↗
+            </a>
+          )}
+        </div>
+      )}
     </div>
   );
 }
