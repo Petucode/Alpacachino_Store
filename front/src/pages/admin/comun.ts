@@ -63,6 +63,7 @@ export interface TomoLote {
   ref_price?: number | null;
   ref_url?: string | null;
   ref_source?: string | null;
+  photo_index?: number;
 }
 
 export interface SeriesInfo {
@@ -93,6 +94,7 @@ export interface ProductoAdmin {
   cover_url: string | null;
   original_cover_url?: string | null;
   extra_images?: string[];
+  original_extra_images?: string[];
   lot_items?: TomoLote[];
   channels?: Record<string, CanalEstadoProducto>;
   ref_total_price?: number | null;

@@ -42,6 +42,7 @@ class LotItemIn(BaseModel):
     ref_price: Optional[Decimal] = Field(default=None, ge=0)
     ref_url: Optional[str] = Field(default=None, max_length=600)
     ref_source: Optional[str] = Field(default="buscalibre", max_length=40)
+    photo_index: int = Field(default=0, ge=0, le=9)
 
 
 class LotItemOut(LotItemIn):
@@ -87,6 +88,7 @@ class ProductCreate(BaseModel):
     publish_instagram: bool = False
     publish_yapo: bool = False
     publish_pulga: bool = False
+    absorb_product_ids: list[str] = Field(default_factory=list)
 
 
 class ProductUpdate(BaseModel):
@@ -108,6 +110,7 @@ class ProductUpdate(BaseModel):
     sync_yapo: bool = True
     sync_pulga: bool = True
     sync_amazon: bool = True
+    absorb_product_ids: list[str] = Field(default_factory=list)
 
 
 class ProductOut(BaseModel):
@@ -128,6 +131,7 @@ class ProductOut(BaseModel):
     rating_avg: Optional[float] = None
     reviews_count: int = 0
     extra_images: list[str] = Field(default_factory=list)
+    original_extra_images: list[str] = Field(default_factory=list)
     lot_items: list[LotItemOut] = Field(default_factory=list)
     channels: dict[str, dict] = Field(default_factory=dict)
     ref_total_price: Optional[int] = None

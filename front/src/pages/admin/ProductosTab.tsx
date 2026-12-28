@@ -6,7 +6,14 @@ import Alpaca from "../../components/Alpaca";
 import { Aviso, Cargando, ErrorCarga, Paginacion } from "../../components/ui";
 import { clp } from "../../lib/format";
 import { mensajeError, type CanalEstadoProducto, type Categoria, type Pagina, type ProductoAdmin, type TomoLote } from "./comun";
-import EditorTomosLote from "./EditorTomosLote";
+import EditorTomosLote, {
+  actualizarDescripcionConTomos,
+  actualizarTituloConTomosDisponibles,
+  combinarEditoriales,
+  construirTextoDescripcion,
+  detectarTomosDesdeTitulo,
+  fusionarTomosDePack,
+} from "./EditorTomosLote";
 
 interface Borrador {
   sku: string;
@@ -62,8 +69,8 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
   const pg = channels?.pulga;
   const amz = channels?.amazon;
 
-  const directUrl = (mp?.status === "published" && mp.url) ? mp.url : (fp?.status === "published" && fp.url ? fp.url : null);
-  const fbPublished = mp?.status === "published" || fp?.status === "published";
+  const directMpUrl = mp?.status === "published" && mp.url ? mp.url : null;
+  const fbPublished = mp?.status === "published";
   const fbQueued = mp?.status === "queued" || mp?.status === "edit_queued";
 
   const fbIcon = (
@@ -140,15 +147,21 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
 
   const fpBadge = (() => {
     if (fp?.status === "published") {
+      const isDirectFp = Boolean(fp.url && !/profile\.php\?id=\d+\/?$/i.test(fp.url));
       return (
         <a
           href={fp.url || "https://www.facebook.com/profile.php?id=61595944425685"}
           target="_blank"
           rel="noopener noreferrer"
-          title={fp.url ? "Abrir publicación en Página de Facebook" : "Abrir Página de Facebook Alpacachino Store"}
+          title={
+            isDirectFp
+              ? "Abrir publicación directa en Página de Facebook"
+              : "Abrir Página de Facebook Alpacachino Store (sin enlace directo al post aún)"
+          }
           className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 text-indigo-700 px-2 py-0.5 text-[11px] font-bold hover:bg-indigo-500/25 transition-colors"
         >
           Pág. FB ↗
+          {isDirectFp && <span className="h-1.5 w-1.5 rounded-full bg-exito" />}
         </a>
       );
     }
@@ -189,7 +202,7 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
     <span className="inline-flex flex-wrap items-center gap-1">
       {fbSold ? (
         <a
-          href={directUrl || mp?.url || "https://www.facebook.com/marketplace/profile/1146411844/"}
+          href={directMpUrl || mp?.url || "https://www.facebook.com/marketplace/profile/1146411844/"}
           target="_blank"
           rel="noopener noreferrer"
           title="Marcado como vendido en Facebook Marketplace"
@@ -213,18 +226,18 @@ function BadgeFacebookProducto({ channels }: { channels?: Record<string, CanalEs
         </span>
       ) : fbPublished ? (
         <a
-          href={directUrl || "https://www.facebook.com/marketplace/profile/1146411844/"}
+          href={directMpUrl || "https://www.facebook.com/marketplace/profile/1146411844/"}
           target="_blank"
           rel="noopener noreferrer"
           title={
-            directUrl
-              ? "Abrir publicación directa en Facebook Marketplace"
+            directMpUrl
+              ? `Abrir publicación directa en Facebook Marketplace${mp?.note ? ` (${mp.note})` : ""}`
               : "Abrir perfil en Marketplace (sincronizando enlace directo...)"
           }
           className="inline-flex items-center gap-1 rounded-full bg-[#1877F2]/15 text-[#1877F2] px-2 py-0.5 text-[11px] font-bold hover:bg-[#1877F2]/25 transition-colors"
         >
-          {fbIcon} FB ↗
-          {directUrl && <span className="h-1.5 w-1.5 rounded-full bg-exito" />}
+          {fbIcon} Market ↗
+          {directMpUrl && <span className="h-1.5 w-1.5 rounded-full bg-exito" />}
         </a>
       ) : fbQueued ? (
         <span
@@ -755,6 +768,21 @@ function FormularioProducto({
   const [b, setB] = useState<Borrador>(producto ? aBorrador(producto) : VACIO);
   const [extraImages, setExtraImages] = useState<string[]>(producto?.extra_images ?? []);
   const [lotItems, setLotItems] = useState<TomoLote[]>(producto?.lot_items ?? []);
+  const [absorbedProducts, setAbsorbedProducts] = useState<
+    Array<{
+      id: string;
+      sku: string;
+      title: string;
+      price: number;
+      publisher: string | null;
+      cover_url: string | null;
+      added_urls: string[];
+      lot_count: number;
+      photo_index: number;
+      lot_items: TomoLote[];
+    }>
+  >([]);
+  const [retireAbsorbedOnSave, setRetireAbsorbedOnSave] = useState(true);
   const [syncFacebook, setSyncFacebook] = useState(true);
   const [syncInstagram, setSyncInstagram] = useState(true);
   const [syncYapo, setSyncYapo] = useState(true);
@@ -851,23 +879,152 @@ function FormularioProducto({
     }
   };
 
-  const agregarFotoDeProducto = (url: string | null) => {
-    if (!url) return;
-    if (!b.cover_url.trim() && !archivo) {
-      setB((prev) => ({ ...prev, cover_url: url }));
-      return;
+  const agregarFotoDeProducto = (cand: ProductoAdmin) => {
+    const coverCand = cand.cover_url?.trim() || "";
+    const candExtras = (cand.extra_images ?? []).filter((u) => Boolean(u && u.trim()));
+    if (!coverCand && candExtras.length === 0) return;
+
+    const alreadyAbsorbed = absorbedProducts.some((x) => x.id === cand.id);
+    const hasMainCover = Boolean(b.cover_url.trim() || archivo);
+    let assignedPhotoIdx = 0;
+    const addedUrls: string[] = [];
+
+    if (!hasMainCover && coverCand) {
+      setB((prev) => ({ ...prev, cover_url: coverCand }));
+      assignedPhotoIdx = 0;
+      const seen = new Set<string>([coverCand, ...extraImages]);
+      const toAdd = candExtras.filter((u) => !seen.has(u)).slice(0, 9 - extraImages.length);
+      if (toAdd.length > 0) {
+        addedUrls.push(...toAdd);
+        setExtraImages((prev) => [...prev, ...toAdd].slice(0, 9));
+      }
+    } else {
+      const seen = new Set<string>([b.cover_url.trim(), ...extraImages].filter(Boolean));
+      const candidates = [coverCand, ...candExtras].filter(Boolean);
+      const uniqueNew = candidates.filter((u) => !seen.has(u));
+      if (uniqueNew.length > 0 && extraImages.length >= 9) {
+        setError("Máximo 10 fotos en total por producto (portada + 9 adicionales).");
+        return;
+      }
+      if (uniqueNew.length > 0) {
+        assignedPhotoIdx = 1 + extraImages.length;
+        const room = 9 - extraImages.length;
+        const slice = uniqueNew.slice(0, room);
+        addedUrls.push(...slice);
+        setExtraImages((prev) => [...prev, ...slice].slice(0, 9));
+      } else {
+        const existingIdx = extraImages.indexOf(coverCand);
+        assignedPhotoIdx = existingIdx >= 0 ? existingIdx + 1 : 0;
+      }
     }
-    if (url === b.cover_url.trim() || extraImages.includes(url)) return;
-    if (extraImages.length >= 9) {
-      setError("Máximo 10 fotos en total por producto (portada + 9 adicionales).");
-      return;
+
+    // Detectar y fusionar automáticamente los tomos de ambos productos (foto principal + foto sumada)
+    const curPrice = Number(b.price) || 0;
+    const candPrice = Math.round(Number(cand.price) || 0);
+    const baseTomos: TomoLote[] =
+      lotItems.length > 0
+        ? lotItems.map((it) => ({ ...it, photo_index: it.photo_index ?? 0 }))
+        : detectarTomosDesdeTitulo(b.title, curPrice, b.publisher, 0);
+
+    const candSourceTomos: TomoLote[] =
+      cand.lot_items && cand.lot_items.length > 0
+        ? cand.lot_items.map((it, idx) => ({
+            ...it,
+            id: undefined,
+            mark_x: null,
+            mark_y: null,
+            photo_index: assignedPhotoIdx,
+            position: idx,
+          }))
+        : detectarTomosDesdeTitulo(cand.title, candPrice, cand.publisher ?? b.publisher, assignedPhotoIdx);
+
+    const mergedTomos = fusionarTomosDePack(baseTomos, candSourceTomos);
+    setLotItems(mergedTomos);
+
+    if (!alreadyAbsorbed) {
+      setAbsorbedProducts((prev) => [
+        ...prev,
+        {
+          id: cand.id,
+          sku: cand.sku,
+          title: cand.title,
+          price: candPrice,
+          publisher: cand.publisher ?? null,
+          cover_url: coverCand || null,
+          added_urls: addedUrls,
+          lot_count: candSourceTomos.length,
+          photo_index: assignedPhotoIdx,
+          lot_items: candSourceTomos,
+        },
+      ]);
+
+      const newPrice = curPrice + candPrice;
+      const newTitle = actualizarTituloConTomosDisponibles(b.title, mergedTomos);
+      const newPub = combinarEditoriales(mergedTomos) || b.publisher;
+      let newDesc = actualizarDescripcionConTomos(b.description, b.title, newTitle, mergedTomos, newPrice);
+      if (!newDesc.includes("Detalle por tomo:")) {
+        const blk = construirTextoDescripcion(mergedTomos, newPrice);
+        newDesc = [newDesc.trim(), blk].filter(Boolean).join("\n\n");
+      }
+      setB((prev) => ({
+        ...prev,
+        title: newTitle,
+        price: String(Math.round(newPrice)),
+        publisher: newPub,
+        description: newDesc,
+      }));
     }
-    setExtraImages((prev) => [...prev, url]);
+  };
+
+  const quitarProductoAbsorbido = (candId: string) => {
+    const target = absorbedProducts.find((x) => x.id === candId);
+    if (!target) return;
+    const urlsToRemove = new Set(target.added_urls);
+    const removedIndices = new Set<number>();
+    extraImages.forEach((u, i) => {
+      if (urlsToRemove.has(u)) removedIndices.add(i + 1);
+    });
+    if (urlsToRemove.size > 0) {
+      setExtraImages((prev) => prev.filter((u) => !urlsToRemove.has(u)));
+    }
+    setLotItems((prev) =>
+      prev
+        .filter((it) => !removedIndices.has(it.photo_index ?? 0))
+        .map((it) => {
+          const pIdx = it.photo_index ?? 0;
+          const shift = Array.from(removedIndices).filter((ri) => ri < pIdx).length;
+          return { ...it, photo_index: Math.max(0, pIdx - shift) };
+        })
+    );
+    setAbsorbedProducts((prev) =>
+      prev
+        .filter((x) => x.id !== candId)
+        .map((x) => {
+          const shift = Array.from(removedIndices).filter((ri) => ri < x.photo_index).length;
+          return { ...x, photo_index: Math.max(0, x.photo_index - shift) };
+        })
+    );
+  };
+
+  const detectarTodosLosTomos = () => {
+    const base = detectarTomosDesdeTitulo(b.title, Number(b.price) || 0, b.publisher, 0);
+    let merged = base;
+    for (const ab of absorbedProducts) {
+      const fromAb =
+        ab.lot_items.length > 0
+          ? ab.lot_items.map((it) => ({ ...it, photo_index: ab.photo_index }))
+          : detectarTomosDesdeTitulo(ab.title, ab.price, ab.publisher ?? b.publisher, ab.photo_index);
+      merged = fusionarTomosDePack(merged, fromAb);
+    }
+    setLotItems(merged);
+    const combPub = combinarEditoriales(merged);
+    if (combPub) setB((prev) => ({ ...prev, publisher: combPub }));
   };
 
   const hacerPrincipal = (idx: number) => {
     const chosen = extraImages[idx];
     if (!chosen) return;
+    const slotSwapped = idx + 1;
     const prevCover = b.cover_url.trim();
     setB((prev) => ({ ...prev, cover_url: chosen }));
     setExtraImages((prev) => {
@@ -877,6 +1034,25 @@ function FormularioProducto({
       }
       return next;
     });
+    // Mantener photo_index sincronizado al cambiar foto principal
+    setLotItems((prev) =>
+      prev.map((it) => {
+        const p = it.photo_index ?? 0;
+        if (p === 0) return { ...it, photo_index: 1 };
+        if (p === slotSwapped) return { ...it, photo_index: 0 };
+        if (p < slotSwapped) return { ...it, photo_index: p + 1 };
+        return it;
+      })
+    );
+    setAbsorbedProducts((prev) =>
+      prev.map((ab) => {
+        const p = ab.photo_index;
+        if (p === 0) return { ...ab, photo_index: 1 };
+        if (p === slotSwapped) return { ...ab, photo_index: 0 };
+        if (p < slotSwapped) return { ...ab, photo_index: p + 1 };
+        return ab;
+      })
+    );
   };
 
   const campo = (k: keyof Borrador) => ({
@@ -933,6 +1109,7 @@ function FormularioProducto({
 
     setGuardando(true);
     let id = producto?.id ?? "";
+    const absorbIds = retireAbsorbedOnSave ? absorbedProducts.map((x) => x.id) : [];
     try {
       if (editando) {
         await api.patch(`/products/admin/${id}`, {
@@ -946,6 +1123,7 @@ function FormularioProducto({
           sync_yapo: syncYapo,
           sync_pulga: syncPulga,
           sync_amazon: syncAmazon,
+          absorb_product_ids: absorbIds,
         });
       } else {
         const res = await api.post("/products/admin", {
@@ -959,6 +1137,7 @@ function FormularioProducto({
           publish_instagram: publishInstagram,
           publish_yapo: publishYapo,
           publish_pulga: publishPulga,
+          absorb_product_ids: absorbIds,
         });
         id = res.data.id;
       }
@@ -983,12 +1162,16 @@ function FormularioProducto({
     }
 
     setGuardando(false);
+    const retiredNote =
+      absorbIds.length > 0
+        ? ` Se retiró/marcó como vendido en todos los canales ${absorbIds.length} producto(s) fusionado(s) en el pack.`
+        : "";
     onGuardado(
-      editando
+      (editando
         ? syncFacebook
           ? "Producto actualizado en la tienda y sincronizado con Facebook (Marketplace / Página FB)."
           : "Producto actualizado solo en la tienda web."
-        : `Producto «${b.title.trim()}» creado.`
+        : `Producto «${b.title.trim()}» creado.`) + retiredNote
     );
   };
 
@@ -1211,8 +1394,15 @@ function FormularioProducto({
         editorialProducto={b.publisher}
         precioLote={Number(b.price) || 0}
         coverUrl={vistaPrevia ?? producto?.original_cover_url ?? (b.cover_url || null)}
+        photoUrls={[
+          vistaPrevia ?? producto?.original_cover_url ?? (b.cover_url || ""),
+          ...(producto?.original_extra_images && producto.original_extra_images.length === extraImages.length
+            ? producto.original_extra_images
+            : extraImages),
+        ].filter(Boolean)}
         items={lotItems}
         onChange={setLotItems}
+        onDetectarTodosLosTomos={absorbedProducts.length > 0 ? detectarTodosLosTomos : undefined}
         onAplicarPrecioLote={(nuevoPrecio) => setB((prev) => ({ ...prev, price: String(Math.round(nuevoPrecio)) }))}
         onAplicarEditorialLote={(nuevaEd) => setB((prev) => ({ ...prev, publisher: nuevaEd }))}
         onAplicarTituloLote={(nuevoTitulo) => setB((prev) => ({ ...prev, title: nuevoTitulo }))}
@@ -1313,7 +1503,24 @@ function FormularioProducto({
                     <button
                       type="button"
                       className="rounded bg-alerta-tenue px-1.5 py-0.5 font-bold text-alerta"
-                      onClick={() => setExtraImages((prev) => prev.filter((_, i) => i !== idx))}
+                      onClick={() => {
+                        const removedSlot = idx + 1;
+                        setExtraImages((prev) => prev.filter((_, i) => i !== idx));
+                        setLotItems((prev) =>
+                          prev.map((it) => {
+                            const p = it.photo_index ?? 0;
+                            if (p === removedSlot) return { ...it, photo_index: 0, mark_x: null, mark_y: null };
+                            if (p > removedSlot) return { ...it, photo_index: p - 1 };
+                            return it;
+                          })
+                        );
+                        setAbsorbedProducts((prev) =>
+                          prev.map((ab) => ({
+                            ...ab,
+                            photo_index: ab.photo_index > removedSlot ? ab.photo_index - 1 : ab.photo_index,
+                          }))
+                        );
+                      }}
                       title="Quitar foto"
                     >
                       ✕
@@ -1324,11 +1531,67 @@ function FormularioProducto({
             </div>
           )}
 
+          {absorbedProducts.length > 0 && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-bold text-tinta">
+                  📦 Productos fusionados en este pack ({absorbedProducts.length})
+                </p>
+                <span className="text-[11px] text-tinta-suave">
+                  Se detectaron y sumaron sus tomos automáticamente arriba.
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {absorbedProducts.map((ab) => (
+                  <div
+                    key={ab.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-humo bg-superficie px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {ab.cover_url && (
+                        <img src={ab.cover_url} alt="" className="h-9 w-7 rounded object-cover border border-humo shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <p className="font-semibold text-tinta truncate">{ab.title}</p>
+                        <p className="text-[11px] text-tinta-suave">
+                          {ab.sku} · {clp(ab.price)} · {ab.lot_count} tomo(s) · Foto {ab.photo_index + 1}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="rounded bg-alerta-tenue px-2 py-0.5 text-[11px] font-bold text-alerta hover:opacity-80"
+                      onClick={() => quitarProductoAbsorbido(ab.id)}
+                    >
+                      Quitar
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <label className="flex items-start gap-2 pt-1 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={retireAbsorbedOnSave}
+                  onChange={(e) => setRetireAbsorbedOnSave(e.target.checked)}
+                />
+                <span>
+                  <b className="text-tinta">
+                    🏷️ Al guardar, marcar como vendido en FB Marketplace, eliminar en Instagram y Pág. FB, mover a Vendidos en Drive y desactivar en la tienda los productos fusionados
+                  </b>
+                  <span className="block text-[11px] text-tinta-suave">
+                    Evita publicaciones duplicadas y mantiene el stock totalmente sincronizado.
+                  </span>
+                </span>
+              </label>
+            </div>
+          )}
+
           {buscadorPacks && (
             <div className="rounded-xl border border-morado/40 bg-nube/50 p-3 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs font-bold text-tinta">
-                  Elige fotos de otros productos para incluirlas en este pack:
+                  Elige otro producto para fusionarlo en este pack (suma fotos, tomos, precio y lo retira automáticamente al guardar):
                 </p>
                 <input
                   type="search"
@@ -1343,23 +1606,29 @@ function FormularioProducto({
                 {(productosPack?.items ?? [])
                   .filter((cand) => cand.id !== producto?.id && Boolean(cand.cover_url))
                   .map((cand) => {
-                    const already = cand.cover_url === b.cover_url.trim() || extraImages.includes(cand.cover_url ?? "");
+                    const already =
+                      absorbedProducts.some((x) => x.id === cand.id) ||
+                      cand.cover_url === b.cover_url.trim() ||
+                      extraImages.includes(cand.cover_url ?? "");
                     return (
                       <div key={cand.id} className="rounded-lg border border-humo bg-superficie p-2 flex items-center justify-between gap-2 text-xs">
                         <div className="flex items-center gap-2 min-w-0">
                           <img src={cand.cover_url!} alt="" className="h-11 w-8 rounded object-cover shrink-0 border border-humo" />
                           <div className="min-w-0">
                             <p className="font-semibold text-tinta truncate">{cand.title}</p>
-                            <p className="text-[11px] text-tinta-suave">{cand.sku}</p>
+                            <p className="text-[11px] text-tinta-suave">
+                              {cand.sku} · {clp(Number(cand.price) || 0)}
+                              {cand.lot_items?.length ? ` · ${cand.lot_items.length} tomos` : ""}
+                            </p>
                           </div>
                         </div>
                         <button
                           type="button"
                           disabled={already || extraImages.length >= 9}
                           className="btn btn-secundario !py-1 !px-2 text-[11px] shrink-0"
-                          onClick={() => agregarFotoDeProducto(cand.cover_url)}
+                          onClick={() => agregarFotoDeProducto(cand)}
                         >
-                          {already ? "✓ Agregada" : "+ Foto"}
+                          {already ? "✓ Sumado" : "+ Sumar al Pack"}
                         </button>
                       </div>
                     );

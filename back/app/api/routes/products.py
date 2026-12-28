@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS product_gallery_images (
     id serial PRIMARY KEY,
     product_id uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE,
     url text NOT NULL,
+    original_url text,
     position integer NOT NULL DEFAULT 0,
     created_at timestamptz NOT NULL DEFAULT now()
 );
@@ -64,6 +65,7 @@ def ensure_gallery_table(db: Session) -> None:
     if _gallery_ddl_done:
         return
     db.execute(text(_GALLERY_DDL))
+    db.execute(text("ALTER TABLE product_gallery_images ADD COLUMN IF NOT EXISTS original_url text"))
     db.execute(text("ALTER TABLE product_gallery_images ENABLE ROW LEVEL SECURITY"))
     db.commit()
     _gallery_ddl_done = True
@@ -87,8 +89,37 @@ def _gallery_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.UUI
     return out
 
 
+def _gallery_originals_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[str]]:
+    if not product_ids:
+        return {}
+    ensure_gallery_table(db)
+    rows = db.execute(
+        text(
+            "SELECT product_id, COALESCE(original_url, url) FROM product_gallery_images "
+            "WHERE product_id = ANY(:pids) ORDER BY position ASC, id ASC"
+        ),
+        {"pids": product_ids},
+    ).all()
+    out: dict[uuid.UUID, list[str]] = {}
+    for pid_raw, orig_u in rows:
+        pid = pid_raw if isinstance(pid_raw, uuid.UUID) else uuid.UUID(str(pid_raw))
+        out.setdefault(pid, []).append(orig_u)
+    return out
+
+
 def _replace_gallery(db: Session, product_id: uuid.UUID, urls: list[str], cover_url: str | None) -> list[str]:
     ensure_gallery_table(db)
+    prev_rows = db.execute(
+        text("SELECT url, original_url FROM product_gallery_images WHERE product_id = :pid"),
+        {"pid": product_id},
+    ).all()
+    prev_orig: dict[str, str] = {}
+    for p_url, p_orig in prev_rows:
+        if p_url and p_orig:
+            prev_orig[str(p_url)] = str(p_orig)
+        elif p_url and "-marked-" not in str(p_url):
+            prev_orig[str(p_url)] = str(p_url)
+
     clean: list[str] = []
     seen: set[str] = set()
     if cover_url:
@@ -100,12 +131,13 @@ def _replace_gallery(db: Session, product_id: uuid.UUID, urls: list[str], cover_
             clean.append(s)
     db.execute(text("DELETE FROM product_gallery_images WHERE product_id = :pid"), {"pid": product_id})
     for pos, u in enumerate(clean):
+        orig_u = prev_orig.get(u) or (u if "-marked-" not in u else None)
         db.execute(
             text(
-                "INSERT INTO product_gallery_images (product_id, url, position) "
-                "VALUES (:pid, :url, :pos)"
+                "INSERT INTO product_gallery_images (product_id, url, original_url, position) "
+                "VALUES (:pid, :url, :orig, :pos)"
             ),
-            {"pid": product_id, "url": u, "pos": pos},
+            {"pid": product_id, "url": u, "orig": orig_u, "pos": pos},
         )
     return clean
 
@@ -124,6 +156,7 @@ CREATE TABLE IF NOT EXISTS product_lot_items (
     mark_x double precision,
     mark_y double precision,
     mark_size double precision NOT NULL DEFAULT 0.14,
+    photo_index integer NOT NULL DEFAULT 0,
     position integer NOT NULL DEFAULT 0,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -148,6 +181,7 @@ def ensure_lot_items_table(db: Session) -> None:
     db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS ref_url text"))
     db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS ref_source text NOT NULL DEFAULT 'buscalibre'"))
     db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS ref_updated_at timestamptz"))
+    db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS photo_index integer NOT NULL DEFAULT 0"))
     db.execute(text("ALTER TABLE product_lot_items ENABLE ROW LEVEL SECURITY"))
     db.execute(text("ALTER TABLE product_cover_originals ENABLE ROW LEVEL SECURITY"))
     db.commit()
@@ -174,7 +208,7 @@ def _lot_items_map_for(db: Session, product_ids: list[uuid.UUID], affiliate_id: 
         text(
             "SELECT id, product_id, volume_label, unit_price, condition, details, "
             "       is_sold, mark_x, mark_y, mark_size, position, publisher, COALESCE(language, 'Español'), "
-            "       ref_price, ref_url, COALESCE(ref_source, 'buscalibre') "
+            "       ref_price, ref_url, COALESCE(ref_source, 'buscalibre'), COALESCE(photo_index, 0) "
             "FROM product_lot_items "
             "WHERE product_id = ANY(:pids) ORDER BY position ASC, id ASC"
         ),
@@ -200,6 +234,7 @@ def _lot_items_map_for(db: Session, product_ids: list[uuid.UUID], affiliate_id: 
                 "ref_price": int(r[13]) if r[13] is not None else None,
                 "ref_url": ensure_buscalibre_affiliate_url(r[14], aff) if r[14] else None,
                 "ref_source": r[15] or "buscalibre",
+                "photo_index": int(r[16] or 0),
             }
         )
     return out
@@ -277,12 +312,13 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
         ref_price_val = int(it.ref_price) if it.ref_price is not None and int(it.ref_price) > 0 else None
         ref_url_val = ensure_buscalibre_affiliate_url(it.ref_url, aff) if it.ref_url else None
         ref_src_val = (it.ref_source or "manual").strip()[:40] if ref_price_val or ref_url_val else "buscalibre"
+        photo_idx = max(0, min(9, int(getattr(it, "photo_index", 0) or 0)))
         row = db.execute(
             text(
                 "INSERT INTO product_lot_items "
                 "(product_id, volume_label, publisher, language, unit_price, condition, details, is_sold, "
-                " mark_x, mark_y, mark_size, position, ref_price, ref_url, ref_source, updated_at) "
-                "VALUES (:pid, :label, :pub, :lang, :price, :cond, :details, :sold, :mx, :my, :ms, :pos, :rp, :ru, :rs, now()) "
+                " mark_x, mark_y, mark_size, photo_index, position, ref_price, ref_url, ref_source, updated_at) "
+                "VALUES (:pid, :label, :pub, :lang, :price, :cond, :details, :sold, :mx, :my, :ms, :pidx, :pos, :rp, :ru, :rs, now()) "
                 "RETURNING id"
             ),
             {
@@ -297,6 +333,7 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
                 "mx": mark_x,
                 "my": mark_y,
                 "ms": mark_size,
+                "pidx": photo_idx,
                 "pos": pos,
                 "rp": ref_price_val,
                 "ru": ref_url_val,
@@ -316,6 +353,7 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
                 "mark_x": mark_x,
                 "mark_y": mark_y,
                 "mark_size": mark_size,
+                "photo_index": photo_idx,
                 "position": pos,
                 "ref_price": ref_price_val,
                 "ref_url": ref_url_val,
@@ -325,7 +363,7 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
     return saved
 
 
-def _render_marked_cover(original_url: str, sku: str, sold_items: list[dict]) -> str | None:
+def _render_marked_cover(original_url: str, sku: str, sold_items: list[dict], suffix: str = "marked") -> str | None:
     """Estampa una X roja nítida sobre la portada limpia para cada tomo vendido con coordenadas."""
     if not original_url or not sold_items:
         return None
@@ -379,7 +417,7 @@ def _render_marked_cover(original_url: str, sku: str, sold_items: list[dict]) ->
         composed.save(buf, format="WEBP", quality=88)
 
         bucket = settings.SUPABASE_STORAGE_BUCKET
-        key = f"{sku}-marked-{uuid.uuid4().hex[:8]}.webp"
+        key = f"{sku}-{suffix}-{uuid.uuid4().hex[:8]}.webp"
         put_url = f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/{bucket}/{key}"
         resp = httpx.post(
             put_url,
@@ -396,11 +434,136 @@ def _render_marked_cover(original_url: str, sku: str, sold_items: list[dict]) ->
         return None
 
 
+def _apply_lot_sold_marks_to_photos(
+    db: Session,
+    product: Product,
+    saved_lot: list[dict],
+    orig_cover_url: str | None,
+    gallery_urls: list[str],
+    render_sold_marks: bool,
+) -> tuple[list[str], bool]:
+    """Estampa X rojas sobre la portada (photo_index=0) y fotos extra (photo_index>=1)."""
+    sold_by_photo: dict[int, list[dict]] = {}
+    for it in saved_lot:
+        if it.get("is_sold") and it.get("mark_x") is not None and it.get("mark_y") is not None:
+            pidx = max(0, int(it.get("photo_index") or 0))
+            sold_by_photo.setdefault(pidx, []).append(it)
+
+    # Foto 0 (portada principal)
+    orig_for_render = orig_cover_url or (product.cover_url if product.cover_url and "-marked-" not in product.cover_url else None)
+    cover_sold = sold_by_photo.get(0, [])
+    if render_sold_marks and cover_sold and orig_for_render:
+        marked = _render_marked_cover(orig_for_render, product.sku, cover_sold, suffix="marked")
+        if marked:
+            product.cover_url = marked
+    elif not cover_sold and orig_cover_url and product.cover_url and "-marked-" in product.cover_url:
+        product.cover_url = orig_cover_url
+
+    # Fotos adicionales (photo_index >= 1 -> gallery_urls[photo_index - 1])
+    updated_gallery = list(gallery_urls)
+    gallery_changed = False
+    if updated_gallery:
+        ensure_gallery_table(db)
+        rows = db.execute(
+            text("SELECT id, position, url, original_url FROM product_gallery_images WHERE product_id = :pid ORDER BY position ASC, id ASC"),
+            {"pid": product.id},
+        ).all()
+        for row_id, pos, cur_u, orig_u in rows:
+            idx = int(pos or 0)
+            pidx = idx + 1
+            slot_sold = sold_by_photo.get(pidx, [])
+            clean_u = orig_u or (cur_u if cur_u and "-marked-" not in cur_u else None)
+            if render_sold_marks and slot_sold and clean_u:
+                marked_ex = _render_marked_cover(clean_u, product.sku, slot_sold, suffix=f"marked-p{pidx}")
+                if marked_ex and marked_ex != cur_u:
+                    db.execute(
+                        text("UPDATE product_gallery_images SET url = :u, original_url = :orig WHERE id = :rid"),
+                        {"u": marked_ex, "orig": clean_u, "rid": row_id},
+                    )
+                    if idx < len(updated_gallery):
+                        updated_gallery[idx] = marked_ex
+                    gallery_changed = True
+            elif not slot_sold and clean_u and cur_u and "-marked-" in str(cur_u) and clean_u != cur_u:
+                db.execute(
+                    text("UPDATE product_gallery_images SET url = :u WHERE id = :rid"),
+                    {"u": clean_u, "rid": row_id},
+                )
+                if idx < len(updated_gallery):
+                    updated_gallery[idx] = clean_u
+                gallery_changed = True
+
+    return updated_gallery, gallery_changed
+
+
+def _retire_absorbed_products(
+    db: Session,
+    absorb_ids: list[str],
+    keep_product_id: uuid.UUID,
+    target_sku: str,
+) -> dict:
+    """Al fusionar productos en un pack, marca los absorbidos como vendidos/retirados en todos los canales."""
+    clean_pids: list[uuid.UUID] = []
+    seen: set[uuid.UUID] = {keep_product_id}
+    for raw_id in absorb_ids or []:
+        try:
+            other_pid = uuid.UUID(str(raw_id).strip())
+        except ValueError:
+            continue
+        if other_pid in seen:
+            continue
+        seen.add(other_pid)
+        clean_pids.append(other_pid)
+
+    if not clean_pids:
+        return {"absorbed": [], "channels": {}}
+
+    ensure_lot_items_table(db)
+    absorbed_items: list[dict] = []
+    for other_pid in clean_pids:
+        other = db.get(Product, other_pid)
+        if not other:
+            continue
+        other.is_active = False
+        if other.inventory:
+            other.inventory.quantity = 0
+        db.execute(
+            text("UPDATE product_lot_items SET is_sold = true, updated_at = now() WHERE product_id = :pid"),
+            {"pid": other.id},
+        )
+        absorbed_items.append({"id": str(other.id), "sku": other.sku, "title": other.title})
+
+    if not absorbed_items:
+        return {"absorbed": [], "channels": {}}
+
+    db.commit()
+    logger.info("Pack %s absorbió %d producto(s): %s", target_sku, len(absorbed_items), [x["sku"] for x in absorbed_items])
+
+    ch_res: dict = {}
+    try:
+        from app.api.routes.admin_channels import mark_skus_sold
+
+        ch_res = mark_skus_sold(db, [{"sku": x["sku"], "title": x["title"]} for x in absorbed_items])
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.warning("Error sincronizando venta de productos absorbidos en %s: %s", target_sku, exc)
+        ch_res = {"error": str(exc)[:200]}
+
+    try:
+        from app.api.routes.google_drive import trigger_realtime_drive_sold
+
+        trigger_realtime_drive_sold(db, [x["sku"] for x in absorbed_items])
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {"absorbed": absorbed_items, "channels": ch_res}
+
+
 def _product_out(
     p: Product,
     rating_avg: float | None = None,
     reviews_count: int = 0,
     extra_images: list[str] | None = None,
+    original_extra_images: list[str] | None = None,
     channels: dict[str, dict] | None = None,
     lot_items: list[dict] | None = None,
     original_cover_url: str | None = None,
@@ -412,6 +575,8 @@ def _product_out(
     inv = p.inventory
     li = lot_items or []
     ref_m = compute_ref_metrics(int(p.price or 0), p.title, p.publisher, li, affiliate_id=affiliate_id)
+    ex = extra_images or []
+    ex_orig = original_extra_images if original_extra_images is not None else [u for u in ex if u and "-marked-" not in u]
     return ProductOut(
         id=p.id,
         sku=p.sku,
@@ -429,7 +594,8 @@ def _product_out(
         inventory_reserved=inv.reserved if inv else 0,
         rating_avg=rating_avg,
         reviews_count=reviews_count,
-        extra_images=extra_images or [],
+        extra_images=ex,
+        original_extra_images=ex_orig,
         lot_items=li,
         channels=channels or {},
         ref_total_price=ref_m["ref_total_price"],
@@ -718,6 +884,7 @@ def list_products_admin(
     )
     ratings = _ratings_for(db, [p.id for p in items])
     gallery_map = _gallery_map_for(db, [p.id for p in items])
+    gallery_orig_map = _gallery_originals_map_for(db, [p.id for p in items])
     aff_id = _active_affiliate_id(db)
     lot_map = _lot_items_map_for(db, [p.id for p in items], affiliate_id=aff_id)
     orig_map = _originals_map_for(db, [p.id for p in items])
@@ -737,6 +904,7 @@ def list_products_admin(
                 p,
                 *ratings.get(p.id, (None, 0)),
                 extra_images=gallery_map.get(p.id, []),
+                original_extra_images=gallery_orig_map.get(p.id, []),
                 channels=ch_dict,
                 lot_items=lot_map.get(p.id, []),
                 original_cover_url=orig_map.get(p.id),
@@ -827,12 +995,13 @@ def get_product(sku_or_id: str, db: Session = Depends(get_db)):
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
     extra = _gallery_map_for(db, [product.id]).get(product.id, [])
+    extra_orig = _gallery_originals_map_for(db, [product.id]).get(product.id, [])
     aff_id = _active_affiliate_id(db)
     lot_items = _lot_items_map_for(db, [product.id], affiliate_id=aff_id).get(product.id, [])
     orig_url = _originals_map_for(db, [product.id]).get(product.id)
     from app.api.routes.series_info import _series_info_map_for
     si = _series_info_map_for(db, [product.id]).get(product.id)
-    return _product_out(product, *rating, extra_images=extra, lot_items=lot_items, original_cover_url=orig_url, affiliate_id=aff_id, series_info=si)
+    return _product_out(product, *rating, extra_images=extra, original_extra_images=extra_orig, lot_items=lot_items, original_cover_url=orig_url, affiliate_id=aff_id, series_info=si)
 
 
 # ─── Admin routes ───
@@ -846,7 +1015,8 @@ def create_product(
     if db.query(Product).filter(Product.sku == payload.sku).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "El SKU ya existe")
 
-    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "lot_items", "series_info", "publish_facebook", "publish_instagram", "publish_yapo", "publish_pulga"}))
+    absorb_ids = list(payload.absorb_product_ids or [])
+    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "lot_items", "series_info", "publish_facebook", "publish_instagram", "publish_yapo", "publish_pulga", "absorb_product_ids"}))
     db.add(product)
     db.flush()
 
@@ -862,17 +1032,18 @@ def create_product(
         combined_pub = _combine_lot_publishers(saved_lot)
         if combined_pub and len({(it.get("publisher") or "").strip().lower() for it in saved_lot if (it.get("publisher") or "").strip()}) >= 2:
             product.publisher = combined_pub
-        sold_with_pos = [it for it in saved_lot if it["is_sold"] and it["mark_x"] is not None and it["mark_y"] is not None]
-        if sold_with_pos and orig_url:
-            marked = _render_marked_cover(orig_url, product.sku, sold_with_pos)
-            if marked:
-                product.cover_url = marked
+        extra_clean, _ = _apply_lot_sold_marks_to_photos(
+            db, product, saved_lot, orig_url, extra_clean, render_sold_marks=True
+        )
     saved_si = None
     if payload.series_info is not None:
         from app.api.routes.series_info import upsert_series_info
         saved_si = upsert_series_info(db, product.id, payload.series_info.model_dump())
     db.commit()
     db.refresh(product)
+
+    if absorb_ids:
+        _retire_absorbed_products(db, absorb_ids, product.id, product.sku)
 
     if not saved_lot:
         try:
@@ -940,7 +1111,8 @@ def create_product(
         except Exception:  # noqa: BLE001
             pass
 
-    return _product_out(product, extra_images=extra_clean, lot_items=saved_lot, original_cover_url=orig_url, series_info=saved_si)
+    extra_orig_out = _gallery_originals_map_for(db, [product.id]).get(product.id, [])
+    return _product_out(product, extra_images=extra_clean, original_extra_images=extra_orig_out, lot_items=saved_lot, original_cover_url=orig_url, series_info=saved_si)
 
 
 @router.patch("/admin/{product_id}", response_model=ProductOut)
@@ -965,6 +1137,7 @@ def update_product(
     sync_yapo = data.pop("sync_yapo", True)
     sync_pulga = data.pop("sync_pulga", True)
     sync_amazon = data.pop("sync_amazon", True)
+    absorb_ids = data.pop("absorb_product_ids", None) or []
     extra_images_in = data.pop("extra_images", None)
     lot_items_in = data.pop("lot_items", None)
     series_info_in = data.pop("series_info", None)
@@ -1007,14 +1180,11 @@ def update_product(
         combined_pub = _combine_lot_publishers(saved_lot)
         if combined_pub and len({(it.get("publisher") or "").strip().lower() for it in saved_lot if (it.get("publisher") or "").strip()}) >= 2:
             product.publisher = combined_pub
-        orig_for_render = orig_url or (product.cover_url if product.cover_url and "-marked-" not in product.cover_url else None)
-        sold_with_pos = [it for it in saved_lot if it["is_sold"] and it["mark_x"] is not None and it["mark_y"] is not None]
-        if render_sold_marks and sold_with_pos and orig_for_render:
-            marked = _render_marked_cover(orig_for_render, product.sku, sold_with_pos)
-            if marked:
-                product.cover_url = marked
-        elif not sold_with_pos and orig_url and product.cover_url and "-marked-" in product.cover_url:
-            product.cover_url = orig_url
+        new_gallery, extra_marked_changed = _apply_lot_sold_marks_to_photos(
+            db, product, saved_lot, orig_url, new_gallery, render_sold_marks=render_sold_marks
+        )
+        if extra_marked_changed:
+            gallery_changed = True
     else:
         saved_lot = _lot_items_map_for(db, [product.id]).get(product.id, [])
 
@@ -1121,8 +1291,12 @@ def update_product(
         except Exception:  # noqa: BLE001
             pass
 
+    if absorb_ids:
+        _retire_absorbed_products(db, absorb_ids, product.id, product.sku)
+
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
-    return _product_out(product, *rating, extra_images=new_gallery, lot_items=saved_lot, original_cover_url=orig_url, series_info=saved_si)
+    extra_orig_out = _gallery_originals_map_for(db, [product.id]).get(product.id, [])
+    return _product_out(product, *rating, extra_images=new_gallery, original_extra_images=extra_orig_out, lot_items=saved_lot, original_cover_url=orig_url, series_info=saved_si)
 
 
 @router.delete("/admin/{product_id}", status_code=204)
@@ -1322,7 +1496,8 @@ async def upload_cover(
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
     extra = _gallery_map_for(db, [product.id]).get(product.id, [])
-    return _product_out(product, *rating, extra_images=extra, lot_items=lot_items, original_cover_url=new_clean_url)
+    extra_orig = _gallery_originals_map_for(db, [product.id]).get(product.id, [])
+    return _product_out(product, *rating, extra_images=extra, original_extra_images=extra_orig, lot_items=lot_items, original_cover_url=new_clean_url)
 
 
 @router.post("/admin/categories", response_model=CategoryOut, status_code=201)

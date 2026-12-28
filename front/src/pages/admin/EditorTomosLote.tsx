@@ -98,12 +98,44 @@ function editorialesUnicas(items: TomoLote[]): string[] {
   return out;
 }
 
-function combinarEditoriales(items: TomoLote[]): string {
+export function combinarEditoriales(items: TomoLote[]): string {
   const pubs = editorialesUnicas(items);
   if (pubs.length === 0) return "";
   if (pubs.length === 1) return pubs[0];
   if (pubs.length === 2) return `${pubs[0]} y ${pubs[1]}`;
   return `${pubs.slice(0, -1).join(", ")} y ${pubs[pubs.length - 1]}`;
+}
+
+export function numeroDeTomo(label: string): number {
+  const m = (label || "").match(/(\d{1,4})/);
+  return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
+}
+
+export function fusionarTomosDePack(actuales: TomoLote[], nuevos: TomoLote[]): TomoLote[] {
+  const seen = new Set<string>();
+  const keyOf = (it: TomoLote) =>
+    `${(it.volume_label || "").trim().toLowerCase()}|${(it.publisher || "").trim().toLowerCase()}`;
+
+  const merged: TomoLote[] = [];
+  for (const it of actuales) {
+    const k = keyOf(it);
+    if (!seen.has(k)) {
+      seen.add(k);
+      merged.push({ ...it, photo_index: it.photo_index ?? 0 });
+    }
+  }
+  for (const it of nuevos) {
+    const k = keyOf(it);
+    if (!seen.has(k)) {
+      seen.add(k);
+      merged.push({ ...it, photo_index: it.photo_index ?? 0 });
+    }
+  }
+
+  return merged
+    .map((it, idx) => ({ it, idx, num: numeroDeTomo(it.volume_label) }))
+    .sort((a, b) => (a.num !== b.num ? a.num - b.num : a.idx - b.idx))
+    .map(({ it }, position) => ({ ...it, position }));
 }
 
 function extraerNumerosDeSegmento(seg: string): { pref: string; nums: string[] } | null {
@@ -148,7 +180,12 @@ function detectarIdioma(titulo: string, publisher: string | null): string {
   return "Español";
 }
 
-function detectarTomosDesdeTitulo(titulo: string, precioLote: number, editorialProducto: string): TomoLote[] {
+export function detectarTomosDesdeTitulo(
+  titulo: string,
+  precioLote: number,
+  editorialProducto: string,
+  photoIndex = 0
+): TomoLote[] {
   const t = titulo || "";
   const defaultPub = (editorialProducto || "").trim() || null;
   const detectados: { label: string; publisher: string | null }[] = [];
@@ -227,6 +264,7 @@ function detectarTomosDesdeTitulo(titulo: string, precioLote: number, editorialP
     mark_x: null,
     mark_y: null,
     mark_size: 0.14,
+    photo_index: photoIndex,
     position,
   }));
 }
@@ -487,6 +525,7 @@ export default function EditorTomosLote({
   editorialProducto,
   precioLote,
   coverUrl,
+  photoUrls,
   items,
   onChange,
   onAplicarPrecioLote,
@@ -494,12 +533,14 @@ export default function EditorTomosLote({
   onAplicarTituloLote,
   onActualizarDescripcionCompleta,
   onCopiarADescripcion,
+  onDetectarTodosLosTomos,
 }: {
   tituloProducto: string;
   descripcionProducto?: string;
   editorialProducto: string;
   precioLote: number;
   coverUrl: string | null;
+  photoUrls?: string[];
   items: TomoLote[];
   onChange: (next: TomoLote[]) => void;
   onAplicarPrecioLote: (nuevoPrecio: number) => void;
@@ -507,12 +548,20 @@ export default function EditorTomosLote({
   onAplicarTituloLote?: (nuevoTitulo: string) => void;
   onActualizarDescripcionCompleta?: (nuevaDescripcion: string) => void;
   onCopiarADescripcion: (texto: string) => void;
+  onDetectarTodosLosTomos?: () => void;
 }) {
   const [ubicandoIdx, setUbicandoIdx] = useState<number | null>(null);
+  const [activePhotoIdx, setActivePhotoIdx] = useState(0);
   const [tamanoDefault, setTamanoDefault] = useState(0.14);
   const [customPubIdx, setCustomPubIdx] = useState<Set<number>>(new Set());
   const [autoSyncTexto, setAutoSyncTexto] = useState(true);
   const imgRef = useRef<HTMLDivElement>(null);
+
+  const allPhotos = (photoUrls && photoUrls.length > 0 ? photoUrls : coverUrl ? [coverUrl] : []).filter(
+    (u): u is string => Boolean(u && u.trim())
+  );
+  const safePhotoIdx = allPhotos.length > 0 ? Math.min(activePhotoIdx, allPhotos.length - 1) : 0;
+  const currentPhotoUrl = allPhotos[safePhotoIdx] ?? null;
 
   const disponibles = items.filter((i) => !i.is_sold);
   const vendidos = items.filter((i) => i.is_sold);
@@ -581,6 +630,7 @@ export default function EditorTomosLote({
           mark_x: null,
           mark_y: null,
           mark_size: tamanoDefault,
+          photo_index: safePhotoIdx,
           position: items.length,
         },
       ],
@@ -611,7 +661,8 @@ export default function EditorTomosLote({
     if (!actual) return;
     const nuevoEstado = !actual.is_sold;
     actualizar(idx, { is_sold: nuevoEstado }, true);
-    if (nuevoEstado && actual.mark_x == null && coverUrl) {
+    if (nuevoEstado && actual.mark_x == null && allPhotos.length > 0) {
+      setActivePhotoIdx(Math.min(actual.photo_index ?? 0, Math.max(0, allPhotos.length - 1)));
       setUbicandoIdx(idx);
     } else if (!nuevoEstado && ubicandoIdx === idx) {
       setUbicandoIdx(null);
@@ -652,6 +703,7 @@ export default function EditorTomosLote({
         mark_x: Number(mx.toFixed(4)),
         mark_y: Number(my.toFixed(4)),
         mark_size: items[ubicandoIdx]?.mark_size || tamanoDefault,
+        photo_index: safePhotoIdx,
       },
       !eraVendido
     );
@@ -680,13 +732,19 @@ export default function EditorTomosLote({
             type="button"
             className="btn btn-secundario !py-1.5 !px-3 text-xs"
             onClick={() => {
-              const detectados = detectarTomosDesdeTitulo(tituloProducto, precioLote, editorialProducto);
+              if (onDetectarTodosLosTomos) {
+                setCustomPubIdx(new Set());
+                onDetectarTodosLosTomos();
+                setUbicandoIdx(null);
+                return;
+              }
+              const detectados = detectarTomosDesdeTitulo(tituloProducto, precioLote, editorialProducto, 0);
               setCustomPubIdx(new Set());
               aplicarCambios(detectados, true);
               setUbicandoIdx(null);
             }}
           >
-            ✨ Detectar tomos del título
+            {onDetectarTodosLosTomos ? "✨ Detectar tomos (todas las fotos)" : "✨ Detectar tomos del título"}
           </button>
           <button
             type="button"
@@ -775,9 +833,35 @@ export default function EditorTomosLote({
         </p>
       ) : (
         <div className="grid gap-5 lg:grid-cols-[17rem_1fr]">
-          {/* Vista previa interactiva de la portada limpia */}
+          {/* Vista previa interactiva de las fotos limpias */}
           <div className="space-y-2">
-            {coverUrl ? (
+            {allPhotos.length > 1 && (
+              <div className="flex flex-wrap gap-1.5">
+                {allPhotos.map((_, pIdx) => {
+                  const countOnPhoto = items.filter((it) => (it.photo_index ?? 0) === pIdx).length;
+                  const soldOnPhoto = items.filter(
+                    (it) => (it.photo_index ?? 0) === pIdx && it.is_sold && it.mark_x != null && it.mark_y != null
+                  ).length;
+                  return (
+                    <button
+                      key={`photo-tab-${pIdx}`}
+                      type="button"
+                      onClick={() => setActivePhotoIdx(pIdx)}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-bold transition-colors border ${
+                        safePhotoIdx === pIdx
+                          ? "border-morado bg-morado text-white"
+                          : "border-humo bg-superficie text-tinta hover:border-morado/60"
+                      }`}
+                    >
+                      {pIdx === 0 ? "Foto 1 (Portada)" : `Foto ${pIdx + 1}`}
+                      {countOnPhoto > 0 ? ` · ${countOnPhoto}` : ""}
+                      {soldOnPhoto > 0 ? ` (${soldOnPhoto}✕)` : ""}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {currentPhotoUrl ? (
               <>
                 <div
                   ref={imgRef}
@@ -789,8 +873,8 @@ export default function EditorTomosLote({
                   }`}
                 >
                   <img
-                    src={coverUrl}
-                    alt="Portada limpia para ubicar X"
+                    src={currentPhotoUrl}
+                    alt={`Foto ${safePhotoIdx + 1} limpia para ubicar X`}
                     className="block w-full h-auto"
                     draggable={false}
                   />
@@ -800,6 +884,7 @@ export default function EditorTomosLote({
                     preserveAspectRatio="none"
                   >
                     {items.map((it, idx) => {
+                      if ((it.photo_index ?? 0) !== safePhotoIdx) return null;
                       if (!it.is_sold || it.mark_x == null || it.mark_y == null) return null;
                       const cx = it.mark_x * 100;
                       const cy = it.mark_y * 100;
@@ -815,6 +900,7 @@ export default function EditorTomosLote({
                     })}
                   </svg>
                   {items.map((it, idx) => {
+                    if ((it.photo_index ?? 0) !== safePhotoIdx) return null;
                     if (!it.is_sold || it.mark_x == null || it.mark_y == null) return null;
                     return (
                       <span
@@ -830,11 +916,11 @@ export default function EditorTomosLote({
 
                 {ubicandoIdx !== null && items[ubicandoIdx] ? (
                   <p className="rounded-lg bg-alerta-tenue px-2.5 py-1.5 text-xs font-semibold text-alerta">
-                    Haz clic sobre «{items[ubicandoIdx].volume_label}» en la foto para ubicar la X.
+                    Haz clic sobre «{items[ubicandoIdx].volume_label}» en Foto {safePhotoIdx + 1} para ubicar la X.
                   </p>
                 ) : (
                   <p className="text-[11px] text-tinta-suave">
-                    Se muestra la portada limpia original. Marca un tomo como <b>Vendido</b> y haz clic sobre él para tacharlo con una <b>X</b>.
+                    Se muestra la foto limpia original ({allPhotos.length > 1 ? `Foto ${safePhotoIdx + 1}/${allPhotos.length}` : "Portada"}). Marca un tomo como <b>Vendido</b> y haz clic sobre él para tacharlo con una <b>X</b>.
                   </p>
                 )}
 
@@ -1029,6 +1115,24 @@ export default function EditorTomosLote({
                       value={it.details ?? ""}
                       onChange={(e) => actualizar(idx, { details: e.target.value || null })}
                     />
+                    {allPhotos.length > 1 && (
+                      <select
+                        className="campo !py-1 !px-2 !text-[11px] w-auto"
+                        title="Foto donde aparece este tomo"
+                        value={Math.min(it.photo_index ?? 0, allPhotos.length - 1)}
+                        onChange={(e) => {
+                          const nextP = Number(e.target.value) || 0;
+                          actualizar(idx, { photo_index: nextP, mark_x: null, mark_y: null });
+                          setActivePhotoIdx(nextP);
+                        }}
+                      >
+                        {allPhotos.map((_, pIdx) => (
+                          <option key={`sel-p-${pIdx}`} value={pIdx}>
+                            {pIdx === 0 ? "Foto 1" : `Foto ${pIdx + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                     <button
                       type="button"
                       onClick={() => alternarVendido(idx)}
@@ -1040,16 +1144,23 @@ export default function EditorTomosLote({
                     >
                       {it.is_sold ? "✕ Vendido" : "Disponible"}
                     </button>
-                    {it.is_sold && coverUrl && (
+                    {it.is_sold && allPhotos.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => setUbicandoIdx(ubicandoIdx === idx ? null : idx)}
+                        onClick={() => {
+                          if (ubicandoIdx === idx) {
+                            setUbicandoIdx(null);
+                          } else {
+                            setActivePhotoIdx(Math.min(it.photo_index ?? 0, Math.max(0, allPhotos.length - 1)));
+                            setUbicandoIdx(idx);
+                          }
+                        }}
                         className="btn btn-secundario !py-1 !px-2.5 text-xs"
                       >
                         {ubicandoIdx === idx
                           ? "Cancelar clic"
                           : it.mark_x != null
-                            ? "📍 Mover X"
+                            ? `📍 Mover X (F${(it.photo_index ?? 0) + 1})`
                             : "📍 Ubicar X"}
                       </button>
                     )}
