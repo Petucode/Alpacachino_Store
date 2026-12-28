@@ -16,6 +16,9 @@ export interface ProductoFicha {
   available_stock?: number | null;
   rating_avg?: number | null;
   reviews_count?: number;
+  ref_total_price?: number | null;
+  savings_amount?: number | null;
+  savings_percent?: number | null;
 }
 
 export function stockDisponible(p: ProductoFicha): number {
@@ -31,6 +34,12 @@ export function stockDisponible(p: ProductoFicha): number {
 export default function FichaProducto({ producto }: { producto: ProductoFicha }) {
   const stock = stockDisponible(producto);
   const agotado = stock <= 0;
+  const priceNum = Number(producto.price) || 0;
+  const hasSavings =
+    !agotado &&
+    typeof producto.ref_total_price === "number" &&
+    producto.ref_total_price > priceNum &&
+    (producto.savings_percent ?? 0) >= 5;
 
   return (
     <Link to={`/producto/${producto.sku}`} className="group block">
@@ -59,6 +68,12 @@ export default function FichaProducto({ producto }: { producto: ProductoFicha })
           </div>
         )}
 
+        {hasSavings && (
+          <span className="absolute right-2 top-2 rounded-full bg-exito px-2 py-0.5 text-[11px] font-extrabold text-white shadow">
+            -{producto.savings_percent}% vs ref.
+          </span>
+        )}
+
         <div className="obi">
           <span>{clp(producto.price)}</span>
           {!agotado && stock <= 3 && (
@@ -78,6 +93,15 @@ export default function FichaProducto({ producto }: { producto: ProductoFicha })
         </h3>
         {producto.author && (
           <p className="mt-0.5 line-clamp-1 text-sm text-tinta-suave">{producto.author}</p>
+        )}
+        {hasSavings && producto.ref_total_price && (
+          <p className="mt-1 text-[11px] text-tinta-suave">
+            Ref. Buscalibre{" "}
+            <span className="line-through">{clp(producto.ref_total_price)}</span>{" "}
+            {producto.savings_amount ? (
+              <span className="font-semibold text-exito">· Ahorras {clp(producto.savings_amount)}</span>
+            ) : null}
+          </p>
         )}
         {producto.rating_avg != null && (
           <p className="mt-1 text-sm">

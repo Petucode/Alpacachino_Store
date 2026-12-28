@@ -144,20 +144,37 @@ def ensure_lot_items_table(db: Session) -> None:
     db.execute(text(_LOT_ITEMS_DDL))
     db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS publisher text"))
     db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS language text NOT NULL DEFAULT 'Español'"))
+    db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS ref_price numeric(12,0)"))
+    db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS ref_url text"))
+    db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS ref_source text NOT NULL DEFAULT 'buscalibre'"))
+    db.execute(text("ALTER TABLE product_lot_items ADD COLUMN IF NOT EXISTS ref_updated_at timestamptz"))
     db.execute(text("ALTER TABLE product_lot_items ENABLE ROW LEVEL SECURITY"))
     db.execute(text("ALTER TABLE product_cover_originals ENABLE ROW LEVEL SECURITY"))
     db.commit()
     _lot_ddl_done = True
 
 
-def _lot_items_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[dict]]:
+def _active_affiliate_id(db: Session) -> str:
+    try:
+        from app.api.routes.reference_pricing import DEFAULT_AFFILIATE_ID, get_ref_pricing_config
+
+        return get_ref_pricing_config(db).get("affiliate_id") or DEFAULT_AFFILIATE_ID
+    except Exception:
+        return "eca8fc2a1ffd96a20372"
+
+
+def _lot_items_map_for(db: Session, product_ids: list[uuid.UUID], affiliate_id: str | None = None) -> dict[uuid.UUID, list[dict]]:
     if not product_ids:
         return {}
     ensure_lot_items_table(db)
+    from app.api.routes.reference_pricing import ensure_buscalibre_affiliate_url
+
+    aff = affiliate_id or _active_affiliate_id(db)
     rows = db.execute(
         text(
             "SELECT id, product_id, volume_label, unit_price, condition, details, "
-            "       is_sold, mark_x, mark_y, mark_size, position, publisher, COALESCE(language, 'Español') "
+            "       is_sold, mark_x, mark_y, mark_size, position, publisher, COALESCE(language, 'Español'), "
+            "       ref_price, ref_url, COALESCE(ref_source, 'buscalibre') "
             "FROM product_lot_items "
             "WHERE product_id = ANY(:pids) ORDER BY position ASC, id ASC"
         ),
@@ -180,6 +197,9 @@ def _lot_items_map_for(db: Session, product_ids: list[uuid.UUID]) -> dict[uuid.U
                 "position": int(r[10] or 0),
                 "publisher": r[11],
                 "language": r[12] or "Español",
+                "ref_price": int(r[13]) if r[13] is not None else None,
+                "ref_url": ensure_buscalibre_affiliate_url(r[14], aff) if r[14] else None,
+                "ref_source": r[15] or "buscalibre",
             }
         )
     return out
@@ -238,6 +258,9 @@ def _combine_lot_publishers(items: list[dict]) -> str | None:
 
 def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn]) -> list[dict]:
     ensure_lot_items_table(db)
+    from app.api.routes.reference_pricing import ensure_buscalibre_affiliate_url
+
+    aff = _active_affiliate_id(db)
     db.execute(text("DELETE FROM product_lot_items WHERE product_id = :pid"), {"pid": product_id})
     saved: list[dict] = []
     for pos, it in enumerate(items):
@@ -251,11 +274,15 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
         mark_x = float(it.mark_x) if it.mark_x is not None else None
         mark_y = float(it.mark_y) if it.mark_y is not None else None
         mark_size = float(it.mark_size or 0.14)
+        ref_price_val = int(it.ref_price) if it.ref_price is not None and int(it.ref_price) > 0 else None
+        ref_url_val = ensure_buscalibre_affiliate_url(it.ref_url, aff) if it.ref_url else None
+        ref_src_val = (it.ref_source or "manual").strip()[:40] if ref_price_val or ref_url_val else "buscalibre"
         row = db.execute(
             text(
                 "INSERT INTO product_lot_items "
-                "(product_id, volume_label, publisher, language, unit_price, condition, details, is_sold, mark_x, mark_y, mark_size, position, updated_at) "
-                "VALUES (:pid, :label, :pub, :lang, :price, :cond, :details, :sold, :mx, :my, :ms, :pos, now()) "
+                "(product_id, volume_label, publisher, language, unit_price, condition, details, is_sold, "
+                " mark_x, mark_y, mark_size, position, ref_price, ref_url, ref_source, updated_at) "
+                "VALUES (:pid, :label, :pub, :lang, :price, :cond, :details, :sold, :mx, :my, :ms, :pos, :rp, :ru, :rs, now()) "
                 "RETURNING id"
             ),
             {
@@ -271,6 +298,9 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
                 "my": mark_y,
                 "ms": mark_size,
                 "pos": pos,
+                "rp": ref_price_val,
+                "ru": ref_url_val,
+                "rs": ref_src_val,
             },
         ).first()
         saved.append(
@@ -287,6 +317,9 @@ def _replace_lot_items(db: Session, product_id: uuid.UUID, items: list[LotItemIn
                 "mark_y": mark_y,
                 "mark_size": mark_size,
                 "position": pos,
+                "ref_price": ref_price_val,
+                "ref_url": ref_url_val,
+                "ref_source": ref_src_val,
             }
         )
     return saved
@@ -371,8 +404,13 @@ def _product_out(
     channels: dict[str, dict] | None = None,
     lot_items: list[dict] | None = None,
     original_cover_url: str | None = None,
+    affiliate_id: str | None = None,
 ) -> ProductOut:
+    from app.api.routes.reference_pricing import compute_ref_metrics
+
     inv = p.inventory
+    li = lot_items or []
+    ref_m = compute_ref_metrics(int(p.price or 0), p.title, p.publisher, li, affiliate_id=affiliate_id)
     return ProductOut(
         id=p.id,
         sku=p.sku,
@@ -391,8 +429,13 @@ def _product_out(
         rating_avg=rating_avg,
         reviews_count=reviews_count,
         extra_images=extra_images or [],
-        lot_items=lot_items or [],
+        lot_items=li,
         channels=channels or {},
+        ref_total_price=ref_m["ref_total_price"],
+        savings_amount=ref_m["savings_amount"],
+        savings_percent=ref_m["savings_percent"],
+        ref_url=ref_m["ref_url"],
+        ref_volumes_count=ref_m["ref_volumes_count"],
         is_active=p.is_active,
         created_at=p.created_at,
     )
@@ -467,9 +510,12 @@ def list_products(
     total = stmt.count()
     items = stmt.order_by(order_by).offset((page - 1) * size).limit(size).all()
     ratings = _ratings_for(db, [p.id for p in items])
+    aff_id = _active_affiliate_id(db)
+    lot_map = _lot_items_map_for(db, [p.id for p in items], affiliate_id=aff_id)
 
     out_items = [
-        _product_out(p, *ratings.get(p.id, (None, 0))) for p in items
+        _product_out(p, *ratings.get(p.id, (None, 0)), lot_items=lot_map.get(p.id, []), affiliate_id=aff_id)
+        for p in items
     ]
 
     return ProductPage(items=out_items, total=total, page=page, size=size)
@@ -766,9 +812,10 @@ def get_product(sku_or_id: str, db: Session = Depends(get_db)):
 
     rating = _ratings_for(db, [product.id]).get(product.id, (None, 0))
     extra = _gallery_map_for(db, [product.id]).get(product.id, [])
-    lot_items = _lot_items_map_for(db, [product.id]).get(product.id, [])
+    aff_id = _active_affiliate_id(db)
+    lot_items = _lot_items_map_for(db, [product.id], affiliate_id=aff_id).get(product.id, [])
     orig_url = _originals_map_for(db, [product.id]).get(product.id)
-    return _product_out(product, *rating, extra_images=extra, lot_items=lot_items, original_cover_url=orig_url)
+    return _product_out(product, *rating, extra_images=extra, lot_items=lot_items, original_cover_url=orig_url, affiliate_id=aff_id)
 
 
 # ─── Admin routes ───
@@ -805,6 +852,16 @@ def create_product(
                 product.cover_url = marked
     db.commit()
     db.refresh(product)
+
+    if not saved_lot:
+        try:
+            from app.api.routes.reference_pricing import auto_populate_product_lot_references
+
+            auto_populate_product_lot_references(db, product)
+            db.commit()
+            saved_lot = _lot_items_map_for(db, [product.id]).get(product.id, [])
+        except Exception:  # noqa: BLE001
+            db.rollback()
 
     if payload.publish_facebook and product.cover_url:
         try:

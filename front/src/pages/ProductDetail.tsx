@@ -30,7 +30,15 @@ interface Product {
     condition: string;
     details?: string | null;
     is_sold: boolean;
+    ref_price?: number | null;
+    ref_url?: string | null;
+    ref_source?: string | null;
   }[];
+  ref_total_price?: number | null;
+  savings_amount?: number | null;
+  savings_percent?: number | null;
+  ref_url?: string | null;
+  ref_volumes_count?: number;
   category: { name: string } | null;
   inventory_quantity: number;
   inventory_reserved: number;
@@ -188,6 +196,38 @@ export default function ProductDetail() {
             {clp(producto.price)}
           </p>
 
+          {typeof producto.ref_total_price === "number" &&
+            producto.ref_total_price > Number(producto.price) && (
+              <div className="mt-3 rounded-xl border border-exito/30 bg-exito-tenue/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5 text-sm">
+                  <p className="text-tinta-suave">
+                    Precio ref. Buscalibre{" "}
+                    {(producto.ref_volumes_count ?? 0) > 1
+                      ? `(${producto.ref_volumes_count} tomos)`
+                      : ""}
+                    :{" "}
+                    <span className="line-through font-semibold text-tinta">
+                      {clp(producto.ref_total_price)}
+                    </span>
+                  </p>
+                  <p className="font-bold text-exito">
+                    🎉 Ahorras {clp(producto.savings_amount ?? producto.ref_total_price - Number(producto.price))}
+                    {producto.savings_percent ? ` (${producto.savings_percent}% menos)` : ""}
+                  </p>
+                </div>
+                {producto.ref_url && (
+                  <a
+                    href={producto.ref_url}
+                    target="_blank"
+                    rel="noopener noreferrer sponsored"
+                    className="btn btn-secundario !py-1.5 !px-3 text-xs font-semibold shrink-0"
+                  >
+                    Comparar en Buscalibre ↗
+                  </a>
+                )}
+              </div>
+            )}
+
           <p className="mt-2 text-sm">
             {agotado ? (
               <span className="font-semibold text-alerta">Sin stock por ahora</span>
@@ -282,11 +322,31 @@ export default function ProductDetail() {
                         {t.details?.trim() ? `${t.condition}: ${t.details.trim()}` : t.condition}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       {Number(t.unit_price) > 0 && (
                         <span className={`font-semibold ${t.is_sold ? "line-through text-tinta-suave" : "text-morado-texto"}`}>
                           {clp(Number(t.unit_price))}
                         </span>
+                      )}
+                      {typeof t.ref_price === "number" && t.ref_price > 0 && (
+                        <span className="text-[11px] text-tinta-suave whitespace-nowrap">
+                          Ref. <span className="line-through">{clp(t.ref_price)}</span>
+                          {!t.is_sold && Number(t.unit_price) > 0 && t.ref_price > Number(t.unit_price) && (
+                            <span className="ml-1 rounded bg-exito-tenue px-1.5 py-0.5 font-bold text-exito">
+                              -{Math.round(((t.ref_price - Number(t.unit_price)) / t.ref_price) * 100)}%
+                            </span>
+                          )}
+                        </span>
+                      )}
+                      {t.ref_url && (
+                        <a
+                          href={t.ref_url}
+                          target="_blank"
+                          rel="noopener noreferrer sponsored"
+                          className="rounded-full border border-humo bg-superficie px-2.5 py-0.5 text-[11px] font-semibold text-tinta-suave hover:border-morado hover:text-morado-texto whitespace-nowrap"
+                        >
+                          {t.is_sold ? "Buscar en Buscalibre ↗" : "Buscalibre ↗"}
+                        </a>
                       )}
                       <span
                         className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${

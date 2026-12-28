@@ -1406,6 +1406,16 @@ async def catalog_sync_auto_ingest_covers(
     except Exception:  # noqa: BLE001
         pass
 
+    try:
+        from app.api.routes.reference_pricing import auto_populate_product_lot_references, get_ref_pricing_config
+
+        ref_cfg = get_ref_pricing_config(db)
+        for p, _, _, _ in ingested_products:
+            auto_populate_product_lot_references(db, p, cfg=ref_cfg)
+        db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()
+
     # Enviar lote automáticamente al PC de casa para OCR local (si aplica), Excel local y Carga Masiva FB Marketplace
     pc_online = _enqueue_bridge_command(
         db,

@@ -39,6 +39,9 @@ class LotItemIn(BaseModel):
     mark_x: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     mark_y: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     mark_size: float = Field(default=0.14, ge=0.04, le=0.45)
+    ref_price: Optional[Decimal] = Field(default=None, ge=0)
+    ref_url: Optional[str] = Field(default=None, max_length=600)
+    ref_source: Optional[str] = Field(default="buscalibre", max_length=40)
 
 
 class LotItemOut(LotItemIn):
@@ -100,6 +103,11 @@ class ProductOut(BaseModel):
     extra_images: list[str] = Field(default_factory=list)
     lot_items: list[LotItemOut] = Field(default_factory=list)
     channels: dict[str, dict] = Field(default_factory=dict)
+    ref_total_price: Optional[int] = None
+    savings_amount: Optional[int] = None
+    savings_percent: Optional[int] = None
+    ref_url: Optional[str] = None
+    ref_volumes_count: int = 0
     is_active: bool
     created_at: datetime
 

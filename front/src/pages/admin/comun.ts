@@ -60,6 +60,9 @@ export interface TomoLote {
   mark_y: number | null;
   mark_size: number;
   position?: number;
+  ref_price?: number | null;
+  ref_url?: string | null;
+  ref_source?: string | null;
 }
 
 export interface ProductoAdmin {
@@ -76,6 +79,11 @@ export interface ProductoAdmin {
   extra_images?: string[];
   lot_items?: TomoLote[];
   channels?: Record<string, CanalEstadoProducto>;
+  ref_total_price?: number | null;
+  savings_amount?: number | null;
+  savings_percent?: number | null;
+  ref_url?: string | null;
+  ref_volumes_count?: number;
   category_id: string | null;
   category: Categoria | null;
   inventory_quantity: number;

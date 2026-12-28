@@ -6,6 +6,7 @@ import { Aviso, Cargando, ErrorCarga } from "../../components/ui";
 import { mensajeError } from "./comun";
 import GoogleDrivePanel, { GoogleDriveIntegrationCard } from "./GoogleDrivePanel";
 import { EmailIntegrationCard } from "./CorreoTab";
+import { BuscalibreIntegrationCard } from "./BuscalibrePanel";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -440,6 +441,9 @@ export default function IntegracionesTab({
         />
         <EmailIntegrationCard
           onOpenEmailTab={onGoToEmail}
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <BuscalibreIntegrationCard
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         {PLATFORMS.map((platform) => {

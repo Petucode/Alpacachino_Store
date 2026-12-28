@@ -63,6 +63,18 @@ const EDITORIALES_INGLES = new Set([
 ]);
 
 const OTRA_EDITORIAL_KEY = "__OTRA__";
+const BUSCALIBRE_AFILIADO = "eca8fc2a1ffd96a20372";
+
+function urlBusquedaBuscalibre(titulo: string, volumeLabel: string, publisher: string | null | undefined): string {
+  const base = (titulo || "").split("—")[0].split(" - ")[0].replace(/\b(?:tomos?|vols?\.?|vol[uú]menes?)\s*\d+.*$/i, "").trim();
+  const numMatch = (volumeLabel || "").match(/(\d{1,3})/);
+  const pubClean = (publisher || "").split(" y ")[0].split(",")[0].replace(/\b(?:arg|esp|mex|comics)\b/gi, "").trim();
+  const q = [base, numMatch ? numMatch[1] : "", pubClean && pubClean.toLowerCase() !== "editorial" ? pubClean : ""]
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+  return `https://www.buscalibre.cl/libros/search?q=${encodeURIComponent(q)}&afiliado=${BUSCALIBRE_AFILIADO}`;
+}
 
 function sugerirPrecioUnitario(total: number, cantidad: number): number {
   if (!Number.isFinite(total) || total <= 0 || cantidad <= 0) return 0;
@@ -282,6 +294,11 @@ export default function EditorTomosLote({
   const disponibles = items.filter((i) => !i.is_sold);
   const vendidos = items.filter((i) => i.is_sold);
   const sumaDisponibles = disponibles.reduce((acc, i) => acc + (Number(i.unit_price) || 0), 0);
+  const refTotalDisponibles = disponibles.reduce((acc, i) => acc + (Number(i.ref_price) || 0), 0);
+  const ahorroPct =
+    refTotalDisponibles > 0 && precioLote > 0 && refTotalDisponibles > precioLote
+      ? Math.round(((refTotalDisponibles - precioLote) / refTotalDisponibles) * 100)
+      : 0;
   const pubsUnicas = editorialesUnicas(items);
   const editorialCombinada = combinarEditoriales(items);
 
@@ -454,6 +471,12 @@ export default function EditorTomosLote({
             <span className="text-tinta-suave">
               Suma disponibles: <b className="text-tinta">{clp(sumaDisponibles)}</b>
             </span>
+            {refTotalDisponibles > 0 && (
+              <span className="rounded-full bg-exito-tenue px-2.5 py-1 font-semibold text-exito">
+                Ref. Buscalibre: {clp(refTotalDisponibles)}
+                {ahorroPct > 0 ? ` · Ahorro ${ahorroPct}%` : ""}
+              </span>
+            )}
             {sumaDisponibles > 0 && sumaDisponibles !== precioLote && (
               <button
                 type="button"
@@ -676,6 +699,56 @@ export default function EditorTomosLote({
                         ))}
                       </select>
                     </div>
+                  </div>
+
+                  <div className="grid gap-2 sm:grid-cols-[8.5rem_1fr_auto] items-end rounded-lg bg-nube/50 p-2">
+                    <div>
+                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                        Ref. Buscalibre (CLP)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={100}
+                        className="campo !py-1 !text-xs"
+                        placeholder="Ej: 11990"
+                        value={it.ref_price ?? ""}
+                        onChange={(e) =>
+                          actualizar(idx, {
+                            ref_price: e.target.value === "" ? null : Math.max(0, Number(e.target.value) || 0),
+                            ref_source: "buscalibre_exact",
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                        Link Buscalibre (afiliado automático)
+                      </label>
+                      <input
+                        type="url"
+                        className="campo !py-1 !text-xs font-mono"
+                        placeholder="https://www.buscalibre.cl/libro-.../p/..."
+                        value={it.ref_url ?? ""}
+                        onChange={(e) =>
+                          actualizar(idx, {
+                            ref_url: e.target.value || null,
+                            ref_source: "buscalibre_exact",
+                          })
+                        }
+                      />
+                    </div>
+                    <a
+                      href={
+                        it.ref_url?.trim() ||
+                        urlBusquedaBuscalibre(tituloProducto, it.volume_label, it.publisher || editorialProducto)
+                      }
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-secundario !py-1.5 !px-2.5 text-[11px] font-semibold whitespace-nowrap"
+                    >
+                      🔎 Buscar ↗
+                    </a>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
