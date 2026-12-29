@@ -1575,6 +1575,7 @@ class BuscalibreLookupBody(BaseModel):
 
 class GenerateDescriptionBody(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
+    sku: Optional[str] = Field(default=None, max_length=60)
     author: Optional[str] = Field(default=None, max_length=120)
     publisher: Optional[str] = Field(default=None, max_length=120)
     price: float = Field(default=0, ge=0)
@@ -2195,87 +2196,383 @@ def gemini_buscalibre_lookup(
     }
 
 
+ALPACACHINO_SEP = "‐---------------------------------"
+ALPACACHINO_IG_URL = "https://www.instagram.com/alpacachino_store?igsh=MXBiY2hodjl3bWRubA=="
+ALPACACHINO_MARKETPLACE_URL = "https://www.facebook.com/marketplace/profile/1146411844/?ref=permalink&mibextid=dXMIcH"
+ALPACACHINO_FB_PAGE_URL = "https://www.facebook.com/profile.php?id=61595944425685"
+ALPACACHINO_WHATSAPP_URL = "https://chat.whatsapp.com/FNyxEV3qlxrJ4jiUUHlmbn"
+ALPACACHINO_PERMUTA_URL = "https://docs.google.com/document/d/17ZQZh1RYpFP8quO-3CG_R3krA5nUmtX2btYYxa21vpw/edit?usp=drivesdk"
+ALPACACHINO_DESC_MAX_CHARS = 2120
+
+
+def _fmt_clp(value: int) -> str:
+    return f"${int(value):,}".replace(",", ".")
+
+
+def _strip_trailing_hashtags_and_seps(text_block: str) -> str:
+    lines = text_block.rstrip().splitlines()
+    while lines:
+        s = lines[-1].strip()
+        if not s:
+            lines.pop()
+            continue
+        if re.fullmatch(r"[\-‐–—=]{5,}", s):
+            lines.pop()
+            continue
+        tokens = s.split()
+        if tokens and all(t.startswith("#") and len(t) > 1 for t in tokens):
+            lines.pop()
+            continue
+        break
+    return "\n".join(lines).rstrip()
+
+
+def _build_alpacachino_footer(sku: Optional[str], current_description: Optional[str]) -> str:
+    """Preserva el bloque oficial de links/políticas de Alpacachino Store (o lo reconstruye si falta)."""
+    from app.core.config import settings
+
+    site_url = (settings.PUBLIC_SITE_URL or "https://alpacachino-store.vercel.app").rstrip("/")
+    sku_clean = (sku or "").strip()
+    store_url = f"{site_url}/producto/{sku_clean}" if sku_clean else f"{site_url}/"
+
+    cur = (current_description or "").strip()
+    marker = "REGALOS Y MAS!"
+    if cur and marker in cur and ("chat.whatsapp.com" in cur or "instagram.com" in cur):
+        tail = _strip_trailing_hashtags_and_seps(cur[cur.index(marker) :])
+        if sku_clean and "/producto/" not in tail:
+            tail = re.sub(
+                re.escape(site_url) + r"/?(?=\s|$)",
+                store_url,
+                tail,
+                count=1,
+            )
+        if "61595944425685" not in tail and "página de facebook" not in tail.lower() and "pagina de facebook" not in tail.lower():
+            fb_page_block = f"Página de Facebook:\n{ALPACACHINO_FB_PAGE_URL}\n{ALPACACHINO_SEP}\n"
+            wa_match = re.search(r"(?im)^WhatsApp\s+community\b", tail)
+            if wa_match:
+                tail = tail[: wa_match.start()] + fb_page_block + tail[wa_match.start() :]
+            else:
+                mp_match = re.search(r"(?im)^Medios\s+de\s+Pago:", tail)
+                if mp_match:
+                    tail = tail[: mp_match.start()] + fb_page_block + tail[mp_match.start() :]
+                else:
+                    tail = f"{tail}\n{ALPACACHINO_SEP}\n{fb_page_block.rstrip()}"
+        return tail
+
+    return "\n".join([
+        "REGALOS Y MAS!",
+        "Pagina de instagram:",
+        "Alpacachino_store",
+        ALPACACHINO_IG_URL,
+        ALPACACHINO_SEP,
+        "Tienda Web Oficial:",
+        store_url,
+        ALPACACHINO_SEP,
+        "Marketplace ",
+        ALPACACHINO_MARKETPLACE_URL,
+        ALPACACHINO_SEP,
+        "Página de Facebook:",
+        ALPACACHINO_FB_PAGE_URL,
+        ALPACACHINO_SEP,
+        "WhatsApp community ",
+        ALPACACHINO_WHATSAPP_URL,
+        ALPACACHINO_SEP,
+        "Permuta:",
+        ALPACACHINO_PERMUTA_URL,
+        ALPACACHINO_SEP,
+        "Medios de Pago:",
+        "Efectivo",
+        "Deposito",
+        "Mercado pago",
+        "Crypto",
+        "Paypal",
+        "Permuta, Permuta + otro medio",
+    ])
+
+
+def _clean_gemini_intro(raw_intro: str) -> str:
+    """Elimina duplicados de [Santiago], precios, links o hashtags si Gemini los incluyó en intro."""
+    s = (raw_intro or "").strip()
+    if "REGALOS Y MAS!" in s:
+        s = s[: s.index("REGALOS Y MAS!")].strip()
+    clean_lines: list[str] = []
+    for ln in s.splitlines():
+        st = ln.strip()
+        if not st:
+            if clean_lines and clean_lines[-1] != "":
+                clean_lines.append("")
+            continue
+        if re.match(r"^\[santiago\]\s*$", st, flags=re.IGNORECASE):
+            continue
+        if re.match(r"^(valor\s+a|precio\s+total:|info:|entregas\s+y\s+env[ií]os:|detalle\s+por\s+tomo:)", st, flags=re.IGNORECASE):
+            continue
+        if re.fullmatch(r"[\-‐–—=]{5,}", st):
+            continue
+        tokens = st.split()
+        if tokens and all(t.startswith("#") and len(t) > 1 for t in tokens):
+            continue
+        if re.search(r"https?://", st):
+            continue
+        clean_lines.append(st)
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(clean_lines).strip())
+    return out.strip()
+
+
+def _normalize_hashtags(raw: object, title: str, publisher: Optional[str]) -> str:
+    tags: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tag: str) -> None:
+        t = re.sub(r"[^0-9A-Za-zÁÉÍÓÚáéíóúÑñ_]", "", tag.lstrip("#"))
+        if not t:
+            return
+        key = t.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        tags.append(f"#{t}")
+
+    _add("AlpacachinoStore")
+    if isinstance(raw, list):
+        for item in raw:
+            _add(str(item))
+    elif isinstance(raw, str):
+        found = re.findall(r"#[0-9A-Za-zÁÉÍÓÚáéíóúÑñ_]+", raw)
+        if found:
+            for item in found:
+                _add(item)
+        else:
+            for tok in re.split(r"[\s,]+", raw):
+                _add(tok)
+
+    # Completar con etiquetas seguras si Gemini devolvió menos de 5
+    title_slug = re.sub(r"[^0-9A-Za-zÁÉÍÓÚáéíóúÑñ]", "", title.split("—")[0].split("-")[0])[:24]
+    pub_slug = re.sub(r"[^0-9A-Za-zÁÉÍÓÚáéíóúÑñ]", "", (publisher or ""))[:24]
+    for fallback in (title_slug, pub_slug, "MangasChile", "ComicsChile", "ColeccionistasChile"):
+        if len(tags) >= 5:
+            break
+        if fallback:
+            _add(fallback)
+    return " ".join(tags[:5])
+
+
+def _assemble_alpacachino_description(
+    *,
+    title: str,
+    author: Optional[str],
+    publisher: Optional[str],
+    price_clp: int,
+    sell_separately: bool,
+    avail: list[dict],
+    series_info: dict,
+    ref_total_price: Optional[int],
+    savings_percent: Optional[int],
+    sku: Optional[str],
+    current_description: Optional[str],
+    intro: str,
+    hashtags: str,
+) -> str:
+    """Ensambla la plantilla oficial de Alpacachino Store conservando SIEMPRE links y políticas."""
+    include_ref = bool(series_info.get("include_ref_price_in_desc", True))
+    include_info = bool(series_info.get("include_series_info_in_desc", True))
+    synopsis_full = re.sub(r"\s+", " ", str(series_info.get("synopsis") or "")).strip()
+
+    intro_clean = _clean_gemini_intro(intro)
+    if not intro_clean:
+        intro_clean = (
+            "Tengo este lote a la venta"
+            if len(avail) >= 2
+            else "Tengo este ejemplar disponible en Alpacachino Store"
+        )
+
+    header_lines: list[str] = ["[Santiago]", intro_clean]
+    if price_clp > 0:
+        header_lines.append(f"Valor a {_fmt_clp(price_clp)}")
+    if len(avail) > 1 or not sell_separately:
+        header_lines.append(
+            "✅ Modalidad de venta: disponibles juntos o por separado."
+            if sell_separately
+            else "⚠️ Modalidad de venta: SOLO lote completo (no se venden tomos por separado)."
+        )
+    header_lines.extend([
+        "También acepto permutas, abajo dejo lista",
+        "Entrego en estación de metro a convenir",
+        "Hago envíos con previo deposito (Blue Express / Starken a todo Chile).",
+        "Todos los mangas van con bolsitas",
+        "Puedo hacer link de mercado pago! Asi puedes pagar en cuotas pedir envio etc (19% extra) :D",
+        "Info:",
+    ])
+
+    vol_lines: list[str] = []
+    if avail:
+        for it in avail[:30]:
+            lbl = str(it.get("volume_label") or "Tomo").strip()
+            pub = str(it.get("publisher") or "").strip()
+            lang = str(it.get("language") or "Español").strip()
+            up = int(round(float(it.get("unit_price") or 0)))
+            cond = str(it.get("condition") or "Buen estado").strip()
+            det = str(it.get("details") or "").strip()
+            meta_parts = [x for x in (pub, lang if lang and lang.lower() != "español" else "") if x]
+            meta = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+            p_txt = f" — {_fmt_clp(up)}" if (up > 0 and (sell_separately or len(avail) <= 1)) else ""
+            d_txt = f" ({cond}: {det})" if det else (f" ({cond})" if cond and cond != "Buen estado" else "")
+            vol_lines.append(f"• {lbl}{meta}{p_txt}{d_txt}")
+        if len(avail) > 30:
+            vol_lines.append(f"• … y {len(avail) - 30} tomo(s) más")
+    else:
+        summary_bits = [title.strip()]
+        if author and author.strip():
+            summary_bits.append(author.strip())
+        if publisher and publisher.strip():
+            summary_bits.append(publisher.strip())
+        summary_bits.append("Buen estado")
+        if price_clp > 0:
+            summary_bits.append(_fmt_clp(price_clp))
+        vol_lines = [", ".join(summary_bits)]
+
+    ref_line = ""
+    if include_ref and ref_total_price and int(ref_total_price) > price_clp > 0:
+        ref_val = int(ref_total_price)
+        diff = ref_val - price_clp
+        pct = int(savings_percent) if (savings_percent and savings_percent > 0) else int(round((diff / ref_val) * 100))
+        ref_line = f"💰 Referencia Buscalibre: {_fmt_clp(ref_val)} (ahorras {_fmt_clp(diff)} · -{pct}% vs tienda)"
+
+    footer = _build_alpacachino_footer(sku, current_description)
+    tags_line = _normalize_hashtags(hashtags, title, publisher)
+
+    def _render(cur_intro: str, cur_vol_lines: list[str], cur_synopsis: str) -> str:
+        cur_header = list(header_lines)
+        cur_header[1] = cur_intro
+        info_parts: list[str] = []
+        if avail:
+            info_parts.append("Detalle por tomo:\n" + "\n".join(cur_vol_lines))
+        else:
+            info_parts.append("\n".join(cur_vol_lines))
+        if ref_line:
+            info_parts.append(ref_line)
+        if cur_synopsis:
+            info_parts.append(f"📖 Sobre la serie: {cur_synopsis}")
+        parts = [
+            "\n".join(cur_header),
+            ALPACACHINO_SEP,
+            "\n\n".join(info_parts),
+            ALPACACHINO_SEP,
+            footer,
+        ]
+        if tags_line:
+            parts.append(f"\n{tags_line}")
+        return "\n".join(parts).strip()
+
+    cur_intro = intro_clean
+    cur_vols = list(vol_lines)
+    cur_syn = synopsis_full[:320] if (include_info and synopsis_full) else ""
+    out = _render(cur_intro, cur_vols, cur_syn)
+
+    # Recorta primero la sinopsis, luego la intro y finalmente la lista larga; NUNCA el footer/links.
+    if len(out) > ALPACACHINO_DESC_MAX_CHARS and cur_syn:
+        overflow = len(out) - ALPACACHINO_DESC_MAX_CHARS
+        keep = max(0, len(cur_syn) - overflow - 3)
+        cur_syn = (cur_syn[:keep].rsplit(" ", 1)[0].rstrip(".,;:") + "…") if keep >= 50 else ""
+        out = _render(cur_intro, cur_vols, cur_syn)
+
+    if len(out) > ALPACACHINO_DESC_MAX_CHARS and len(cur_intro) > 90:
+        overflow = len(out) - ALPACACHINO_DESC_MAX_CHARS
+        keep = max(70, len(cur_intro) - overflow - 3)
+        cur_intro = cur_intro[:keep].rsplit(" ", 1)[0].rstrip(".,;:") + "…"
+        out = _render(cur_intro, cur_vols, cur_syn)
+
+    while len(out) > ALPACACHINO_DESC_MAX_CHARS and len(cur_vols) > 3:
+        cur_vols = cur_vols[:-2] + [f"• … y {len(avail) - (len(cur_vols) - 2)} tomo(s) más"]
+        out = _render(cur_intro, cur_vols, cur_syn)
+
+    return out
+
+
 @router.post("/generate-description")
 def gemini_generate_description(
     body: GenerateDescriptionBody,
     db: Session = Depends(get_db),
     _=Depends(require_admin),
 ):
-    """Redacta una descripción comercial lista para Web + Facebook Marketplace + Instagram + Página FB."""
+    """Genera intro + hashtags con Gemini y ensambla SIEMPRE la plantilla oficial con links y políticas."""
     avail = [it for it in (body.lot_items or []) if not bool(it.get("is_sold"))]
     sold_count = sum(1 for it in (body.lot_items or []) if bool(it.get("is_sold")))
-    vol_lines = []
-    for it in avail[:30]:
-        lbl = str(it.get("volume_label") or "Tomo").strip()
-        pub = str(it.get("publisher") or "").strip()
-        up = int(round(float(it.get("unit_price") or 0)))
-        cond = str(it.get("condition") or "Buen estado").strip()
-        det = str(it.get("details") or "").strip()
-        meta = f" ({pub})" if pub else ""
-        p_txt = f" — ${up:,}".replace(",", ".") if (up > 0 and (body.sell_separately or len(avail) <= 1)) else ""
-        d_txt = f" [{cond}: {det}]" if det else (f" [{cond}]" if cond != "Buen estado" else "")
-        vol_lines.append(f"• {lbl}{meta}{p_txt}{d_txt}")
-
     si = body.series_info or {}
-    include_ref = si.get("include_ref_price_in_desc", True)
-    include_info = si.get("include_series_info_in_desc", True)
     price_clp = int(round(body.price))
 
     ctx_parts = [
         f"Producto: {body.title}",
         f"Autor: {body.author or 'No especificado'}",
         f"Editorial: {body.publisher or 'No especificada'}",
-        f"Precio total lote: ${price_clp:,} CLP".replace(",", ".") if price_clp > 0 else "",
-    ]
-    if len(avail) > 1 or not body.sell_separately:
-        ctx_parts.append(
-            "MODALIDAD DE VENTA: Disponibles juntos o por separado."
+        f"Cantidad de tomos disponibles: {len(avail)}" if avail else "",
+        f"Tomos ya vendidos (no mencionar como disponibles): {sold_count}" if sold_count else "",
+        (
+            "Modalidad: disponibles juntos o por separado."
             if body.sell_separately
-            else "MODALIDAD DE VENTA: SOLO LOTE COMPLETO (NO se venden tomos por separado)."
+            else "Modalidad: solo lote completo."
         )
-    if vol_lines:
-        ctx_parts.append("Tomos disponibles:\n" + "\n".join(vol_lines))
-    if sold_count:
-        ctx_parts.append(f"(Nota: {sold_count} tomo(s) ya vendidos — NO los incluyas como disponibles)")
-    if include_ref and body.ref_total_price and body.ref_total_price > price_clp:
-        ctx_parts.append(
-            f"Referencia Buscalibre: ${int(body.ref_total_price):,} CLP (ahorro {body.savings_percent or 0}%)".replace(",", ".")
-        )
-    if include_info and si.get("synopsis"):
-        ctx_parts.append(f"Sinopsis de referencia: {str(si['synopsis'])[:400]}")
+        if (len(avail) > 1 or not body.sell_separately)
+        else "",
+    ]
+    if si.get("synopsis"):
+        ctx_parts.append(f"Contexto de la obra: {str(si['synopsis'])[:300]}")
 
     prompt = (
-        "Redacta la descripción final de venta para Alpacachino Store (Chile) usando estos datos:\n\n"
+        "Escribe SOLO un gancho comercial breve y 5 hashtags para Alpacachino Store (Chile) sobre:\n\n"
         + "\n".join([p for p in ctx_parts if p])
-        + "\n\nReglas obligatorias:\n"
-        "- Empieza en la primera línea con `[Santiago]`.\n"
-        "- Tono cercano, confiable y profesional de coleccionista en Chile (sin exagerar ni sonar spam).\n"
-        "- Si hay tomos listados, incluye una sección clara `Detalle por tomo:` con solo los disponibles.\n"
-        + (
-            "- Indica claramente que se vende SOLO el lote completo y NO se separan tomos (no pongas precios individuales por tomo).\n"
-            if not body.sell_separately
-            else ""
-        )
-        + "- Si hay referencia Buscalibre en los datos, destaca el ahorro en una línea.\n"
-        "- Si hay sinopsis en los datos, incluye un bloque breve `Sobre la serie:`.\n"
-        "- Menciona entregas en estaciones de Metro de Santiago y envíos a todo Chile vía Blue Express y Starken.\n"
-        "- Termina con 5 hashtags relevantes en una línea.\n"
-        "- Máximo 1800 caracteres. Devuelve SOLO el texto final listo para pegar."
+        + "\n\nDevuelve ÚNICAMENTE un JSON válido con esta forma exacta:\n"
+        '{"intro": "1 párrafo breve y atractivo en español de Chile (máx 260 caracteres)", '
+        '"hashtags": "#AlpacachinoStore #Tag2 #Tag3 #Tag4 #Tag5"}\n\n'
+        "Reglas estrictas:\n"
+        "- En `intro`: tono cercano y profesional de coleccionista en Chile (sin exagerar ni sonar spam). Menciona la obra, edición/autor/editorial si aplica.\n"
+        "- En `intro` NO incluyas `[Santiago]`, precios, links, envíos, Metro, Mercado Pago, lista de tomos ni hashtags (el sistema agrega automáticamente toda la plantilla oficial con links y políticas).\n"
+        "- En `hashtags`: exactamente 5 hashtags en una sola línea, empezando con `#AlpacachinoStore`."
     )
     res = call_gemini_core(
         db,
         parts=[{"text": prompt}],
-        system_instruction="Eres el redactor comercial de Alpacachino Store (tienda chilena de mangas y cómics). Devuelve texto limpio sin markdown innecesario.",
+        system_instruction="Eres el redactor comercial de Alpacachino Store (tienda chilena de mangas y cómics). Responde únicamente JSON válido.",
         title=f"Descripción: {body.title[:45]}",
         prompt_preview=prompt[:200],
         model=body.model,
         temperature=0.55,
-        max_output_tokens=2048,
+        max_output_tokens=512,
+        response_mime_type="application/json",
         prefer_fast=True,
+    )
+
+    intro = ""
+    hashtags_raw: object = ""
+    try:
+        parsed = _extract_json_payload(res["text"])
+        if isinstance(parsed, dict):
+            intro = str(parsed.get("intro") or parsed.get("gancho") or parsed.get("description") or "").strip()
+            hashtags_raw = parsed.get("hashtags") or ""
+        else:
+            intro = str(res["text"] or "").strip()
+    except Exception:
+        intro = str(res["text"] or "").strip()
+
+    final_desc = _assemble_alpacachino_description(
+        title=body.title,
+        author=body.author,
+        publisher=body.publisher,
+        price_clp=price_clp,
+        sell_separately=body.sell_separately,
+        avail=avail,
+        series_info=si,
+        ref_total_price=body.ref_total_price,
+        savings_percent=body.savings_percent,
+        sku=body.sku,
+        current_description=body.current_description,
+        intro=intro,
+        hashtags=str(hashtags_raw) if not isinstance(hashtags_raw, list) else " ".join(str(x) for x in hashtags_raw),
     )
     return {
         "ok": True,
-        "description": res["text"].strip(),
+        "description": final_desc,
+        "intro": _clean_gemini_intro(intro),
+        "hashtags": _normalize_hashtags(hashtags_raw, body.title, body.publisher),
         "model": res["model"],
         "trace": res.get("trace", []),
         "usage": res["usage"],

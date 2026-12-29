@@ -1267,6 +1267,7 @@ function FormularioProducto({
               try {
                 const res = await api.post("/admin/integrations/gemini/generate-description", {
                   title: b.title.trim(),
+                  sku: b.sku.trim() || producto?.sku || null,
                   author: b.author.trim() || null,
                   publisher: b.publisher.trim() || null,
                   price: Number(b.price) || 0,
