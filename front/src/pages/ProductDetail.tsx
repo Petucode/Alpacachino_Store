@@ -22,6 +22,7 @@ interface Product {
   cover_url: string | null;
   extra_images?: string[];
   sell_separately?: boolean;
+  sale_mode?: "separable" | "lot_only" | "single_volume";
   lot_items?: {
     id?: number;
     volume_label: string;
@@ -320,6 +321,12 @@ export default function ProductDetail() {
             <Dato termino="SKU" valor={producto.sku} />
           </dl>
 
+          {producto.sale_mode === "single_volume" && (!producto.lot_items || producto.lot_items.length === 0) && (
+            <div className="mt-5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-4 py-2.5 text-sm font-bold text-indigo-800">
+              📘 Tomo único — Historia completa (venta individual).
+            </div>
+          )}
+
           {producto.lot_items && producto.lot_items.length > 0 && (
             <div className="panel-papel mt-6 p-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -328,7 +335,11 @@ export default function ProductDetail() {
                   {producto.lot_items.filter((t) => !t.is_sold).length} de {producto.lot_items.length} disponibles
                 </span>
               </div>
-              {producto.sell_separately === false ? (
+              {producto.sale_mode === "single_volume" ? (
+                <div className="rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-3.5 py-2 text-xs font-bold text-indigo-800">
+                  📘 Tomo único — Historia completa (venta individual).
+                </div>
+              ) : producto.sale_mode === "lot_only" || producto.sell_separately === false ? (
                 <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs font-bold text-amber-800">
                   📦 Solo se vende el lote completo — No se venden tomos por separado.
                 </div>

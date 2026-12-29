@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { api } from "../../api/client";
 import { clp } from "../../lib/format";
 import { useAuth } from "../../store/auth";
-import { mensajeError, type TomoLote } from "./comun";
+import { mensajeError, type SaleMode, type TomoLote } from "./comun";
 
 interface GeminiTraceEvent {
   ts?: string;
@@ -431,12 +431,14 @@ export function actualizarTituloConTomosDisponibles(tituloActual: string, items:
 export function construirTextoDescripcion(
   items: TomoLote[],
   precioLote: number,
-  sellSeparately = true
+  sellSeparately = true,
+  saleMode?: SaleMode
 ): string {
   const disponibles = items.filter((i) => !i.is_sold);
   if (disponibles.length === 0) return "";
+  const mode: SaleMode = saleMode ?? (sellSeparately ? "separable" : "lot_only");
   const pubs = editorialesUnicas(disponibles);
-  const showUnitPrice = sellSeparately || disponibles.length <= 1;
+  const showUnitPrice = mode !== "lot_only" || disponibles.length <= 1;
   const lineas: string[] = ["Detalle por tomo:"];
   for (const it of disponibles) {
     const nombre = it.volume_label.trim() || "Tomo";
@@ -458,9 +460,11 @@ export function construirTextoDescripcion(
   if (precioLote > 0 && disponibles.length > 1) {
     lineas.push(`Valor lote (${disponibles.length} disponibles): ${clp(precioLote)}`);
   }
-  if (disponibles.length > 1) {
+  if (mode === "single_volume") {
+    lineas.push("📘 Tomo único — Historia completa (venta individual).");
+  } else if (disponibles.length > 1) {
     lineas.push(
-      sellSeparately
+      mode !== "lot_only"
         ? "✅ Disponibles juntos o por separado."
         : "⚠️ Solo se vende el lote completo (no se venden tomos por separado)."
     );
@@ -491,10 +495,11 @@ export function actualizarDescripcionConTomos(
   tituloNuevo: string,
   items: TomoLote[],
   precioLote: number,
-  sellSeparately = true
+  sellSeparately = true,
+  saleMode?: SaleMode
 ): string {
   const vendidos = items.filter((i) => i.is_sold);
-  const nuevoBloque = construirTextoDescripcion(items, precioLote, sellSeparately);
+  const nuevoBloque = construirTextoDescripcion(items, precioLote, sellSeparately, saleMode);
 
   // Parte A: reemplazar/limpiar bloque "Detalle por tomo:" preservando secciones posteriores
   let out = descripcionActual || "";
@@ -576,6 +581,8 @@ export default function EditorTomosLote({
   onChange,
   sellSeparately = true,
   onChangeSellSeparately,
+  saleMode,
+  onChangeSaleMode,
   onAplicarPrecioLote,
   onAplicarEditorialLote,
   onAplicarTituloLote,
@@ -594,6 +601,8 @@ export default function EditorTomosLote({
   onChange: (next: TomoLote[]) => void;
   sellSeparately?: boolean;
   onChangeSellSeparately?: (val: boolean) => void;
+  saleMode?: SaleMode;
+  onChangeSaleMode?: (val: SaleMode) => void;
   onAplicarPrecioLote: (nuevoPrecio: number) => void;
   onAplicarEditorialLote: (nuevaEditorial: string) => void;
   onAplicarTituloLote?: (nuevoTitulo: string) => void;
@@ -632,7 +641,13 @@ export default function EditorTomosLote({
   const pubsUnicas = editorialesUnicas(items);
   const editorialCombinada = combinarEditoriales(items);
 
-  const sincronizarTituloYDescripcion = (nextItems: TomoLote[], nextSellSep = sellSeparately) => {
+  const effectiveSaleMode: SaleMode = saleMode ?? (sellSeparately ? "separable" : "lot_only");
+
+  const sincronizarTituloYDescripcion = (
+    nextItems: TomoLote[],
+    nextSellSep = effectiveSaleMode !== "lot_only",
+    nextSaleMode: SaleMode = effectiveSaleMode
+  ) => {
     const nuevoTitulo = actualizarTituloConTomosDisponibles(tituloProducto, nextItems);
     if (onAplicarTituloLote && nuevoTitulo !== tituloProducto) {
       onAplicarTituloLote(nuevoTitulo);
@@ -644,13 +659,22 @@ export default function EditorTomosLote({
         nuevoTitulo,
         nextItems,
         precioLote,
-        nextSellSep
+        nextSellSep,
+        nextSaleMode
       );
       if (nuevaDesc !== descripcionProducto) {
         onActualizarDescripcionCompleta(nuevaDesc);
       }
     } else if (descripcionProducto?.includes("Detalle por tomo:")) {
-      onCopiarADescripcion(construirTextoDescripcion(nextItems, precioLote, nextSellSep));
+      onCopiarADescripcion(construirTextoDescripcion(nextItems, precioLote, nextSellSep, nextSaleMode));
+    }
+  };
+
+  const aplicarModalidad = (nextMode: SaleMode) => {
+    onChangeSaleMode?.(nextMode);
+    onChangeSellSeparately?.(nextMode !== "lot_only");
+    if (autoSyncTexto && items.length > 0) {
+      sincronizarTituloYDescripcion(items, nextMode !== "lot_only", nextMode);
     }
   };
 
@@ -849,7 +873,15 @@ export default function EditorTomosLote({
           ? actualizarTituloConTomosDisponibles(tituloProducto, merged)
           : tituloProducto;
         onActualizarDescripcionCompleta(
-          actualizarDescripcionConTomos(descripcionProducto, tituloProducto, nuevoTitulo, merged, precioLote, sellSeparately)
+          actualizarDescripcionConTomos(
+            descripcionProducto,
+            tituloProducto,
+            nuevoTitulo,
+            merged,
+            precioLote,
+            effectiveSaleMode !== "lot_only",
+            effectiveSaleMode
+          )
         );
       }
 
@@ -1041,21 +1073,16 @@ export default function EditorTomosLote({
         Tomos individuales / Editorial (Manga y Cómics) / Idioma / Tachado con X
       </legend>
 
-      {/* Modalidad de venta: por separado vs solo lote completo */}
-      {onChangeSellSeparately && (
+      {/* Modalidad de venta: por separado, solo lote completo o tomo único */}
+      {(onChangeSaleMode || onChangeSellSeparately) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-humo bg-nube/50 px-3 py-2.5">
-          <span className="text-xs font-bold text-tinta">Modalidad de venta del lote:</span>
+          <span className="text-xs font-bold text-tinta">Modalidad de venta:</span>
           <div className="flex flex-wrap gap-1.5">
             <button
               type="button"
-              onClick={() => {
-                onChangeSellSeparately(true);
-                if (autoSyncTexto && items.length > 0) {
-                  sincronizarTituloYDescripcion(items, true);
-                }
-              }}
+              onClick={() => aplicarModalidad("separable")}
               className={`rounded-full px-3 py-1.5 text-xs font-bold transition-colors border ${
-                sellSeparately
+                effectiveSaleMode === "separable"
                   ? "border-emerald-600 bg-emerald-600 text-white"
                   : "border-humo bg-superficie text-tinta-suave hover:border-emerald-500/60"
               }`}
@@ -1064,19 +1091,25 @@ export default function EditorTomosLote({
             </button>
             <button
               type="button"
-              onClick={() => {
-                onChangeSellSeparately(false);
-                if (autoSyncTexto && items.length > 0) {
-                  sincronizarTituloYDescripcion(items, false);
-                }
-              }}
+              onClick={() => aplicarModalidad("lot_only")}
               className={`rounded-full px-3 py-1.5 text-xs font-bold transition-colors border ${
-                !sellSeparately
+                effectiveSaleMode === "lot_only"
                   ? "border-amber-600 bg-amber-600 text-white"
                   : "border-humo bg-superficie text-tinta-suave hover:border-amber-500/60"
               }`}
             >
               📦 Solo lote completo (no se separa)
+            </button>
+            <button
+              type="button"
+              onClick={() => aplicarModalidad("single_volume")}
+              className={`rounded-full px-3 py-1.5 text-xs font-bold transition-colors border ${
+                effectiveSaleMode === "single_volume"
+                  ? "border-indigo-600 bg-indigo-600 text-white"
+                  : "border-humo bg-superficie text-tinta-suave hover:border-indigo-500/60"
+              }`}
+            >
+              📘 Tomo único (historia completa)
             </button>
           </div>
         </div>
@@ -1137,7 +1170,11 @@ export default function EditorTomosLote({
               <button
                 type="button"
                 className="btn btn-secundario !py-1.5 !px-3 text-xs"
-                onClick={() => onCopiarADescripcion(construirTextoDescripcion(items, precioLote, sellSeparately))}
+                onClick={() =>
+                  onCopiarADescripcion(
+                    construirTextoDescripcion(items, precioLote, effectiveSaleMode !== "lot_only", effectiveSaleMode)
+                  )
+                }
               >
                 📋 Insertar lista de tomos en descripción
               </button>
@@ -1492,7 +1529,7 @@ export default function EditorTomosLote({
                     </div>
                     <div>
                       <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
-                        {sellSeparately ? "Precio (CLP)" : "Precio ref. (solo interno)"}
+                        {effectiveSaleMode !== "lot_only" ? "Precio (CLP)" : "Precio ref. (solo interno)"}
                       </label>
                       <input
                         type="number"

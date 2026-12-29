@@ -49,6 +49,7 @@ class Product(Base):
     )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     sell_separately: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
+    sale_mode: Mapped[str] = mapped_column(String(24), default="separable", server_default="separable", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

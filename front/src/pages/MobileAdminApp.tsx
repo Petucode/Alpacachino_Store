@@ -12,6 +12,7 @@ import {
   type Categoria,
   type Pagina,
   type ProductoAdmin,
+  type SaleMode,
   type TomoLote,
 } from "./admin/comun";
 import EditorTomosLote from "./admin/EditorTomosLote";
@@ -297,7 +298,10 @@ function MobileProductEditor({
   const [b, setB] = useState<BorradorMovil>(producto ? aBorrador(producto) : BORRADOR_VACIO);
   const [extraImages, setExtraImages] = useState<string[]>(producto?.extra_images ?? []);
   const [lotItems, setLotItems] = useState<TomoLote[]>(producto?.lot_items ?? []);
-  const [sellSeparately, setSellSeparately] = useState<boolean>(producto?.sell_separately ?? true);
+  const [saleMode, setSaleMode] = useState<SaleMode>(
+    producto?.sale_mode ?? (producto?.sell_separately === false ? "lot_only" : "separable")
+  );
+  const sellSeparately = saleMode !== "lot_only";
   const [syncFacebook, setSyncFacebook] = useState(true);
   const [syncInstagram, setSyncInstagram] = useState(true);
   const [syncYapo, setSyncYapo] = useState(true);
@@ -495,6 +499,7 @@ function MobileProductEditor({
       category_id: b.category_id || null,
       cover_url: b.cover_url.trim() || null,
       sell_separately: sellSeparately,
+      sale_mode: saleMode,
     };
 
     const seriesInfoPayload = {
@@ -853,7 +858,8 @@ function MobileProductEditor({
               items={lotItems}
               onChange={setLotItems}
               sellSeparately={sellSeparately}
-              onChangeSellSeparately={setSellSeparately}
+              saleMode={saleMode}
+              onChangeSaleMode={setSaleMode}
               onAplicarPrecioLote={(nuevoPrecio) =>
                 setB((prev) => ({ ...prev, price: String(Math.round(nuevoPrecio)) }))
               }

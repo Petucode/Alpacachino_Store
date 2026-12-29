@@ -110,7 +110,10 @@ export interface ProductoAdmin {
   available_stock: number;
   is_active: boolean;
   sell_separately?: boolean;
+  sale_mode?: SaleMode;
 }
+
+export type SaleMode = "separable" | "lot_only" | "single_volume";
 
 export interface Pagina<T> {
   items: T[];

@@ -1,7 +1,9 @@
 """Product and Category schemas."""
 
 from pydantic import BaseModel, Field, ConfigDict, computed_field
-from typing import Optional
+from typing import Literal, Optional
+
+SaleModeLiteral = Literal["separable", "lot_only", "single_volume"]
 from decimal import Decimal
 from datetime import datetime
 import uuid
@@ -90,6 +92,7 @@ class ProductCreate(BaseModel):
     publish_pulga: bool = False
     absorb_product_ids: list[str] = Field(default_factory=list)
     sell_separately: bool = True
+    sale_mode: Optional[SaleModeLiteral] = None
 
 
 class ProductUpdate(BaseModel):
@@ -103,6 +106,7 @@ class ProductUpdate(BaseModel):
     category_id: Optional[uuid.UUID] = None
     is_active: Optional[bool] = None
     sell_separately: Optional[bool] = None
+    sale_mode: Optional[SaleModeLiteral] = None
     extra_images: Optional[list[str]] = None
     lot_items: Optional[list[LotItemIn]] = None
     series_info: Optional[SeriesInfoIn] = None
@@ -144,6 +148,7 @@ class ProductOut(BaseModel):
     series_info: Optional[SeriesInfoOut] = None
     is_active: bool
     sell_separately: bool = True
+    sale_mode: SaleModeLiteral = "separable"
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)

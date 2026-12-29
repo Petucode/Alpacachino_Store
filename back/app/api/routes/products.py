@@ -558,6 +558,22 @@ def _retire_absorbed_products(
     return {"absorbed": absorbed_items, "channels": ch_res}
 
 
+def _normalize_sale_mode(
+    sale_mode: str | None,
+    sell_separately: bool | None,
+    current_mode: str = "separable",
+) -> tuple[str, bool]:
+    valid = ("separable", "lot_only", "single_volume")
+    if sale_mode in valid:
+        return sale_mode, (sale_mode != "lot_only")
+    if sell_separately is False:
+        return "lot_only", False
+    if sell_separately is True:
+        return (current_mode if current_mode == "single_volume" else "separable"), True
+    cur = current_mode if current_mode in valid else "separable"
+    return cur, (cur != "lot_only")
+
+
 def _product_out(
     p: Product,
     rating_avg: float | None = None,
@@ -605,7 +621,14 @@ def _product_out(
         ref_volumes_count=ref_m["ref_volumes_count"],
         series_info=series_info,
         is_active=p.is_active,
-        sell_separately=bool(getattr(p, "sell_separately", True)),
+        sell_separately=(
+            (getattr(p, "sale_mode", None) or ("lot_only" if not getattr(p, "sell_separately", True) else "separable")) != "lot_only"
+        ),
+        sale_mode=(
+            getattr(p, "sale_mode", None)
+            if getattr(p, "sale_mode", None) in ("separable", "lot_only", "single_volume")
+            else ("lot_only" if not getattr(p, "sell_separately", True) else "separable")
+        ),
         created_at=p.created_at,
     )
 
@@ -1017,7 +1040,11 @@ def create_product(
         raise HTTPException(status.HTTP_409_CONFLICT, "El SKU ya existe")
 
     absorb_ids = list(payload.absorb_product_ids or [])
-    product = Product(**payload.model_dump(exclude={"stock", "extra_images", "lot_items", "series_info", "publish_facebook", "publish_instagram", "publish_yapo", "publish_pulga", "absorb_product_ids"}))
+    create_data = payload.model_dump(exclude={"stock", "extra_images", "lot_items", "series_info", "publish_facebook", "publish_instagram", "publish_yapo", "publish_pulga", "absorb_product_ids"})
+    sm, sep = _normalize_sale_mode(create_data.get("sale_mode"), create_data.get("sell_separately"))
+    create_data["sale_mode"] = sm
+    create_data["sell_separately"] = sep
+    product = Product(**create_data)
     db.add(product)
     db.flush()
 
@@ -1149,6 +1176,15 @@ def update_product(
     old_cover = product.cover_url
     old_desc = product.description
 
+    if "sale_mode" in data or "sell_separately" in data:
+        sm, sep = _normalize_sale_mode(
+            data.get("sale_mode"),
+            data.get("sell_separately"),
+            current_mode=getattr(product, "sale_mode", "separable") or "separable",
+        )
+        data["sale_mode"] = sm
+        data["sell_separately"] = sep
+
     for key, value in data.items():
         setattr(product, key, value)
 
@@ -1203,7 +1239,7 @@ def update_product(
     db.refresh(product)
 
     cover_changed = (old_cover != product.cover_url or gallery_changed)
-    any_change = cover_changed or lot_items_changed or series_info_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url", "sell_separately"))
+    any_change = cover_changed or lot_items_changed or series_info_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url", "sell_separately", "sale_mode"))
     if sync_facebook and any_change:
         try:
             from app.api.routes.admin_channels import sync_product_edit_to_facebook

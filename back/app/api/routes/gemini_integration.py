@@ -1585,6 +1585,7 @@ class GenerateDescriptionBody(BaseModel):
     savings_percent: Optional[int] = Field(default=None, ge=0)
     current_description: Optional[str] = None
     sell_separately: bool = True
+    sale_mode: Optional[str] = Field(default=None, max_length=24)
     model: Optional[str] = Field(default=None, max_length=100)
 
 
@@ -2363,6 +2364,7 @@ def _assemble_alpacachino_description(
     publisher: Optional[str],
     price_clp: int,
     sell_separately: bool,
+    sale_mode: Optional[str] = None,
     avail: list[dict],
     series_info: dict,
     ref_total_price: Optional[int],
@@ -2376,22 +2378,34 @@ def _assemble_alpacachino_description(
     include_ref = bool(series_info.get("include_ref_price_in_desc", True))
     include_info = bool(series_info.get("include_series_info_in_desc", True))
     synopsis_full = re.sub(r"\s+", " ", str(series_info.get("synopsis") or "")).strip()
+    sm = (
+        sale_mode
+        if sale_mode in ("separable", "lot_only", "single_volume")
+        else ("lot_only" if not sell_separately else "separable")
+    )
+    eff_sell_sep = sm != "lot_only"
 
     intro_clean = _clean_gemini_intro(intro)
     if not intro_clean:
         intro_clean = (
-            "Tengo este lote a la venta"
-            if len(avail) >= 2
-            else "Tengo este ejemplar disponible en Alpacachino Store"
+            "Tengo este tomo único (historia completa) a la venta"
+            if sm == "single_volume"
+            else (
+                "Tengo este lote a la venta"
+                if len(avail) >= 2
+                else "Tengo este ejemplar disponible en Alpacachino Store"
+            )
         )
 
     header_lines: list[str] = ["[Santiago]", intro_clean]
     if price_clp > 0:
         header_lines.append(f"Valor a {_fmt_clp(price_clp)}")
-    if len(avail) > 1 or not sell_separately:
+    if sm == "single_volume":
+        header_lines.append("📘 Tomo único — Historia completa (venta individual).")
+    elif len(avail) > 1 or sm == "lot_only":
         header_lines.append(
             "✅ Modalidad de venta: disponibles juntos o por separado."
-            if sell_separately
+            if eff_sell_sep
             else "⚠️ Modalidad de venta: SOLO lote completo (no se venden tomos por separado)."
         )
     header_lines.extend([
@@ -2414,7 +2428,7 @@ def _assemble_alpacachino_description(
             det = str(it.get("details") or "").strip()
             meta_parts = [x for x in (pub, lang if lang and lang.lower() != "español" else "") if x]
             meta = f" ({' · '.join(meta_parts)})" if meta_parts else ""
-            p_txt = f" — {_fmt_clp(up)}" if (up > 0 and (sell_separately or len(avail) <= 1)) else ""
+            p_txt = f" — {_fmt_clp(up)}" if (up > 0 and (eff_sell_sep or len(avail) <= 1)) else ""
             d_txt = f" ({cond}: {det})" if det else (f" ({cond})" if cond and cond != "Buen estado" else "")
             vol_lines.append(f"• {lbl}{meta}{p_txt}{d_txt}")
         if len(avail) > 30:
@@ -2499,6 +2513,22 @@ def gemini_generate_description(
     sold_count = sum(1 for it in (body.lot_items or []) if bool(it.get("is_sold")))
     si = body.series_info or {}
     price_clp = int(round(body.price))
+    eff_sale_mode = (
+        body.sale_mode
+        if body.sale_mode in ("separable", "lot_only", "single_volume")
+        else ("lot_only" if not body.sell_separately else "separable")
+    )
+
+    if eff_sale_mode == "single_volume":
+        modality_ctx = "Modalidad: TOMO ÚNICO (historia completa en un solo volumen, venta individual). Destaca brevemente que es autoconclusivo / historia completa."
+    elif len(avail) > 1 or eff_sale_mode == "lot_only":
+        modality_ctx = (
+            "Modalidad: disponibles juntos o por separado."
+            if eff_sale_mode != "lot_only"
+            else "Modalidad: solo lote completo."
+        )
+    else:
+        modality_ctx = ""
 
     ctx_parts = [
         f"Producto: {body.title}",
@@ -2506,13 +2536,7 @@ def gemini_generate_description(
         f"Editorial: {body.publisher or 'No especificada'}",
         f"Cantidad de tomos disponibles: {len(avail)}" if avail else "",
         f"Tomos ya vendidos (no mencionar como disponibles): {sold_count}" if sold_count else "",
-        (
-            "Modalidad: disponibles juntos o por separado."
-            if body.sell_separately
-            else "Modalidad: solo lote completo."
-        )
-        if (len(avail) > 1 or not body.sell_separately)
-        else "",
+        modality_ctx,
     ]
     if si.get("synopsis"):
         ctx_parts.append(f"Contexto de la obra: {str(si['synopsis'])[:300]}")
@@ -2559,6 +2583,7 @@ def gemini_generate_description(
         publisher=body.publisher,
         price_clp=price_clp,
         sell_separately=body.sell_separately,
+        sale_mode=eff_sale_mode,
         avail=avail,
         series_info=si,
         ref_total_price=body.ref_total_price,
@@ -2592,14 +2617,14 @@ def gemini_suggest_reply(
         try:
             row = db.execute(
                 text(
-                    "SELECT p.id, p.title, p.price, p.publisher, p.is_active, COALESCE(i.quantity, 0), COALESCE(p.sell_separately, true) "
+                    "SELECT p.id, p.title, p.price, p.publisher, p.is_active, COALESCE(i.quantity, 0), COALESCE(p.sell_separately, true), COALESCE(p.sale_mode, 'separable') "
                     "FROM products p LEFT JOIN inventory i ON i.product_id = p.id "
                     "WHERE p.sku = :sku LIMIT 1"
                 ),
                 {"sku": body.product_sku.strip()},
             ).fetchone()
             if row:
-                pid, ptitle, pprice, ppub, pactive, pqty, psell_sep = row
+                pid, ptitle, pprice, ppub, pactive, pqty, psell_sep, psale_mode = row
                 avail_vols = [
                     r[0]
                     for r in db.execute(
@@ -2608,7 +2633,12 @@ def gemini_suggest_reply(
                     ).fetchall()
                 ]
                 status_txt = "DISPONIBLE" if (pactive and int(pqty) > 0) else "VENDIDO / AGOTADO"
-                mod_txt = "Se venden juntos o por separado" if psell_sep else "SOLO LOTE COMPLETO (NO se venden por separado)"
+                if psale_mode == "single_volume":
+                    mod_txt = "Tomo único — Historia completa (venta individual)"
+                elif psale_mode == "lot_only" or not psell_sep:
+                    mod_txt = "SOLO LOTE COMPLETO (NO se venden por separado)"
+                else:
+                    mod_txt = "Se venden juntos o por separado"
                 product_ctx = (
                     f"Datos reales en tienda ({body.product_sku}): {ptitle} | Editorial: {ppub or '-'} | "
                     f"Precio: ${int(float(pprice or 0)):,} CLP | Estado: {status_txt} (stock {int(pqty)}) | Modalidad: {mod_txt}".replace(",", ".")

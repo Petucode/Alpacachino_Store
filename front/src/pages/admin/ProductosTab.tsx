@@ -5,7 +5,7 @@ import { api } from "../../api/client";
 import Alpaca from "../../components/Alpaca";
 import { Aviso, Cargando, ErrorCarga, Paginacion } from "../../components/ui";
 import { clp } from "../../lib/format";
-import { mensajeError, type CanalEstadoProducto, type Categoria, type Pagina, type ProductoAdmin, type TomoLote } from "./comun";
+import { mensajeError, type CanalEstadoProducto, type Categoria, type Pagina, type ProductoAdmin, type SaleMode, type TomoLote } from "./comun";
 import EditorTomosLote, {
   actualizarDescripcionConTomos,
   actualizarTituloConTomosDisponibles,
@@ -661,7 +661,14 @@ export default function ProductosTab() {
                               📚 {(p.lot_items ?? []).filter((t) => !t.is_sold).length}/{(p.lot_items ?? []).length} tomos disp.
                             </span>
                           )}
-                          {p.sell_separately === false ? (
+                          {p.sale_mode === "single_volume" ? (
+                            <span
+                              title="Tomo único — Historia completa (venta individual)"
+                              className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-bold text-indigo-700"
+                            >
+                              📘 Tomo único
+                            </span>
+                          ) : p.sale_mode === "lot_only" || p.sell_separately === false ? (
                             <span
                               title="Solo se vende el lote completo (no se venden tomos por separado)"
                               className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-bold text-amber-700"
@@ -783,7 +790,10 @@ function FormularioProducto({
   const [b, setB] = useState<Borrador>(producto ? aBorrador(producto) : VACIO);
   const [extraImages, setExtraImages] = useState<string[]>(producto?.extra_images ?? []);
   const [lotItems, setLotItems] = useState<TomoLote[]>(producto?.lot_items ?? []);
-  const [sellSeparately, setSellSeparately] = useState<boolean>(producto?.sell_separately ?? true);
+  const [saleMode, setSaleMode] = useState<SaleMode>(
+    producto?.sale_mode ?? (producto?.sell_separately === false ? "lot_only" : "separable")
+  );
+  const sellSeparately = saleMode !== "lot_only";
   const [absorbedProducts, setAbsorbedProducts] = useState<
     Array<{
       id: string;
@@ -1109,6 +1119,7 @@ function FormularioProducto({
       category_id: b.category_id || null,
       cover_url: b.cover_url.trim() || null,
       sell_separately: sellSeparately,
+      sale_mode: saleMode,
     };
 
     const seriesInfoPayload = {
@@ -1273,6 +1284,7 @@ function FormularioProducto({
                   price: Number(b.price) || 0,
                   lot_items: lotItems,
                   sell_separately: sellSeparately,
+                  sale_mode: saleMode,
                   series_info: seriesInfo,
                   ref_total_price: producto?.ref_total_price ?? null,
                   savings_percent: producto?.savings_percent ?? null,
@@ -1513,7 +1525,8 @@ function FormularioProducto({
         items={lotItems}
         onChange={setLotItems}
         sellSeparately={sellSeparately}
-        onChangeSellSeparately={setSellSeparately}
+        saleMode={saleMode}
+        onChangeSaleMode={setSaleMode}
         onDetectarTodosLosTomos={absorbedProducts.length > 0 ? detectarTodosLosTomos : undefined}
         onAplicarPrecioLote={(nuevoPrecio) => setB((prev) => ({ ...prev, price: String(Math.round(nuevoPrecio)) }))}
         onAplicarEditorialLote={(nuevaEd) => setB((prev) => ({ ...prev, publisher: nuevaEd }))}
