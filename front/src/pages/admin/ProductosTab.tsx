@@ -1262,7 +1262,8 @@ function FormularioProducto({
                 const textOut = String(res.data?.description ?? "").trim();
                 if (textOut) {
                   setB((prev) => ({ ...prev, description: textOut }));
-                  setAvisoGeminiForm("Descripción redactada con tu API de Gemini (0 créditos Antigravity).");
+                  const lat = res.data?.usage?.latency_ms ? ` en ${(res.data.usage.latency_ms / 1000).toFixed(1)}s` : "";
+                  setAvisoGeminiForm(`Descripción redactada con ${res.data?.model ?? "Gemini"}${lat} (0 créditos Antigravity).`);
                 }
               } catch (err) {
                 setError(mensajeError(err, "No se pudo generar la descripción con Gemini."));
@@ -1346,7 +1347,8 @@ function FormularioProducto({
                 if (foundAuthor) {
                   setB((prev) => ({ ...prev, author: prev.author.trim() ? prev.author : foundAuthor }));
                 }
-                setAvisoGeminiForm("Sinopsis y ficha editorial completadas con Gemini + Google Search (0 créditos Antigravity).");
+                const lat = res.data?.usage?.latency_ms ? ` en ${(res.data.usage.latency_ms / 1000).toFixed(1)}s` : "";
+                setAvisoGeminiForm(`Sinopsis y ficha completadas con ${res.data?.model ?? "Gemini"}${lat} (0 créditos Antigravity).`);
               } catch (err) {
                 setError(mensajeError(err, "No se pudo consultar Gemini para la ficha de la serie."));
               } finally {

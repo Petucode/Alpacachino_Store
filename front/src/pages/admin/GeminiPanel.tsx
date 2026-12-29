@@ -300,6 +300,10 @@ export default function GeminiTab() {
   const [promptText, setPromptText] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [expandedLogId, setExpandedLogId] = useState<number | null>(null);
+  const [healthResults, setHealthResults] = useState<
+    Array<{ model: string; ok: boolean; status_code: number; latency_ms: number; reply: string; detail: string }> | null
+  >(null);
+  const [recommendedModel, setRecommendedModel] = useState<string | null>(null);
 
   // Profile editor state
   const [editingProfileId, setEditingProfileId] = useState<number | null>(null);
@@ -542,6 +546,37 @@ export default function GeminiTab() {
     onError: (err) => setAviso({ tono: "error", texto: mensajeError(err, "No se pudo limpiar el historial.") }),
   });
 
+  const healthCheckMut = useMutation({
+    mutationFn: async () =>
+      (await api.post("/admin/integrations/gemini/health-check")).data as {
+        ok: boolean;
+        recommended_model: string | null;
+        results: Array<{ model: string; ok: boolean; status_code: number; latency_ms: number; reply: string; detail: string }>;
+      },
+    onSuccess: (res) => {
+      setHealthResults(res.results);
+      setRecommendedModel(res.recommended_model);
+      setAviso({
+        tono: res.recommended_model ? "ok" : "error",
+        texto: res.recommended_model
+          ? `Prueba en vivo completada. Modelo recomendado más rápido: ${res.recommended_model}`
+          : "Ningún modelo respondió OK en este momento.",
+      });
+    },
+    onError: (err) => setAviso({ tono: "error", texto: mensajeError(err, "No se pudo ejecutar la prueba de modelos.") }),
+  });
+
+  const setDefaultModelMut = useMutation({
+    mutationFn: async (modelId: string) =>
+      api.put("/admin/integrations/gemini/config", { default_model: modelId }),
+    onSuccess: (_, modelId) => {
+      setSelectedModel(modelId);
+      setAviso({ tono: "ok", texto: `Modelo predeterminado cambiado a ${modelId}.` });
+      refreshStatus();
+    },
+    onError: (err) => setAviso({ tono: "error", texto: mensajeError(err, "No se pudo cambiar el modelo.") }),
+  });
+
   const handleSend = () => {
     const clean = promptText.trim();
     if (!clean || sendPromptMut.isPending) return;
@@ -641,6 +676,16 @@ export default function GeminiTab() {
             <GeminiIcon className="h-4 w-4 text-morado" />
             Integraciones activas de Gemini en tu tienda (0 créditos de Antigravity)
           </p>
+          {activeProfile.has_api_key && (
+            <button
+              type="button"
+              disabled={healthCheckMut.isPending}
+              onClick={() => healthCheckMut.mutate()}
+              className="rounded-full bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:opacity-90 disabled:opacity-60"
+            >
+              {healthCheckMut.isPending ? "🧪 Probando modelos…" : "🧪 Probar modelos en vivo"}
+            </button>
+          )}
           {!activeProfile.has_api_key && (
             <div className="flex flex-wrap items-center gap-1.5">
               <button
@@ -674,6 +719,50 @@ export default function GeminiTab() {
             </div>
           ))}
         </div>
+        {healthResults && (
+          <div className="rounded-xl border border-humo bg-superficie p-3 space-y-2 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-bold text-tinta">
+                Resultados de prueba rápida en vivo {recommendedModel ? `· Recomendado: ${recommendedModel}` : ""}
+              </span>
+              <button type="button" onClick={() => setHealthResults(null)} className="text-tinta-suave hover:text-tinta">
+                ✕
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {healthResults.map((hr) => (
+                <div
+                  key={hr.model}
+                  className={`rounded-lg border p-2 flex items-center justify-between gap-2 ${
+                    hr.ok ? "border-exito/40 bg-exito-tenue/40" : "border-alerta/40 bg-alerta-tenue/40"
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="font-mono font-bold text-tinta truncate">
+                      {hr.ok ? "🟢" : "🔴"} {hr.model}
+                    </p>
+                    <p className="text-[10px] text-tinta-suave truncate">
+                      HTTP {hr.status_code || "ERR"} · {(hr.latency_ms / 1000).toFixed(1)}s · {hr.ok ? hr.reply : hr.detail}
+                    </p>
+                  </div>
+                  {hr.ok && activeProfile.default_model !== hr.model && (
+                    <button
+                      type="button"
+                      disabled={setDefaultModelMut.isPending}
+                      onClick={() => setDefaultModelMut.mutate(hr.model)}
+                      className="rounded bg-morado px-2 py-0.5 text-[10px] font-bold text-white shrink-0"
+                    >
+                      Usar
+                    </button>
+                  )}
+                  {hr.ok && activeProfile.default_model === hr.model && (
+                    <span className="text-[10px] font-bold text-exito shrink-0">Activo</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Panel de Créditos / Cuota Restante */}

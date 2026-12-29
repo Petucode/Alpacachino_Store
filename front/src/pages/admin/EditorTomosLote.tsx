@@ -1,7 +1,17 @@
 import { useRef, useState } from "react";
 import { api } from "../../api/client";
 import { clp } from "../../lib/format";
+import { useAuth } from "../../store/auth";
 import { mensajeError, type TomoLote } from "./comun";
+
+interface GeminiTraceEvent {
+  ts?: string;
+  stage: string;
+  status: "running" | "ok" | "warn" | "error" | "info";
+  message: string;
+  progress?: number;
+  model?: string;
+}
 
 const ESTADOS_TOMO = ["Nuevo", "Como nuevo", "Buen estado", "Con detalles"];
 const IDIOMAS_TOMO = ["Español", "Inglés", "Japonés"];
@@ -561,6 +571,9 @@ export default function EditorTomosLote({
   const [analizandoFotos, setAnalizandoFotos] = useState(false);
   const [buscandoBuscalibre, setBuscandoBuscalibre] = useState(false);
   const [avisoGemini, setAvisoGemini] = useState<{ tono: "ok" | "error"; texto: string } | null>(null);
+  const [geminiTrace, setGeminiTrace] = useState<GeminiTraceEvent[]>([]);
+  const [geminiProgress, setGeminiProgress] = useState(0);
+  const [showTrace, setShowTrace] = useState(false);
   const imgRef = useRef<HTMLDivElement>(null);
 
   const allPhotos = (photoUrls && photoUrls.length > 0 ? photoUrls : coverUrl ? [coverUrl] : []).filter(
@@ -729,19 +742,28 @@ export default function EditorTomosLote({
     if (allPhotos.length === 0) return;
     setAvisoGemini(null);
     setAnalizandoFotos(true);
-    try {
-      const res = await api.post("/admin/integrations/gemini/analyze-lot-photos", {
-        photo_urls: allPhotos,
-        title: tituloProducto.trim(),
-        publisher: editorialProducto.trim(),
-        price: precioLote,
-      });
-      const data = res.data as {
-        series_title?: string;
-        author?: string | null;
-        photos_analyzed?: number;
-        items?: TomoLote[];
-      };
+    setGeminiTrace([
+      {
+        ts: new Date().toLocaleTimeString("es-CL", { hour12: false }),
+        stage: "start",
+        status: "running",
+        message: `Iniciando análisis visual de ${allPhotos.length} foto(s) con tu API de Gemini…`,
+        progress: 2,
+      },
+    ]);
+    setGeminiProgress(2);
+    setShowTrace(true);
+
+    const aplicarResultadoVision = (data: {
+      series_title?: string;
+      author?: string | null;
+      photos_analyzed?: number;
+      model?: string;
+      fallback_used?: boolean;
+      items?: TomoLote[];
+      trace?: GeminiTraceEvent[];
+      usage?: { latency_ms?: number; total_tokens?: number };
+    }) => {
       const detected = data.items ?? [];
       if (detected.length === 0) {
         setAvisoGemini({ tono: "error", texto: "Gemini no pudo identificar tomos visibles en las fotos." });
@@ -770,7 +792,6 @@ export default function EditorTomosLote({
       aplicarCambios(merged, true);
       setUbicandoIdx(null);
 
-      // Actualizar título si está vacío o si ya contiene una cláusula de tomos
       if (onAplicarTituloLote) {
         const nextTitle = actualizarTituloConTomosDisponibles(tituloProducto, merged);
         if (nextTitle !== tituloProducto) {
@@ -792,15 +813,90 @@ export default function EditorTomosLote({
         );
       }
 
+      setGeminiProgress(100);
+      const latTxt = data.usage?.latency_ms ? ` en ${(data.usage.latency_ms / 1000).toFixed(1)}s` : "";
       setAvisoGemini({
         tono: "ok",
-        texto: `Gemini analizó ${data.photos_analyzed ?? allPhotos.length} foto(s) y detectó ${merged.length} tomo(s) con ubicación lista para X (0 créditos Antigravity).`,
+        texto: `${data.model ?? "Gemini"}${data.fallback_used ? " (respaldo automático)" : ""} analizó ${data.photos_analyzed ?? allPhotos.length} foto(s)${latTxt} y detectó ${merged.length} tomo(s) con ubicación lista para X (0 créditos Antigravity).`,
       });
+    };
+
+    try {
+      const token = useAuth.getState().accessToken ?? localStorage.getItem("access_token");
+      const baseURL = (api.defaults.baseURL ?? "/api").replace(/\/+$/, "");
+      const streamResp = await fetch(`${baseURL}/admin/integrations/gemini/analyze-lot-photos/stream`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          photo_urls: allPhotos,
+          title: tituloProducto.trim(),
+          publisher: editorialProducto.trim(),
+          price: precioLote,
+        }),
+      });
+
+      if (!streamResp.ok || !streamResp.body) {
+        const errBody = await streamResp.text().catch(() => "");
+        throw new Error(errBody || `HTTP ${streamResp.status}`);
+      }
+
+      const reader = streamResp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let gotResult = false;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const chunks = buffer.split("\n\n");
+        buffer = chunks.pop() ?? "";
+        for (const chunk of chunks) {
+          const line = chunk.split("\n").find((l) => l.startsWith("data:"));
+          if (!line) continue;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr) continue;
+          try {
+            const msg = JSON.parse(jsonStr) as {
+              type: "event" | "result" | "error";
+              event?: GeminiTraceEvent;
+              data?: Parameters<typeof aplicarResultadoVision>[0];
+              detail?: string;
+            };
+            if (msg.type === "event" && msg.event) {
+              const ev = msg.event;
+              setGeminiTrace((prev) => [...prev, ev]);
+              if (typeof ev.progress === "number") setGeminiProgress(ev.progress);
+            } else if (msg.type === "result" && msg.data) {
+              gotResult = true;
+              aplicarResultadoVision(msg.data);
+            } else if (msg.type === "error") {
+              const errMsg = msg.detail || "Error durante el análisis de Gemini.";
+              setGeminiTrace((prev) => [
+                ...prev,
+                { ts: new Date().toLocaleTimeString("es-CL", { hour12: false }), stage: "error", status: "error", message: errMsg },
+              ]);
+              setAvisoGemini({ tono: "error", texto: errMsg });
+              return;
+            }
+          } catch {
+            // ignorar fragmentos malformados
+          }
+        }
+      }
+      if (!gotResult) {
+        setAvisoGemini({ tono: "error", texto: "La conexión en vivo terminó sin resultado. Revisa el log abajo." });
+      }
     } catch (err) {
-      setAvisoGemini({
-        tono: "error",
-        texto: mensajeError(err, "No se pudo analizar las fotos con Gemini."),
-      });
+      const msg = err instanceof Error ? err.message : mensajeError(err, "No se pudo analizar las fotos con Gemini.");
+      setGeminiTrace((prev) => [
+        ...prev,
+        { ts: new Date().toLocaleTimeString("es-CL", { hour12: false }), stage: "error", status: "error", message: msg },
+      ]);
+      setAvisoGemini({ tono: "error", texto: msg });
     } finally {
       setAnalizandoFotos(false);
     }
@@ -814,6 +910,17 @@ export default function EditorTomosLote({
     }
     setAvisoGemini(null);
     setBuscandoBuscalibre(true);
+    setGeminiTrace([
+      {
+        ts: new Date().toLocaleTimeString("es-CL", { hour12: false }),
+        stage: "buscalibre_start",
+        status: "running",
+        message: `Consultando precios y links Buscalibre para «${baseTitle}»…`,
+        progress: 25,
+      },
+    ]);
+    setGeminiProgress(25);
+    setShowTrace(true);
     try {
       const availLabels = items.filter((i) => !i.is_sold).map((i) => i.volume_label);
       const res = await api.post("/admin/integrations/gemini/buscalibre-lookup", {
@@ -821,6 +928,9 @@ export default function EditorTomosLote({
         publisher: editorialProducto.trim() || null,
         volume_labels: availLabels,
       });
+      const tr = (res.data?.trace ?? []) as GeminiTraceEvent[];
+      if (tr.length > 0) setGeminiTrace(tr);
+      setGeminiProgress(100);
       const found = (res.data?.items ?? []) as Array<{
         volume_label: string;
         ref_price: number | null;
@@ -842,7 +952,6 @@ export default function EditorTomosLote({
         if (it.is_sold) return it;
         const match = byLbl.get(it.volume_label.trim().toLowerCase());
         if (!match) return it;
-        // Respetar precios exactos ingresados manualmente
         const keepExact = it.ref_source === "buscalibre_exact" && Boolean(it.ref_price) && Boolean(it.ref_url);
         if (keepExact) return it;
         const nextPrice = match.ref_price ?? it.ref_price ?? null;
@@ -858,15 +967,18 @@ export default function EditorTomosLote({
       });
 
       onChange(next);
+      const searchModeTxt = res.data?.used_google_search ? "búsqueda en vivo" : "estimación retail Chile + links de afiliado";
       setAvisoGemini({
         tono: "ok",
-        texto: `Buscalibre actualizado con Gemini: ${updatedCount} tomo(s) con link de afiliado (${priceCount} con precio real CLP encontrado · 0 créditos Antigravity).`,
+        texto: `Buscalibre (${res.data?.model ?? "Gemini"} · ${searchModeTxt}): ${updatedCount} tomo(s) actualizados (${priceCount} con precio CLP · 0 créditos Antigravity).`,
       });
     } catch (err) {
-      setAvisoGemini({
-        tono: "error",
-        texto: mensajeError(err, "No se pudo consultar Buscalibre con Gemini."),
-      });
+      const msg = mensajeError(err, "No se pudo consultar Buscalibre con Gemini.");
+      setGeminiTrace((prev) => [
+        ...prev,
+        { ts: new Date().toLocaleTimeString("es-CL", { hour12: false }), stage: "error", status: "error", message: msg },
+      ]);
+      setAvisoGemini({ tono: "error", texto: msg });
     } finally {
       setBuscandoBuscalibre(false);
     }
@@ -1001,6 +1113,81 @@ export default function EditorTomosLote({
           </div>
         )}
       </div>
+
+      {geminiTrace.length > 0 && (
+        <div className="rounded-xl border border-humo bg-slate-950 text-slate-100 p-3 space-y-2 text-[11px] font-mono">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold text-slate-200 flex items-center gap-2">
+              {analizandoFotos || buscandoBuscalibre ? (
+                <span className="inline-block h-2.5 w-2.5 rounded-full bg-morado animate-ping" />
+              ) : (
+                <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-400" />
+              )}
+              Consola en vivo Gemini ({geminiProgress}%)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowTrace((v) => !v)}
+                className="text-slate-300 hover:text-white underline"
+              >
+                {showTrace ? "Ocultar log" : "Ver log"}
+              </button>
+              {!analizandoFotos && !buscandoBuscalibre && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGeminiTrace([]);
+                    setGeminiProgress(0);
+                  }}
+                  className="text-slate-400 hover:text-white"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-morado to-emerald-400 transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.max(2, geminiProgress))}%` }}
+            />
+          </div>
+          {showTrace && (
+            <div className="max-h-40 overflow-y-auto space-y-1 pt-1 leading-snug">
+              {geminiTrace.map((ev, i) => {
+                const icon =
+                  ev.status === "ok"
+                    ? "✅"
+                    : ev.status === "warn"
+                      ? "⚠️"
+                      : ev.status === "error"
+                        ? "❌"
+                        : ev.status === "info"
+                          ? "ℹ️"
+                          : "⏳";
+                const color =
+                  ev.status === "ok"
+                    ? "text-emerald-300"
+                    : ev.status === "warn"
+                      ? "text-amber-300"
+                      : ev.status === "error"
+                        ? "text-rose-300"
+                        : ev.status === "info"
+                          ? "text-sky-300"
+                          : "text-slate-200";
+                return (
+                  <div key={`${i}-${ev.stage}`} className={`flex gap-2 ${color}`}>
+                    <span className="text-slate-500 shrink-0">[{ev.ts ?? "--:--:--"}]</span>
+                    <span className="shrink-0">{icon}</span>
+                    <span className="break-words">{ev.message}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {avisoGemini && (
         <div

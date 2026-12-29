@@ -16,55 +16,59 @@ from __future__ import annotations
 import base64
 import io
 import json
+import queue
 import re
+import threading
 import time
+from datetime import datetime
 from decimal import Decimal
-from typing import Optional
+from typing import Callable, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_admin
-from app.db.session import get_db
+from app.db.session import SessionLocal, get_db
 
 router = APIRouter(prefix="/admin/integrations/gemini", tags=["gemini"])
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
-# Catálogo actual de modelos no deprecados (verificado contra gemini-api-guides).
+# Catálogo actual de modelos no deprecados (verificado en vivo contra Google AI Studio).
 MODEL_CATALOG: list[dict] = [
     {
-        "id": "gemini-4-hydrogen",
-        "label": "Gemini 4 Hydrogen (Recomendado)",
-        "tier": "free_and_paid",
-        "speed": "Rápido",
-        "input_usd_per_1m": 1.50,
-        "output_usd_per_1m": 7.50,
-        "default_rpd_free": 250,
-        "note": "Equilibrado para redacción, análisis de catálogo y tareas diarias.",
-    },
-    {
-        "id": "gemini-3.5-flash-lite",
-        "label": "Gemini 3.5 Flash-Lite (Ultra rápido)",
-        "tier": "free_and_paid",
-        "speed": "Más rápido",
-        "input_usd_per_1m": 0.30,
-        "output_usd_per_1m": 2.50,
-        "default_rpd_free": 1000,
-        "note": "Muy económico y rápido para respuestas y descripciones masivas.",
-    },
-    {
         "id": "gemini-3.1-flash-lite",
-        "label": "Gemini 3.1 Flash-Lite (Máximo ahorro)",
+        "label": "Gemini 3.1 Flash-Lite (Recomendado · Rápido y estable)",
         "tier": "free_and_paid",
         "speed": "Más rápido",
         "input_usd_per_1m": 0.25,
         "output_usd_per_1m": 1.50,
         "default_rpd_free": 1000,
-        "note": "El menor costo por token para alto volumen.",
+        "note": "El más estable en plan gratuito para Visión multi-foto (23 tomos en ~4s), fichas y descripciones.",
+    },
+    {
+        "id": "gemini-3.5-flash-lite",
+        "label": "Gemini 3.5 Flash-Lite (Ultra rápido · Respaldo)",
+        "tier": "free_and_paid",
+        "speed": "Más rápido",
+        "input_usd_per_1m": 0.30,
+        "output_usd_per_1m": 2.50,
+        "default_rpd_free": 1000,
+        "note": "Muy económico y rápido; se usa automáticamente si 3.1 tiene alta demanda.",
+    },
+    {
+        "id": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen (Mayor razonamiento)",
+        "tier": "free_and_paid",
+        "speed": "Moderado",
+        "input_usd_per_1m": 1.50,
+        "output_usd_per_1m": 7.50,
+        "default_rpd_free": 250,
+        "note": "Equilibrado para análisis complejos (puede presentar picos 503 temporales).",
     },
     {
         "id": "gemini-3.8-flash",
@@ -565,8 +569,85 @@ def _extract_json_payload(raw_text: str) -> dict | list:
     raise ValueError("Gemini no devolvió un JSON válido.")
 
 
-def _download_image_as_inline_part(url: str) -> dict | None:
-    """Descarga y comprime una imagen a JPEG <=1280px para enviar como inline_data a Gemini Vision."""
+FAST_FALLBACK_MODELS: list[str] = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3-flash-preview",
+    "gemini-4-hydrogen",
+]
+
+_PUBLISHER_ALIASES: dict[str, str] = {
+    "editorial ivrea": "Ivrea Arg",
+    "ivrea argentina": "Ivrea Arg",
+    "ivrea": "Ivrea Arg",
+    "ivrea españa": "Ivrea Esp",
+    "ivrea espana": "Ivrea Esp",
+    "panini manga": "Panini Mex",
+    "panini manga mexico": "Panini Mex",
+    "panini mexico": "Panini Mex",
+    "panini méxico": "Panini Mex",
+    "panini argentina": "Panini Arg",
+    "panini españa": "Panini Esp",
+    "panini espana": "Panini Esp",
+    "panini comics": "Panini Mex",
+    "viz": "VIZ Media",
+    "norma editorial": "Norma",
+    "planeta comic": "Planeta",
+    "planeta cómic": "Planeta",
+    "ecc ediciones": "ECC",
+    "milky way ediciones": "Milky Way",
+    "image": "Image Comics",
+    "dc": "DC Comics",
+    "marvel comics": "Marvel",
+    "dark horse comics": "Dark Horse",
+    "boom studios": "BOOM! Studios",
+    "boom": "BOOM! Studios",
+    "ovni": "Ovni Press",
+}
+
+
+def _normalize_publisher_name(raw: str | None) -> str | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    low = re.sub(r"\s+", " ", s.lower())
+    return _PUBLISHER_ALIASES.get(low, s[:120])
+
+
+def _flatten_vision_payload(parsed: dict | list, fallback_title: str) -> tuple[list[dict], str, str | None, str | None]:
+    """Acepta objeto único, lista de objetos con `items`, o lista plana de tomos."""
+    series_title = (fallback_title or "").strip()
+    author: str | None = None
+    category_hint: str | None = None
+    raw_items: list[dict] = []
+
+    if isinstance(parsed, dict):
+        series_title = str(parsed.get("series_title") or series_title).strip()
+        author = str(parsed.get("author") or "").strip() or None
+        category_hint = str(parsed.get("category_hint") or "").strip() or None
+        items = parsed.get("items") or []
+        if isinstance(items, list):
+            raw_items = [x for x in items if isinstance(x, dict)]
+    elif isinstance(parsed, list):
+        for el in parsed:
+            if not isinstance(el, dict):
+                continue
+            if not series_title and el.get("series_title"):
+                series_title = str(el["series_title"]).strip()
+            if not author and el.get("author"):
+                author = str(el["author"]).strip() or None
+            if not category_hint and el.get("category_hint"):
+                category_hint = str(el["category_hint"]).strip() or None
+            if isinstance(el.get("items"), list):
+                raw_items.extend([x for x in el["items"] if isinstance(x, dict)])
+            elif el.get("volume_label"):
+                raw_items.append(el)
+    return raw_items, series_title, author, category_hint
+
+
+def _download_image_as_inline_part(url: str) -> tuple[dict, int, str] | None:
+    """Descarga y comprime una imagen a JPEG <=1280px. Devuelve (part, kb, 'WxH')."""
     raw_url = (url or "").strip()
     if not raw_url or not raw_url.startswith(("http://", "https://")):
         return None
@@ -579,10 +660,16 @@ def _download_image_as_inline_part(url: str) -> dict | None:
             return None
         im = ImageOps.exif_transpose(Image.open(io.BytesIO(r.content))).convert("RGB")
         im.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+        w, h = im.size
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=84)
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        return {"inline_data": {"mime_type": "image/jpeg", "data": b64}}
+        jb = buf.getvalue()
+        b64 = base64.b64encode(jb).decode("ascii")
+        return (
+            {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+            max(1, round(len(jb) / 1024)),
+            f"{w}×{h}",
+        )
     except Exception:
         return None
 
@@ -605,8 +692,28 @@ def call_gemini_core(
     use_google_search: bool = False,
     temperature: float = 0.3,
     max_output_tokens: int = 3072,
+    prefer_fast: bool = False,
+    allow_fallback: bool = True,
+    on_event: Optional[Callable[[dict], None]] = None,
 ) -> dict:
-    """Núcleo reutilizable para llamar a la API Key propia de Gemini (0 créditos Antigravity)."""
+    """Núcleo reutilizable con fallback automático multi-modelo, protección free-tier y traza en vivo."""
+    trace: list[dict] = []
+
+    def _emit(stage: str, status: str, message: str, **extra) -> None:
+        evt = {
+            "ts": datetime.now().strftime("%H:%M:%S"),
+            "stage": stage,
+            "status": status,
+            "message": message,
+            **extra,
+        }
+        trace.append(evt)
+        if on_event is not None:
+            try:
+                on_event(evt)
+            except Exception:
+                pass
+
     ensure_gemini_tables(db)
     row = _fetch_profile_row(db, profile_id)
     if row is None:
@@ -616,154 +723,214 @@ def call_gemini_core(
     if not api_key:
         raise HTTPException(
             status_code=400,
-            detail="No hay API Key de Gemini configurada. Ve a Admin → Gemini IA → API Keys y Cuotas y pega tu clave de Google AI Studio.",
+            detail="No hay API Key de Gemini configurada. Ve a Admin → Gemini IA → Google AI Studio (API Keys).",
         )
 
-    tier = row[3] or "free"
-    chosen_model = (model or row[4] or "gemini-4-hydrogen").strip()
-    if chosen_model.startswith("models/"):
-        chosen_model = chosen_model[len("models/") :]
+    tier = str(row[3] or "free")
+    db_default = str(row[4] or "gemini-3.1-flash-lite").strip()
+    if db_default.startswith("models/"):
+        db_default = db_default[len("models/") :]
 
-    gen_cfg: dict = {
-        "temperature": temperature,
-        "maxOutputTokens": max_output_tokens,
-    }
-    if response_mime_type and not use_google_search:
-        gen_cfg["responseMimeType"] = response_mime_type
+    raw_order: list[str] = []
+    if model and model.strip():
+        raw_order.append(model.strip().replace("models/", ""))
+    elif prefer_fast:
+        raw_order.extend(["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", db_default])
+    else:
+        raw_order.append(db_default)
+    if allow_fallback:
+        raw_order.extend(FAST_FALLBACK_MODELS)
 
-    req_body: dict = {
-        "contents": [{"role": "user", "parts": parts}],
-        "systemInstruction": {"parts": [{"text": system_instruction}]},
-        "generationConfig": gen_cfg,
-    }
-    if use_google_search:
-        req_body["tools"] = [{"google_search": {}}]
+    candidates_models: list[str] = []
+    for m_id in raw_order:
+        if m_id and m_id not in candidates_models:
+            candidates_models.append(m_id)
+
+    effective_search = bool(use_google_search)
+    if use_google_search and tier == "free":
+        effective_search = False
+        _emit(
+            "grounding",
+            "info",
+            "Plan gratuito Gemini: omitiendo herramienta Google Search (cuota 0 en free tier) para evitar error 429.",
+        )
 
     preview = (prompt_preview or title).strip().replace("\n", " ")[:240]
-    url = f"{GEMINI_API_BASE}/models/{chosen_model}:generateContent"
+    attempts_summary: list[str] = []
+    last_status = 502
+    last_error = "No se obtuvo respuesta de ningún modelo Gemini."
 
-    t0 = time.perf_counter()
-    try:
-        with httpx.Client(timeout=90.0) as client:
-            resp = client.post(
-                url,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json=req_body,
+    for attempt_idx, chosen_model in enumerate(candidates_models):
+        # Si Google Search falla por 429 en plan pago, reintentamos una vez sin search
+        search_modes = [True, False] if effective_search else [False]
+        for search_on in search_modes:
+            gen_cfg: dict = {
+                "temperature": temperature,
+                "maxOutputTokens": max_output_tokens,
+            }
+            if response_mime_type and not search_on:
+                gen_cfg["responseMimeType"] = response_mime_type
+
+            req_body: dict = {
+                "contents": [{"role": "user", "parts": parts}],
+                "systemInstruction": {"parts": [{"text": system_instruction}]},
+                "generationConfig": gen_cfg,
+            }
+            if search_on:
+                req_body["tools"] = [{"google_search": {}}]
+
+            tag = f"{chosen_model}{' + Search' if search_on else ''}"
+            _emit(
+                "model_request",
+                "running",
+                f"Consultando {tag} (intento {attempt_idx + 1}/{len(candidates_models)})…",
+                model=chosen_model,
             )
-    except Exception as exc:
-        latency_ms = int((time.perf_counter() - t0) * 1000)
-        err_str = f"Error de conexión con Gemini: {exc}"[:400]
-        db.execute(
-            text(
-                "INSERT INTO gemini_usage_logs ("
-                "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
-                ") VALUES (:pid, :model, :title, :preview, :lat, 'error', :err)"
-            ),
-            {"pid": pid, "model": chosen_model, "title": title[:120], "preview": preview, "lat": latency_ms, "err": err_str},
-        )
-        db.commit()
-        raise HTTPException(status_code=502, detail=err_str)
 
-    latency_ms = int((time.perf_counter() - t0) * 1000)
-    if resp.status_code == 429:
-        err_msg = _extract_google_error(resp)
-        db.execute(
-            text(
-                "INSERT INTO gemini_usage_logs ("
-                "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
-                ") VALUES (:pid, :model, :title, :preview, :lat, 'rate_limited', :err)"
-            ),
-            {"pid": pid, "model": chosen_model, "title": title[:120], "preview": preview, "lat": latency_ms, "err": err_msg},
-        )
-        db.commit()
-        raise HTTPException(
-            status_code=429,
-            detail="Límite de cuota de Gemini alcanzado (429). Cambia a Gemini 3.5 Flash-Lite o a otra cuenta en Gemini IA.",
-        )
+            url = f"{GEMINI_API_BASE}/models/{chosen_model}:generateContent"
+            t0 = time.perf_counter()
+            try:
+                with httpx.Client(timeout=35.0) as client:
+                    resp = client.post(
+                        url,
+                        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                        json=req_body,
+                    )
+            except Exception as exc:
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                err_str = f"Timeout/red: {str(exc)[:140]}"
+                attempts_summary.append(f"{tag}→timeout")
+                last_status = 504
+                last_error = err_str
+                db.execute(
+                    text(
+                        "INSERT INTO gemini_usage_logs ("
+                        "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
+                        ") VALUES (:pid, :model, :title, :preview, :lat, 'error', :err)"
+                    ),
+                    {"pid": pid, "model": chosen_model, "title": title[:120], "preview": preview, "lat": latency_ms, "err": err_str[:400]},
+                )
+                db.commit()
+                _emit("model_retry", "warn", f"{tag} sin respuesta ({latency_ms} ms): {err_str} → cambiando de modelo…", model=chosen_model)
+                break
 
-    if resp.status_code != 200:
-        err_msg = _extract_google_error(resp)
-        db.execute(
-            text(
-                "INSERT INTO gemini_usage_logs ("
-                "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
-                ") VALUES (:pid, :model, :title, :preview, :lat, 'error', :err)"
-            ),
-            {"pid": pid, "model": chosen_model, "title": title[:120], "preview": preview, "lat": latency_ms, "err": err_msg},
-        )
-        db.commit()
-        raise HTTPException(status_code=502, detail=f"Gemini respondió HTTP {resp.status_code}: {err_msg}")
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code != 200:
+                err_msg = _extract_google_error(resp)
+                st_label = "rate_limited" if resp.status_code == 429 else "error"
+                attempts_summary.append(f"{tag}→{resp.status_code}")
+                last_status = 429 if resp.status_code == 429 else (503 if resp.status_code == 503 else 502)
+                last_error = f"{tag} respondió HTTP {resp.status_code}: {err_msg[:200]}"
+                db.execute(
+                    text(
+                        "INSERT INTO gemini_usage_logs ("
+                        "  profile_id, model, title, prompt_preview, latency_ms, status, error_message"
+                        ") VALUES (:pid, :model, :title, :preview, :lat, :st, :err)"
+                    ),
+                    {"pid": pid, "model": chosen_model, "title": title[:120], "preview": preview, "lat": latency_ms, "st": st_label, "err": err_msg[:400]},
+                )
+                db.commit()
+                if search_on and resp.status_code == 429:
+                    _emit("model_retry", "warn", f"{tag} devolvió 429 en Google Search ({latency_ms} ms) → reintentando sin Search…", model=chosen_model)
+                    continue
+                if resp.status_code in (429, 404, 500, 502, 503, 504):
+                    _emit("model_retry", "warn", f"{tag} devolvió HTTP {resp.status_code} ({latency_ms} ms) → probando siguiente modelo…", model=chosen_model)
+                    break
+                # Error 400/401/403 real (clave mala, etc.)
+                _emit("model_error", "error", f"{tag} HTTP {resp.status_code}: {err_msg[:200]}", model=chosen_model)
+                raise HTTPException(status_code=502, detail=last_error)
 
-    data = resp.json()
-    candidates = data.get("candidates") or []
-    text_chunks: list[str] = []
-    grounding_urls: list[str] = []
-    if candidates and isinstance(candidates[0], dict):
-        content = candidates[0].get("content") or {}
-        for p in content.get("parts") or []:
-            if not isinstance(p, dict) or p.get("thought") is True:
-                continue
-            if p.get("text"):
-                text_chunks.append(str(p["text"]))
-        gmeta = candidates[0].get("groundingMetadata") or {}
-        for ch in gmeta.get("groundingChunks") or []:
-            if isinstance(ch, dict):
-                web_uri = ((ch.get("web") or {}).get("uri") or "").strip()
-                if web_uri and web_uri not in grounding_urls:
-                    grounding_urls.append(web_uri)
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            text_chunks: list[str] = []
+            grounding_urls: list[str] = []
+            if candidates and isinstance(candidates[0], dict):
+                content = candidates[0].get("content") or {}
+                for p in content.get("parts") or []:
+                    if not isinstance(p, dict) or p.get("thought") is True:
+                        continue
+                    if p.get("text"):
+                        text_chunks.append(str(p["text"]))
+                gmeta = candidates[0].get("groundingMetadata") or {}
+                for ch in gmeta.get("groundingChunks") or []:
+                    if isinstance(ch, dict):
+                        web_uri = ((ch.get("web") or {}).get("uri") or "").strip()
+                        if web_uri and web_uri not in grounding_urls:
+                            grounding_urls.append(web_uri)
 
-    response_text = "\n".join(text_chunks).strip()
-    meta = data.get("usageMetadata") or {}
-    prompt_tokens = int(meta.get("promptTokenCount") or 0)
-    output_tokens = int(meta.get("candidatesTokenCount") or 0)
-    thought_tokens = int(meta.get("thoughtsTokenCount") or 0)
-    total_tokens = int(meta.get("totalTokenCount") or (prompt_tokens + output_tokens + thought_tokens))
-    estimated_cost_usd = _estimate_cost_usd(chosen_model, prompt_tokens, output_tokens, thought_tokens, tier)
-    paid_equiv_usd = _estimate_paid_equivalent_usd(chosen_model, prompt_tokens, output_tokens, thought_tokens)
+            response_text = "\n".join(text_chunks).strip()
+            if not response_text:
+                attempts_summary.append(f"{tag}→empty")
+                _emit("model_retry", "warn", f"{tag} respondió vacío ({latency_ms} ms) → probando siguiente modelo…", model=chosen_model)
+                break
 
-    db.execute(
-        text(
-            "INSERT INTO gemini_usage_logs ("
-            "  profile_id, model, title, prompt_preview, response_text, "
-            "  prompt_tokens, output_tokens, thought_tokens, total_tokens, "
-            "  estimated_cost_usd, latency_ms, status"
-            ") VALUES ("
-            "  :pid, :model, :title, :preview, :resp, "
-            "  :p_tok, :o_tok, :th_tok, :t_tok, "
-            "  :cost, :lat, 'ok'"
-            ")"
-        ),
-        {
-            "pid": pid,
-            "model": chosen_model,
-            "title": title[:120],
-            "preview": preview,
-            "resp": response_text[:8000],
-            "p_tok": prompt_tokens,
-            "o_tok": output_tokens,
-            "th_tok": thought_tokens,
-            "t_tok": total_tokens,
-            "cost": estimated_cost_usd,
-            "lat": latency_ms,
-        },
-    )
-    db.commit()
+            meta = data.get("usageMetadata") or {}
+            prompt_tokens = int(meta.get("promptTokenCount") or 0)
+            output_tokens = int(meta.get("candidatesTokenCount") or 0)
+            thought_tokens = int(meta.get("thoughtsTokenCount") or 0)
+            total_tokens = int(meta.get("totalTokenCount") or (prompt_tokens + output_tokens + thought_tokens))
+            estimated_cost_usd = _estimate_cost_usd(chosen_model, prompt_tokens, output_tokens, thought_tokens, tier)
+            paid_equiv_usd = _estimate_paid_equivalent_usd(chosen_model, prompt_tokens, output_tokens, thought_tokens)
 
-    return {
-        "text": response_text,
-        "grounding_urls": grounding_urls,
-        "model": chosen_model,
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "output_tokens": output_tokens,
-            "thought_tokens": thought_tokens,
-            "total_tokens": total_tokens,
-            "estimated_cost_usd": estimated_cost_usd,
-            "paid_equivalent_usd": paid_equiv_usd,
-            "latency_ms": latency_ms,
-        },
-        "remaining": _compute_usage_summary(db, row),
-    }
+            db.execute(
+                text(
+                    "INSERT INTO gemini_usage_logs ("
+                    "  profile_id, model, title, prompt_preview, response_text, "
+                    "  prompt_tokens, output_tokens, thought_tokens, total_tokens, "
+                    "  estimated_cost_usd, latency_ms, status"
+                    ") VALUES ("
+                    "  :pid, :model, :title, :preview, :resp, "
+                    "  :p_tok, :o_tok, :th_tok, :t_tok, "
+                    "  :cost, :lat, 'ok'"
+                    ")"
+                ),
+                {
+                    "pid": pid,
+                    "model": chosen_model,
+                    "title": title[:120],
+                    "preview": preview,
+                    "resp": response_text[:8000],
+                    "p_tok": prompt_tokens,
+                    "o_tok": output_tokens,
+                    "th_tok": thought_tokens,
+                    "t_tok": total_tokens,
+                    "cost": estimated_cost_usd,
+                    "lat": latency_ms,
+                },
+            )
+            db.commit()
+
+            _emit(
+                "model_ok",
+                "ok",
+                f"Respuesta OK de {tag} en {latency_ms} ms ({total_tokens} tokens · ${estimated_cost_usd:.5f})",
+                model=chosen_model,
+                latency_ms=latency_ms,
+                total_tokens=total_tokens,
+            )
+
+            return {
+                "text": response_text,
+                "grounding_urls": grounding_urls,
+                "model": chosen_model,
+                "fallback_used": chosen_model != candidates_models[0],
+                "used_google_search": search_on,
+                "trace": trace,
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "output_tokens": output_tokens,
+                    "thought_tokens": thought_tokens,
+                    "total_tokens": total_tokens,
+                    "estimated_cost_usd": estimated_cost_usd,
+                    "paid_equivalent_usd": paid_equiv_usd,
+                    "latency_ms": latency_ms,
+                },
+                "remaining": _compute_usage_summary(db, row),
+            }
+
+    detail_full = f"{last_error} | Intentos: {', '.join(attempts_summary)}"
+    _emit("model_error", "error", detail_full)
+    raise HTTPException(status_code=last_status, detail=detail_full)
 
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
@@ -1424,13 +1591,30 @@ class SuggestReplyBody(BaseModel):
     model: Optional[str] = Field(default=None, max_length=100)
 
 
-@router.post("/analyze-lot-photos")
-def gemini_analyze_lot_photos(
+def _run_analyze_lot_photos(
+    db: Session,
     body: AnalyzeLotPhotosBody,
-    db: Session = Depends(get_db),
-    _=Depends(require_admin),
-):
-    """Analiza 1 a 10 fotos de un lote/pack con Gemini Vision y devuelve todos los tomos, editorial, idioma y coordenadas (x, y)."""
+    on_event: Optional[Callable[[dict], None]] = None,
+) -> dict:
+    trace: list[dict] = []
+
+    def _emit(stage: str, status: str, message: str, progress: int | None = None, **extra) -> None:
+        evt: dict = {
+            "ts": datetime.now().strftime("%H:%M:%S"),
+            "stage": stage,
+            "status": status,
+            "message": message,
+            **extra,
+        }
+        if progress is not None:
+            evt["progress"] = progress
+        trace.append(evt)
+        if on_event is not None:
+            try:
+                on_event(evt)
+            except Exception:
+                pass
+
     clean_urls = [u.strip() for u in body.photo_urls if u and u.strip()][:10]
     if not clean_urls:
         raise HTTPException(status_code=400, detail="Debes enviar al menos una URL de foto válida.")
@@ -1444,7 +1628,7 @@ def gemini_analyze_lot_photos(
                 "Indica en qué foto aparece (`photo_index`, empezando en 0) y las coordenadas normalizadas "
                 "(`mark_x`, `mark_y` entre 0.0 y 1.0, siendo 0,0 la esquina superior izquierda) del centro aproximado de ese tomo "
                 "para poder tacharlo con una X si se vende.\n"
-                "Responde EXCLUSIVAMENTE un objeto JSON válido con esta estructura exacta:\n"
+                "Responde EXCLUSIVAMENTE UN SOLO objeto JSON válido con esta estructura exacta:\n"
                 '{"series_title":"...", "author":"...", "category_hint":"Manga|Cómic|Novela gráfica", '
                 '"items":[{"volume_label":"Tomo 1","publisher":"Panini Mex","language":"Español",'
                 '"condition":"Buen estado","details":null,"photo_index":0,"mark_x":0.25,"mark_y":0.35}]}'
@@ -1452,12 +1636,20 @@ def gemini_analyze_lot_photos(
         }
     ]
     loaded_indices: list[int] = []
+    total_urls = len(clean_urls)
     for idx, u in enumerate(clean_urls):
-        img_part = _download_image_as_inline_part(u)
-        if img_part is not None:
+        pct_start = int(5 + (idx / total_urls) * 40)
+        _emit("photo_download", "running", f"Descargando y optimizando Foto {idx + 1}/{total_urls}…", progress=pct_start)
+        dl = _download_image_as_inline_part(u)
+        if dl is not None:
+            img_part, kb, dims = dl
             parts.append({"text": f"--- FOTO {idx + 1} (photo_index={idx}) ---"})
             parts.append(img_part)
             loaded_indices.append(idx)
+            pct_done = int(5 + ((idx + 1) / total_urls) * 40)
+            _emit("photo_download", "ok", f"Foto {idx + 1}/{total_urls} lista ({dims} · {kb} KB JPEG)", progress=pct_done)
+        else:
+            _emit("photo_download", "warn", f"No se pudo descargar Foto {idx + 1}/{total_urls}; continuando con el resto.")
 
     if not loaded_indices:
         raise HTTPException(status_code=400, detail="No se pudo descargar ninguna foto para analizar.")
@@ -1466,8 +1658,21 @@ def gemini_analyze_lot_photos(
         "Eres un experto catalogador de mangas y cómics en Chile (Alpacachino Store). "
         "Reconoces con precisión logotipos editoriales (Ivrea Arg, Ivrea Esp, Panini Mex, Panini Arg, Panini Esp, "
         "Norma, Planeta, ECC, Milky Way, Ovni Press, VIZ Media, Seven Seas, Kodansha, Image Comics, DC Comics, Marvel, Dark Horse). "
-        "Devuelve SOLO JSON estricto sin explicaciones ni markdown."
+        "Devuelve SOLO un único objeto JSON estricto sin explicaciones ni markdown."
     )
+
+    def _forward_evt(evt: dict) -> None:
+        if evt.get("stage") == "model_request":
+            evt = {**evt, "progress": 60}
+        elif evt.get("stage") == "model_ok":
+            evt = {**evt, "progress": 88}
+        trace.append(evt)
+        if on_event is not None:
+            try:
+                on_event(evt)
+            except Exception:
+                pass
+
     res = call_gemini_core(
         db,
         parts=parts,
@@ -1478,22 +1683,17 @@ def gemini_analyze_lot_photos(
         response_mime_type="application/json",
         temperature=0.15,
         max_output_tokens=4096,
+        prefer_fast=True,
+        allow_fallback=True,
+        on_event=_forward_evt,
     )
     try:
         parsed = _extract_json_payload(res["text"])
     except Exception as exc:
+        _emit("parse", "error", f"JSON inválido recibido de Gemini: {exc}")
         raise HTTPException(status_code=502, detail=f"Gemini no devolvió JSON válido: {exc}")
 
-    if isinstance(parsed, list):
-        raw_items = parsed
-        series_title = body.title.strip()
-        author = None
-        category_hint = None
-    else:
-        raw_items = parsed.get("items") or []
-        series_title = str(parsed.get("series_title") or body.title or "").strip()
-        author = str(parsed.get("author") or "").strip() or None
-        category_hint = str(parsed.get("category_hint") or "").strip() or None
+    raw_items, series_title, author, category_hint = _flatten_vision_payload(parsed, body.title)
 
     valid_conditions = {"Nuevo", "Como nuevo", "Buen estado", "Con detalles"}
     valid_langs = {"Español", "Inglés", "Japonés"}
@@ -1502,12 +1702,10 @@ def gemini_analyze_lot_photos(
     clean_items: list[dict] = []
 
     for it in raw_items:
-        if not isinstance(it, dict):
-            continue
         lbl = str(it.get("volume_label") or "").strip()[:80]
         if not lbl:
             continue
-        pub = str(it.get("publisher") or body.publisher or "").strip()[:120] or None
+        pub = _normalize_publisher_name(it.get("publisher") or body.publisher)
         key = (lbl.lower(), (pub or "").lower())
         if key in seen:
             continue
@@ -1557,6 +1755,12 @@ def gemini_analyze_lot_photos(
     for pos, item in enumerate(clean_items):
         item["position"] = pos
 
+    counts_by_photo: dict[int, int] = {}
+    for item in clean_items:
+        counts_by_photo[item["photo_index"]] = counts_by_photo.get(item["photo_index"], 0) + 1
+    breakdown = ", ".join(f"Foto {k + 1}: {v}" for k, v in sorted(counts_by_photo.items()))
+    _emit("parse", "ok", f"Detectados {len(clean_items)} tomo(s) en {len(loaded_indices)} foto(s) ({breakdown or 'sin datos'}).", progress=100)
+
     return {
         "ok": True,
         "series_title": series_title,
@@ -1565,9 +1769,110 @@ def gemini_analyze_lot_photos(
         "items": clean_items,
         "photos_analyzed": len(loaded_indices),
         "model": res["model"],
+        "fallback_used": res.get("fallback_used", False),
+        "trace": trace,
         "usage": res["usage"],
         "remaining": res["remaining"],
     }
+
+
+@router.post("/analyze-lot-photos")
+def gemini_analyze_lot_photos(
+    body: AnalyzeLotPhotosBody,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Analiza 1 a 10 fotos de un lote/pack con Gemini Vision y devuelve todos los tomos, editorial, idioma y coordenadas (x, y)."""
+    return _run_analyze_lot_photos(db, body)
+
+
+@router.post("/analyze-lot-photos/stream")
+def gemini_analyze_lot_photos_stream(
+    body: AnalyzeLotPhotosBody,
+    _=Depends(require_admin),
+):
+    """Mismo análisis multi-foto con eventos SSE en vivo para ver descarga, reintentos y errores en tiempo real."""
+    q: queue.Queue = queue.Queue()
+
+    def _worker() -> None:
+        db = SessionLocal()
+        try:
+            result = _run_analyze_lot_photos(db, body, on_event=lambda ev: q.put({"type": "event", "event": ev}))
+            q.put({"type": "result", "data": result})
+        except HTTPException as exc:
+            q.put({"type": "error", "status_code": exc.status_code, "detail": str(exc.detail)})
+        except Exception as exc:
+            q.put({"type": "error", "status_code": 500, "detail": str(exc)[:300]})
+        finally:
+            db.close()
+            q.put(None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+    def _gen():
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/health-check")
+def gemini_health_check(
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Prueba preguntas fáciles en vivo contra los principales modelos de tu API Key para ver cuáles responden 200 OK."""
+    ensure_gemini_tables(db)
+    row = _fetch_profile_row(db)
+    if row is None or not (row[2] or "").strip():
+        raise HTTPException(status_code=400, detail="Primero configura tu API Key de Gemini.")
+    api_key = str(row[2]).strip()
+    test_models = [
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3-flash-preview",
+        "gemini-4-hydrogen",
+    ]
+    results: list[dict] = []
+    recommended: str | None = None
+
+    for m in test_models:
+        t0 = time.perf_counter()
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                r = client.post(
+                    f"{GEMINI_API_BASE}/models/{m}:generateContent",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json={
+                        "contents": [{"role": "user", "parts": [{"text": "Responde exactamente la palabra OK"}]}],
+                        "generationConfig": {"maxOutputTokens": 32, "temperature": 0},
+                    },
+                )
+            ms = int((time.perf_counter() - t0) * 1000)
+            if r.status_code == 200:
+                cands = r.json().get("candidates") or []
+                parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                reply = " ".join(str(p.get("text", "")) for p in parts if not p.get("thought")).strip()
+                ok = bool(reply)
+                item = {"model": m, "ok": ok, "status_code": 200, "latency_ms": ms, "reply": reply[:40], "detail": "OK" if ok else "Respondió vacío"}
+                if ok and recommended is None:
+                    recommended = m
+            else:
+                item = {"model": m, "ok": False, "status_code": r.status_code, "latency_ms": ms, "reply": "", "detail": _extract_google_error(r)[:180]}
+        except Exception as exc:
+            ms = int((time.perf_counter() - t0) * 1000)
+            item = {"model": m, "ok": False, "status_code": 0, "latency_ms": ms, "reply": "", "detail": f"Timeout/red: {str(exc)[:140]}"}
+        results.append(item)
+
+    return {"ok": True, "recommended_model": recommended, "results": results}
 
 
 @router.post("/enrich-series")
@@ -1610,6 +1915,7 @@ def gemini_enrich_series(
         use_google_search=True,
         temperature=0.25,
         max_output_tokens=2048,
+        prefer_fast=True,
     )
     try:
         parsed = _extract_json_payload(res["text"])
@@ -1651,6 +1957,7 @@ def gemini_enrich_series(
         "series_info": series_info,
         "author": str(parsed.get("author") or "").strip() or None,
         "model": res["model"],
+        "trace": res.get("trace", []),
         "usage": res["usage"],
         "remaining": res["remaining"],
     }
@@ -1676,26 +1983,29 @@ def gemini_buscalibre_lookup(
         vols = ["Tomo único"]
 
     prompt = (
-        f"Busca en site:buscalibre.cl el precio actual en pesos chilenos (CLP) y el link directo de producto "
+        f"Estima/busca el precio retail actual en pesos chilenos (CLP) en Buscalibre Chile (buscalibre.cl) "
+        f"y link directo (solo si lo confirmas vía búsqueda; si no, usa null en ref_url) "
         f"para la serie '{body.title}' (editorial: '{body.publisher or ''}') en estos tomos: {', '.join(vols)}.\n"
+        "Referencia de mercado Chile: Ivrea Arg ~$11.990, Panini Mex ~$11.990, Norma/Planeta ~$14.990, VIZ/Kodansha ~$15.990-$16.990, Image/DC/Marvel ~$18.990-$19.990.\n"
         "Responde EXCLUSIVAMENTE un JSON válido con esta forma:\n"
-        '{"items":[{"volume_label":"Tomo 1","ref_price":11990,"ref_url":"https://www.buscalibre.cl/libro-.../p/...","note":"ok"}]}\n'
-        "Si no encuentras el precio exacto de un tomo, usa null en ref_price y null en ref_url."
+        '{"items":[{"volume_label":"Tomo 1","ref_price":11990,"ref_url":null,"note":"estimado"}]}'
     )
     res = call_gemini_core(
         db,
         parts=[{"text": prompt}],
         system_instruction=(
             "Eres un investigador de precios retail en Buscalibre Chile. "
-            "Usa Google Search grounding para consultar precios reales en CLP en buscalibre.cl. "
-            "Nunca inventes una URL /p/ si no apareció en la búsqueda; devuelve null en ese caso. Solo JSON válido."
+            "Si cuentas con Google Search, verifica precios y URLs reales en buscalibre.cl; "
+            "si no, entrega tu mejor estimación CLP realista según editorial y formato (y usa null en ref_url). Solo JSON válido."
         ),
         title=f"Buscalibre: {body.title[:45]} ({len(vols)} tomo/s)",
         prompt_preview=prompt[:200],
         model=body.model,
+        response_mime_type="application/json",
         use_google_search=True,
         temperature=0.2,
         max_output_tokens=3072,
+        prefer_fast=True,
     )
     try:
         parsed = _extract_json_payload(res["text"])
@@ -1754,7 +2064,9 @@ def gemini_buscalibre_lookup(
         "affiliate_id": aff_id,
         "items": out_items,
         "grounding_buscalibre_urls": [ensure_buscalibre_affiliate_url(u, aff_id) for u in grounding_bl[:15]],
+        "used_google_search": res.get("used_google_search", False),
         "model": res["model"],
+        "trace": res.get("trace", []),
         "usage": res["usage"],
         "remaining": res["remaining"],
     }
@@ -1825,11 +2137,13 @@ def gemini_generate_description(
         model=body.model,
         temperature=0.55,
         max_output_tokens=2048,
+        prefer_fast=True,
     )
     return {
         "ok": True,
         "description": res["text"].strip(),
         "model": res["model"],
+        "trace": res.get("trace", []),
         "usage": res["usage"],
         "remaining": res["remaining"],
     }
@@ -1901,11 +2215,13 @@ def gemini_suggest_reply(
         model=body.model,
         temperature=0.55,
         max_output_tokens=1024,
+        prefer_fast=True,
     )
     return {
         "ok": True,
         "reply": res["text"].strip(),
         "model": res["model"],
+        "trace": res.get("trace", []),
         "usage": res["usage"],
         "remaining": res["remaining"],
     }
