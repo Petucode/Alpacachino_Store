@@ -332,6 +332,9 @@ export default function ProductosTab() {
   const [pagina, setPagina] = useState(1);
   const [aviso, setAviso] = useState<{ tono: "ok" | "error" | "atencion"; texto: string } | null>(null);
   const [vendiendoId, setVendiendoId] = useState<string | null>(null);
+  const [ventaModal, setVentaModal] = useState<ProductoAdmin | null>(null);
+  const [ventaRateBuyer, setVentaRateBuyer] = useState(true);
+  const [ventaBuyerName, setVentaBuyerName] = useState("");
   const [sincronizandoVendidos, setSincronizandoVendidos] = useState(false);
   // null = formulario cerrado; "nuevo" = crear; si no, el id del producto en edición.
   const [formulario, setFormulario] = useState<null | "nuevo" | ProductoAdmin>(null);
@@ -375,13 +378,20 @@ export default function ProductosTab() {
   });
 
   const marcarVendido = useMutation({
-    mutationFn: async (p: ProductoAdmin) => {
-      setVendiendoId(p.id);
-      const res = await api.post(`/products/admin/${p.id}/mark-sold`);
+    mutationFn: async (args: { p: ProductoAdmin; rate_buyer: boolean; buyer_name: string | null }) => {
+      setVendiendoId(args.p.id);
+      const res = await api.post(`/products/admin/${args.p.id}/mark-sold`, {
+        rate_buyer: args.rate_buyer,
+        buyer_name: args.buyer_name,
+        rating_stars: 5,
+      });
       return res.data as {
         ok: boolean;
         sku: string;
         title: string;
+        rate_buyer?: boolean;
+        buyer_name?: string | null;
+        rating_stars?: number;
         channels?: {
           marketplace?: Array<{ sku: string; status: string }>;
           instagram?: Array<{ sku: string; status: string }>;
@@ -392,10 +402,17 @@ export default function ProductosTab() {
     },
     onSuccess: (res) => {
       setVendiendoId(null);
+      setVentaModal(null);
+      setVentaBuyerName("");
+      setVentaRateBuyer(true);
       refrescar();
       const partes = ["desactivado en la tienda web (stock 0)"];
       if ((res.channels?.marketplace?.length ?? 0) > 0) {
-        partes.push("en cola para marcar como VENDIDO en Facebook Marketplace");
+        partes.push(
+          res.rate_buyer !== false
+            ? `en cola para marcar como VENDIDO y calificar ${res.rating_stars ?? 5}★ al comprador en Facebook Marketplace${res.buyer_name ? ` (${res.buyer_name})` : ""}`
+            : "en cola para marcar como VENDIDO en Facebook Marketplace"
+        );
       }
       if ((res.channels?.instagram?.length ?? 0) > 0) {
         partes.push("en cola para ELIMINARSE de Instagram");
@@ -716,13 +733,9 @@ export default function ProductosTab() {
                           className="btn !border !border-emerald-600/30 !bg-emerald-500/10 !px-3 !py-1.5 !text-emerald-700 hover:!bg-emerald-500/20"
                           disabled={marcarVendido.isPending}
                           onClick={() => {
-                            const ok = window.confirm(
-                              `¿Marcar «${p.title}» (${p.sku}) como VENDIDO?\n\n` +
-                                "• Tienda web: se desactiva y su stock queda en 0.\n" +
-                                "• Facebook Marketplace: se marcará como vendido.\n" +
-                                "• Instagram y Página FB: se eliminará la publicación."
-                            );
-                            if (ok) marcarVendido.mutate(p);
+                            setVentaRateBuyer(true);
+                            setVentaBuyerName("");
+                            setVentaModal(p);
                           }}
                         >
                           {vendiendoId === p.id ? "⏳ Vendiendo…" : "🏷️ Vendido"}
@@ -745,6 +758,96 @@ export default function ProductosTab() {
       )}
 
       <Paginacion pagina={pagina} totalPaginas={totalPaginas} onCambio={setPagina} />
+
+      {ventaModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => !marcarVendido.isPending && setVentaModal(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-humo bg-superficie p-5 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div>
+              <h3 className="font-display text-lg font-extrabold text-tinta">
+                🏷️ Confirmar producto vendido
+              </h3>
+              <p className="mt-1 text-sm text-tinta-suave">
+                <span className="font-semibold text-tinta">{ventaModal.title}</span> ({ventaModal.sku})
+              </p>
+            </div>
+
+            <ul className="space-y-1 rounded-xl border border-humo bg-nube/60 p-3 text-xs text-tinta-suave">
+              <li>• <strong className="text-tinta">Tienda web:</strong> se desactiva y stock queda en 0.</li>
+              <li>• <strong className="text-tinta">Facebook Marketplace:</strong> se marca como vendido.</li>
+              <li>• <strong className="text-tinta">Instagram y Página FB:</strong> se elimina la publicación.</li>
+              <li>• <strong className="text-tinta">Google Drive:</strong> se mueve a la carpeta Vendidos.</li>
+            </ul>
+
+            <label className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={ventaRateBuyer}
+                onChange={(e) => setVentaRateBuyer(e.target.checked)}
+              />
+              <span>
+                <strong className="text-tinta block">
+                  ⭐ Calificar automáticamente con 5 estrellas al comprador en Facebook Marketplace
+                </strong>
+                <span className="text-tinta-suave">
+                  El bot elegirá «Sí, en Facebook», seleccionará al comprador, marcará 5★ + destacados positivos y enviará la calificación. Si no hay comprador en Messenger, omite este paso sin bloquear la venta.
+                </span>
+              </span>
+            </label>
+
+            {ventaRateBuyer && (
+              <div>
+                <label htmlFor="venta-buyer-name" className="block text-xs font-bold text-tinta-suave mb-1">
+                  Nombre del comprador en Facebook (opcional)
+                </label>
+                <input
+                  id="venta-buyer-name"
+                  type="text"
+                  maxLength={120}
+                  value={ventaBuyerName}
+                  onChange={(e) => setVentaBuyerName(e.target.value)}
+                  placeholder="Ej: Juan Pérez"
+                  className="campo w-full !py-2 !text-sm"
+                />
+                <p className="mt-1 text-[11px] text-tinta-suave">
+                  Si lo dejas vacío, el bot calificará automáticamente al último comprador que escribió por este anuncio en Messenger.
+                </p>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={marcarVendido.isPending}
+                onClick={() => setVentaModal(null)}
+                className="btn btn-secundario !px-4 !py-2 text-xs"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={marcarVendido.isPending}
+                onClick={() =>
+                  marcarVendido.mutate({
+                    p: ventaModal,
+                    rate_buyer: ventaRateBuyer,
+                    buyer_name: ventaBuyerName.trim() || null,
+                  })
+                }
+                className="btn !border !border-emerald-600 !bg-emerald-600 !px-4 !py-2 text-xs font-bold text-white hover:!bg-emerald-700 disabled:opacity-60"
+              >
+                {marcarVendido.isPending ? "⏳ Procesando…" : "🏷️ Confirmar vendido"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {aviso && (
         <div className="fixed bottom-4 right-4 z-50 max-w-md shadow-xl">

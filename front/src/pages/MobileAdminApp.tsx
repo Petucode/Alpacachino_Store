@@ -1303,7 +1303,10 @@ export default function MobileAdminApp() {
   const marcarVendido = useMutation({
     mutationFn: async (p: ProductoAdmin) => {
       setVendiendoId(p.id);
-      const res = await api.post(`/products/admin/${p.id}/mark-sold`);
+      const res = await api.post(`/products/admin/${p.id}/mark-sold`, {
+        rate_buyer: true,
+        rating_stars: 5,
+      });
       return res.data as {
         sku: string;
         title: string;
@@ -1335,7 +1338,7 @@ export default function MobileAdminApp() {
     const ok = window.confirm(
       `¿Marcar «${p.title}» (${p.sku}) como VENDIDO?\n\n` +
         "• Web: stock 0 y desactivado\n" +
-        "• FB Marketplace: marcar vendido\n" +
+        "• FB Marketplace: marcar vendido y calificar 5★ al comprador\n" +
         "• IG y Pág. FB: eliminar publicación\n" +
         "• Drive: mover a Vendidos",
     );

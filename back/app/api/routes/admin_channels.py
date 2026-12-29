@@ -934,10 +934,13 @@ def mark_skus_sold(db: Session, items: list[dict]) -> dict:
         if not sku:
             continue
 
-        # 1. Facebook Marketplace -> marcar como vendido
+        # 1. Facebook Marketplace -> marcar como vendido (+ calificar comprador 5★)
         mp_info = rows.get((sku, "marketplace"))
         if mp_info and mp_info.get("status") not in ("sold", "deleted"):
             try:
+                rate_buyer = bool(it.get("rate_buyer", True))
+                buyer_name = str(it.get("buyer_name") or "").strip() or None
+                rating_stars = max(1, min(5, int(it.get("rating_stars") or 5)))
                 pc_on = _enqueue_bridge_command(
                     db,
                     "MP_MARK_SOLD",
@@ -946,10 +949,18 @@ def mark_skus_sold(db: Session, items: list[dict]) -> dict:
                         "title": title,
                         "url": mp_info.get("url"),
                         "external_id": mp_info.get("external_id"),
+                        "rate_buyer": rate_buyer,
+                        "buyer_name": buyer_name,
+                        "rating_stars": rating_stars,
                     },
                 )
                 if pc_on:
                     out["pc_online"] = True
+                if rate_buyer:
+                    who = f" ({buyer_name})" if buyer_name else ""
+                    mp_note = f"Marcando como vendido y calificando {rating_stars}★ al comprador{who} en Marketplace (bot PC)"
+                else:
+                    mp_note = "Marcando como vendido en Marketplace (bot PC)"
                 _upsert(
                     db,
                     sku,
@@ -957,9 +968,9 @@ def mark_skus_sold(db: Session, items: list[dict]) -> dict:
                     external_id=mp_info.get("external_id"),
                     url=mp_info.get("url"),
                     status="sold_queued",
-                    note="Marcando como vendido en Marketplace (bot PC)",
+                    note=mp_note,
                 )
-                out["marketplace"].append({"sku": sku, "status": "sold_queued"})
+                out["marketplace"].append({"sku": sku, "status": "sold_queued", "rate_buyer": rate_buyer, "rating_stars": rating_stars})
             except Exception as exc:  # noqa: BLE001
                 out["failed"].append({"sku": sku, "channel": "marketplace", "error": str(exc)[:200]})
 

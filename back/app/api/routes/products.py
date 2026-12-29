@@ -5,7 +5,10 @@ import logging
 import uuid
 
 import httpx
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from typing import Optional
+
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session, joinedload
 
@@ -1372,13 +1375,20 @@ def delete_product(
         pass
 
 
+class MarkSoldBody(BaseModel):
+    rate_buyer: bool = True
+    buyer_name: Optional[str] = Field(default=None, max_length=120)
+    rating_stars: int = Field(default=5, ge=1, le=5)
+
+
 @router.post("/admin/{product_id}/mark-sold")
 def mark_product_sold(
     product_id: str,
+    body: Optional[MarkSoldBody] = Body(default=None),
     db: Session = Depends(get_db),
     _=Depends(require_admin),
 ):
-    """Marca un producto como vendido: desactiva en web (stock 0), marca vendido en Marketplace y elimina en Instagram."""
+    """Marca un producto como vendido: desactiva en web (stock 0), marca vendido en Marketplace (y califica 5★ al comprador) y elimina en Instagram."""
     try:
         pid = uuid.UUID(product_id)
     except ValueError:
@@ -1387,6 +1397,10 @@ def mark_product_sold(
     product = db.get(Product, pid)
     if not product:
         raise HTTPException(404, "Producto no encontrado")
+
+    rate_buyer = True if body is None else bool(body.rate_buyer)
+    buyer_name = (body.buyer_name or "").strip() or None if body is not None else None
+    rating_stars = 5 if body is None else int(body.rating_stars)
 
     product.is_active = False
     if product.inventory:
@@ -1404,7 +1418,18 @@ def mark_product_sold(
     try:
         from app.api.routes.admin_channels import mark_skus_sold
 
-        ch_res = mark_skus_sold(db, [{"sku": sku_sold, "title": title_sold}])
+        ch_res = mark_skus_sold(
+            db,
+            [
+                {
+                    "sku": sku_sold,
+                    "title": title_sold,
+                    "rate_buyer": rate_buyer,
+                    "buyer_name": buyer_name,
+                    "rating_stars": rating_stars,
+                }
+            ],
+        )
     except Exception as exc:  # noqa: BLE001 - nunca bloquear la venta en tienda
         db.rollback()
         ch_res["failed"].append({"sku": sku_sold, "channel": "sync", "error": str(exc)[:200]})
@@ -1421,6 +1446,9 @@ def mark_product_sold(
         "id": str(product.id),
         "sku": sku_sold,
         "title": title_sold,
+        "rate_buyer": rate_buyer,
+        "buyer_name": buyer_name,
+        "rating_stars": rating_stars,
         "channels": ch_res,
     }
 
