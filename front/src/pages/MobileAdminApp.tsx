@@ -297,6 +297,7 @@ function MobileProductEditor({
   const [b, setB] = useState<BorradorMovil>(producto ? aBorrador(producto) : BORRADOR_VACIO);
   const [extraImages, setExtraImages] = useState<string[]>(producto?.extra_images ?? []);
   const [lotItems, setLotItems] = useState<TomoLote[]>(producto?.lot_items ?? []);
+  const [sellSeparately, setSellSeparately] = useState<boolean>(producto?.sell_separately ?? true);
   const [syncFacebook, setSyncFacebook] = useState(true);
   const [syncInstagram, setSyncInstagram] = useState(true);
   const [syncYapo, setSyncYapo] = useState(true);
@@ -493,6 +494,7 @@ function MobileProductEditor({
       price: precio,
       category_id: b.category_id || null,
       cover_url: b.cover_url.trim() || null,
+      sell_separately: sellSeparately,
     };
 
     const seriesInfoPayload = {
@@ -850,6 +852,8 @@ function MobileProductEditor({
               coverUrl={vistaPrevia ?? producto?.original_cover_url ?? (b.cover_url || null)}
               items={lotItems}
               onChange={setLotItems}
+              sellSeparately={sellSeparately}
+              onChangeSellSeparately={setSellSeparately}
               onAplicarPrecioLote={(nuevoPrecio) =>
                 setB((prev) => ({ ...prev, price: String(Math.round(nuevoPrecio)) }))
               }

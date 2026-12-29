@@ -21,6 +21,7 @@ interface Product {
   price: number;
   cover_url: string | null;
   extra_images?: string[];
+  sell_separately?: boolean;
   lot_items?: {
     id?: number;
     volume_label: string;
@@ -327,6 +328,15 @@ export default function ProductDetail() {
                   {producto.lot_items.filter((t) => !t.is_sold).length} de {producto.lot_items.length} disponibles
                 </span>
               </div>
+              {producto.sell_separately === false ? (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs font-bold text-amber-800">
+                  📦 Solo se vende el lote completo — No se venden tomos por separado.
+                </div>
+              ) : producto.lot_items.length > 1 ? (
+                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs font-semibold text-emerald-800">
+                  🧩 Disponibles juntos en pack o por separado.
+                </div>
+              ) : null}
               <ul className="divide-y divide-humo text-sm">
                 {producto.lot_items.map((t, idx) => (
                   <li key={`${t.volume_label}-${t.id ?? idx}`} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
@@ -357,7 +367,7 @@ export default function ProductDetail() {
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {Number(t.unit_price) > 0 && (
+                      {Number(t.unit_price) > 0 && producto.sell_separately !== false && (
                         <span className={`font-semibold ${t.is_sold ? "line-through text-tinta-suave" : "text-morado-texto"}`}>
                           {clp(Number(t.unit_price))}
                         </span>

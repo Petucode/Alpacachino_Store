@@ -661,6 +661,21 @@ export default function ProductosTab() {
                               📚 {(p.lot_items ?? []).filter((t) => !t.is_sold).length}/{(p.lot_items ?? []).length} tomos disp.
                             </span>
                           )}
+                          {p.sell_separately === false ? (
+                            <span
+                              title="Solo se vende el lote completo (no se venden tomos por separado)"
+                              className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-bold text-amber-700"
+                            >
+                              📦 Solo lote
+                            </span>
+                          ) : (p.lot_items?.length ?? 0) > 1 ? (
+                            <span
+                              title="Los tomos se pueden vender juntos o por separado"
+                              className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700"
+                            >
+                              🧩 Separables
+                            </span>
+                          ) : null}
                           {p.channels?.marketplace?.status === "published" && (
                             <span
                               title="Clics / Guardados / Compartidos en Facebook Marketplace"
@@ -768,6 +783,7 @@ function FormularioProducto({
   const [b, setB] = useState<Borrador>(producto ? aBorrador(producto) : VACIO);
   const [extraImages, setExtraImages] = useState<string[]>(producto?.extra_images ?? []);
   const [lotItems, setLotItems] = useState<TomoLote[]>(producto?.lot_items ?? []);
+  const [sellSeparately, setSellSeparately] = useState<boolean>(producto?.sell_separately ?? true);
   const [absorbedProducts, setAbsorbedProducts] = useState<
     Array<{
       id: string;
@@ -1092,6 +1108,7 @@ function FormularioProducto({
       price: precio,
       category_id: b.category_id || null,
       cover_url: b.cover_url.trim() || null,
+      sell_separately: sellSeparately,
     };
 
     const seriesInfoPayload = {
@@ -1254,6 +1271,7 @@ function FormularioProducto({
                   publisher: b.publisher.trim() || null,
                   price: Number(b.price) || 0,
                   lot_items: lotItems,
+                  sell_separately: sellSeparately,
                   series_info: seriesInfo,
                   ref_total_price: producto?.ref_total_price ?? null,
                   savings_percent: producto?.savings_percent ?? null,
@@ -1493,6 +1511,8 @@ function FormularioProducto({
         ].filter(Boolean)}
         items={lotItems}
         onChange={setLotItems}
+        sellSeparately={sellSeparately}
+        onChangeSellSeparately={setSellSeparately}
         onDetectarTodosLosTomos={absorbedProducts.length > 0 ? detectarTodosLosTomos : undefined}
         onAplicarPrecioLote={(nuevoPrecio) => setB((prev) => ({ ...prev, price: String(Math.round(nuevoPrecio)) }))}
         onAplicarEditorialLote={(nuevaEd) => setB((prev) => ({ ...prev, publisher: nuevaEd }))}

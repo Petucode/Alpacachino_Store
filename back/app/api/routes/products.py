@@ -605,6 +605,7 @@ def _product_out(
         ref_volumes_count=ref_m["ref_volumes_count"],
         series_info=series_info,
         is_active=p.is_active,
+        sell_separately=bool(getattr(p, "sell_separately", True)),
         created_at=p.created_at,
     )
 
@@ -1202,7 +1203,7 @@ def update_product(
     db.refresh(product)
 
     cover_changed = (old_cover != product.cover_url or gallery_changed)
-    any_change = cover_changed or lot_items_changed or series_info_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url"))
+    any_change = cover_changed or lot_items_changed or series_info_changed or any(k in data for k in ("title", "publisher", "price", "description", "cover_url", "sell_separately"))
     if sync_facebook and any_change:
         try:
             from app.api.routes.admin_channels import sync_product_edit_to_facebook

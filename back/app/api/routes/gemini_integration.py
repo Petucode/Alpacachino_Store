@@ -1576,6 +1576,7 @@ class GenerateDescriptionBody(BaseModel):
     ref_total_price: Optional[int] = Field(default=None, ge=0)
     savings_percent: Optional[int] = Field(default=None, ge=0)
     current_description: Optional[str] = None
+    sell_separately: bool = True
     model: Optional[str] = Field(default=None, max_length=100)
 
 
@@ -2089,7 +2090,7 @@ def gemini_generate_description(
         cond = str(it.get("condition") or "Buen estado").strip()
         det = str(it.get("details") or "").strip()
         meta = f" ({pub})" if pub else ""
-        p_txt = f" — ${up:,}".replace(",", ".") if up > 0 else ""
+        p_txt = f" — ${up:,}".replace(",", ".") if (up > 0 and (body.sell_separately or len(avail) <= 1)) else ""
         d_txt = f" [{cond}: {det}]" if det else (f" [{cond}]" if cond != "Buen estado" else "")
         vol_lines.append(f"• {lbl}{meta}{p_txt}{d_txt}")
 
@@ -2104,6 +2105,12 @@ def gemini_generate_description(
         f"Editorial: {body.publisher or 'No especificada'}",
         f"Precio total lote: ${price_clp:,} CLP".replace(",", ".") if price_clp > 0 else "",
     ]
+    if len(avail) > 1 or not body.sell_separately:
+        ctx_parts.append(
+            "MODALIDAD DE VENTA: Disponibles juntos o por separado."
+            if body.sell_separately
+            else "MODALIDAD DE VENTA: SOLO LOTE COMPLETO (NO se venden tomos por separado)."
+        )
     if vol_lines:
         ctx_parts.append("Tomos disponibles:\n" + "\n".join(vol_lines))
     if sold_count:
@@ -2122,7 +2129,12 @@ def gemini_generate_description(
         "- Empieza en la primera línea con `[Santiago]`.\n"
         "- Tono cercano, confiable y profesional de coleccionista en Chile (sin exagerar ni sonar spam).\n"
         "- Si hay tomos listados, incluye una sección clara `Detalle por tomo:` con solo los disponibles.\n"
-        "- Si hay referencia Buscalibre en los datos, destaca el ahorro en una línea.\n"
+        + (
+            "- Indica claramente que se vende SOLO el lote completo y NO se separan tomos (no pongas precios individuales por tomo).\n"
+            if not body.sell_separately
+            else ""
+        )
+        + "- Si hay referencia Buscalibre en los datos, destaca el ahorro en una línea.\n"
         "- Si hay sinopsis en los datos, incluye un bloque breve `Sobre la serie:`.\n"
         "- Menciona entregas en estaciones de Metro de Santiago y envíos a todo Chile vía Blue Express y Starken.\n"
         "- Termina con 5 hashtags relevantes en una línea.\n"
@@ -2161,14 +2173,14 @@ def gemini_suggest_reply(
         try:
             row = db.execute(
                 text(
-                    "SELECT p.id, p.title, p.price, p.publisher, p.is_active, COALESCE(i.quantity, 0) "
+                    "SELECT p.id, p.title, p.price, p.publisher, p.is_active, COALESCE(i.quantity, 0), COALESCE(p.sell_separately, true) "
                     "FROM products p LEFT JOIN inventory i ON i.product_id = p.id "
                     "WHERE p.sku = :sku LIMIT 1"
                 ),
                 {"sku": body.product_sku.strip()},
             ).fetchone()
             if row:
-                pid, ptitle, pprice, ppub, pactive, pqty = row
+                pid, ptitle, pprice, ppub, pactive, pqty, psell_sep = row
                 avail_vols = [
                     r[0]
                     for r in db.execute(
@@ -2177,9 +2189,10 @@ def gemini_suggest_reply(
                     ).fetchall()
                 ]
                 status_txt = "DISPONIBLE" if (pactive and int(pqty) > 0) else "VENDIDO / AGOTADO"
+                mod_txt = "Se venden juntos o por separado" if psell_sep else "SOLO LOTE COMPLETO (NO se venden por separado)"
                 product_ctx = (
                     f"Datos reales en tienda ({body.product_sku}): {ptitle} | Editorial: {ppub or '-'} | "
-                    f"Precio: ${int(float(pprice or 0)):,} CLP | Estado: {status_txt} (stock {int(pqty)})".replace(",", ".")
+                    f"Precio: ${int(float(pprice or 0)):,} CLP | Estado: {status_txt} (stock {int(pqty)}) | Modalidad: {mod_txt}".replace(",", ".")
                 )
                 if avail_vols:
                     product_ctx += f" | Tomos disponibles: {', '.join(avail_vols)}"

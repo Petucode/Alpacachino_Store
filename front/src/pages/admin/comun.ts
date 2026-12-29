@@ -109,6 +109,7 @@ export interface ProductoAdmin {
   inventory_reserved: number;
   available_stock: number;
   is_active: boolean;
+  sell_separately?: boolean;
 }
 
 export interface Pagina<T> {

@@ -157,6 +157,7 @@ def _caption_for(product: Product, db: Session | None = None) -> str:
             include_info = (si is not None) and bool(si.get("include_series_info_in_desc", True))
 
             available_lots = [it for it in lots if not bool(it.get("is_sold"))]
+            sell_sep = bool(getattr(product, "sell_separately", True))
             if available_lots:
                 lines = ["Detalle por tomo:"]
                 for it in available_lots:
@@ -168,7 +169,7 @@ def _caption_for(product: Product, db: Session | None = None) -> str:
                     det = (it.get("details") or "").strip()
                     meta = [x for x in (pub, lang if lang and lang.lower() != "español" else "") if x]
                     pub_str = f" ({' · '.join(meta)})" if meta else ""
-                    p_str = f" — ${up:,}".replace(",", ".") if up > 0 else ""
+                    p_str = f" — ${up:,}".replace(",", ".") if (up > 0 and (sell_sep or len(available_lots) <= 1)) else ""
                     if det:
                         st_str = f" ({cond}: {det})"
                     elif cond and cond != "Buen estado":
@@ -176,7 +177,15 @@ def _caption_for(product: Product, db: Session | None = None) -> str:
                     else:
                         st_str = ""
                     lines.append(f"• {lbl}{pub_str}{p_str}{st_str}")
+                if len(available_lots) > 1:
+                    lines.append(
+                        "✅ Modalidad de venta: disponibles juntos o por separado."
+                        if sell_sep
+                        else "⚠️ Modalidad de venta: SOLO lote completo (no se venden tomos por separado)."
+                    )
                 lot_block = "\n".join(lines)
+            elif not sell_sep and not any(k in desc.lower() for k in ("solo lote completo", "no se venden", "no se separa")):
+                extra_blocks.append("⚠️ Modalidad de venta: SOLO lote completo (no se venden tomos por separado).")
 
             if include_ref and lots and "Referencia Buscalibre:" not in desc:
                 rm = compute_ref_metrics(int(product.price or 0), product.title, product.publisher, lots)

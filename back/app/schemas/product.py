@@ -89,6 +89,7 @@ class ProductCreate(BaseModel):
     publish_yapo: bool = False
     publish_pulga: bool = False
     absorb_product_ids: list[str] = Field(default_factory=list)
+    sell_separately: bool = True
 
 
 class ProductUpdate(BaseModel):
@@ -101,6 +102,7 @@ class ProductUpdate(BaseModel):
     cover_url: Optional[str] = Field(default=None, max_length=500)
     category_id: Optional[uuid.UUID] = None
     is_active: Optional[bool] = None
+    sell_separately: Optional[bool] = None
     extra_images: Optional[list[str]] = None
     lot_items: Optional[list[LotItemIn]] = None
     series_info: Optional[SeriesInfoIn] = None
@@ -141,6 +143,7 @@ class ProductOut(BaseModel):
     ref_volumes_count: int = 0
     series_info: Optional[SeriesInfoOut] = None
     is_active: bool
+    sell_separately: bool = True
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
