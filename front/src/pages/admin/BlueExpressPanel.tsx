@@ -49,7 +49,7 @@ export function BlueExpressIntegrationCard({
     sender_phone: "",
     sender_region: "Región Metropolitana",
     sender_commune: "Las Condes",
-    sender_address: "",
+    sender_address: "Punto Blue Express · Av. Apoquindo 7068, Loc K, 7571727 Las Condes, Región Metropolitana",
   });
 
   const { data } = useQuery({
@@ -69,7 +69,8 @@ export function BlueExpressIntegrationCard({
       sender_phone: c.sender_phone ?? "",
       sender_region: c.sender_region ?? "Región Metropolitana",
       sender_commune: c.sender_commune ?? "Las Condes",
-      sender_address: c.sender_address ?? "",
+      sender_address:
+        c.sender_address || "Punto Blue Express · Av. Apoquindo 7068, Loc K, 7571727 Las Condes, Región Metropolitana",
     });
   }, [data?.config?.account_email, data?.config?.sender_name, data?.config?.sender_rut, data?.config?.sender_phone, data?.config?.sender_address]);
 
@@ -236,13 +237,16 @@ export function BlueExpressIntegrationCard({
             </div>
             <div>
               <label className="block text-[10px] font-bold uppercase text-tinta-suave mb-1">
-                Dirección origen
+                Punto Blue Express de origen (remitente)
               </label>
               <input
                 className="campo !py-1.5 !text-xs"
                 value={form.sender_address}
                 onChange={(e) => setForm((p) => ({ ...p, sender_address: e.target.value }))}
               />
+              <p className="mt-1 text-[10px] text-tinta-suave">
+                Los clientes cotizan desde este punto (tu dirección personal no se muestra).
+              </p>
             </div>
           </div>
 

@@ -187,6 +187,8 @@ ALLOWED_STATUSES = {
 OFFICIAL_MAP_URL = "https://mapa-pickup.blue.cl/"
 OFFICIAL_POINTS_PAGE_URL = "https://www.blue.cl/lockers-puntos/encuentra-tu-punto"
 OFFICIAL_PORTAL_URL = "https://app.bluex.cl/"
+DEFAULT_ORIGIN_POINT_LABEL = "Punto Blue Express · Av. Apoquindo 7068, Loc K, 7571727 Las Condes, Región Metropolitana"
+DEFAULT_ORIGIN_ADDRESS = "Av. Apoquindo 7068, Loc K, 7571727 Las Condes, Región Metropolitana"
 
 _SHIPMENTS_DDL = """
 CREATE TABLE IF NOT EXISTS blue_express_shipments (
@@ -520,7 +522,7 @@ class BlueXShipmentCreate(BlueXQuoteIn):
     sender_rut: Optional[str] = Field(default=None, max_length=30)
     sender_phone: Optional[str] = Field(default=None, max_length=40)
     sender_email: Optional[str] = Field(default=None, max_length=120)
-    sender_address: Optional[str] = Field(default=None, max_length=200)
+    sender_address: Optional[str] = Field(default=DEFAULT_ORIGIN_POINT_LABEL, max_length=200)
     pickup_point_name: Optional[str] = Field(default=None, max_length=160)
     recipient_name: Optional[str] = Field(default=None, max_length=120)
     recipient_rut: Optional[str] = Field(default=None, max_length=30)
@@ -671,13 +673,13 @@ def _insert_shipment(db: Session, payload: BlueXShipmentCreate, *, is_admin: boo
         ),
         {
             "code": code,
-            "o_reg": payload.origin_region.strip(),
-            "o_com": payload.origin_commune.strip(),
+            "o_reg": payload.origin_region.strip() if is_admin else "Región Metropolitana",
+            "o_com": payload.origin_commune.strip() if is_admin else "Las Condes",
             "s_name": (payload.sender_name or "").strip() or None,
             "s_rut": (payload.sender_rut or "").strip() or None,
             "s_phone": (payload.sender_phone or "").strip() or None,
             "s_email": (payload.sender_email or "").strip() or None,
-            "s_addr": (payload.sender_address or "").strip() or None,
+            "s_addr": (payload.sender_address or "").strip() or DEFAULT_ORIGIN_POINT_LABEL,
             "d_reg": payload.dest_region.strip(),
             "d_com": payload.dest_commune.strip(),
             "del_type": q["delivery_type"],
@@ -730,7 +732,12 @@ def bluex_meta():
         "rates_punto_blue": BASE_RATES_PUNTO,
         "home_delivery_surcharge": HOME_DELIVERY_SURCHARGE,
         "estimated_days": ESTIMATED_DAYS_MAP,
-        "default_origin": {"region": "Región Metropolitana", "commune": "Las Condes"},
+        "default_origin": {
+            "region": "Región Metropolitana",
+            "commune": "Las Condes",
+            "point_label": DEFAULT_ORIGIN_POINT_LABEL,
+            "address": DEFAULT_ORIGIN_ADDRESS,
+        },
         "official_map_url": OFFICIAL_MAP_URL,
         "official_points_page_url": OFFICIAL_POINTS_PAGE_URL,
         "official_portal_url": OFFICIAL_PORTAL_URL,
@@ -1105,7 +1112,7 @@ class BlueXIntegrationConfigIn(BaseModel):
     sender_phone: Optional[str] = Field(default=None, max_length=40)
     sender_region: Optional[str] = Field(default="Región Metropolitana", max_length=80)
     sender_commune: Optional[str] = Field(default="Las Condes", max_length=80)
-    sender_address: Optional[str] = Field(default=None, max_length=200)
+    sender_address: Optional[str] = Field(default=DEFAULT_ORIGIN_POINT_LABEL, max_length=200)
 
 
 class BlueXApproveDraftIn(BaseModel):
@@ -1153,8 +1160,8 @@ def _get_integration_config_row(db: Session) -> dict:
         "sender_rut": row[2],
         "sender_phone": row[3],
         "sender_region": row[4],
-        "sender_commune": row[5],
-        "sender_address": row[6],
+        "sender_commune": row[5] or "Las Condes",
+        "sender_address": row[6] or DEFAULT_ORIGIN_POINT_LABEL,
         "portal_url": row[7] or OFFICIAL_PORTAL_URL,
         "session_status": row[8] or "disconnected",
         "last_login_at": row[9].isoformat() if row[9] else None,
@@ -1232,7 +1239,7 @@ def bluex_integration_update_config(
             "sphone": (payload.sender_phone or "").strip() or None,
             "sreg": (payload.sender_region or "Región Metropolitana").strip(),
             "scom": (payload.sender_commune or "Las Condes").strip(),
-            "saddr": (payload.sender_address or "").strip() or None,
+            "saddr": (payload.sender_address or "").strip() or DEFAULT_ORIGIN_POINT_LABEL,
         },
     )
     db.commit()
@@ -1281,7 +1288,7 @@ def bluex_integration_test_draft(
             sender_rut=cfg.get("sender_rut"),
             sender_phone=cfg.get("sender_phone"),
             sender_email=cfg.get("account_email"),
-            sender_address=cfg.get("sender_address"),
+            sender_address=cfg.get("sender_address") or DEFAULT_ORIGIN_POINT_LABEL,
             dest_region="Región Metropolitana",
             dest_commune="Santiago",
             delivery_type="punto_blue",

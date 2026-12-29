@@ -23,10 +23,18 @@ export interface BlueXSizeMeta {
   description: string;
 }
 
+export const DEFAULT_ORIGIN_POINT =
+  "Punto Blue Express · Av. Apoquindo 7068, Loc K, 7571727 Las Condes, Región Metropolitana";
+
 export interface BlueXMeta {
   regions: BlueXRegion[];
   sizes: BlueXSizeMeta[];
-  default_origin: { region: string; commune: string };
+  default_origin: {
+    region: string;
+    commune: string;
+    point_label?: string;
+    address?: string;
+  };
 }
 
 export interface BlueXCouponFeedback {
@@ -125,7 +133,7 @@ export function formatearFichaBlueExpress(s: Partial<BlueXShipment> & { quoted_p
     : `${s.dest_street || ""} ${s.dest_number || ""}${s.dest_apartment ? `, ${s.dest_apartment}` : ""}`.trim();
   return [
     `=== ENVÍO BLUE EXPRESS (${s.code || "COTIZACIÓN"}) ===`,
-    `Origen: ${s.origin_commune || ""}, ${s.origin_region || ""}`,
+    `Origen: ${s.sender_address || DEFAULT_ORIGIN_POINT}`,
     `Destino: ${s.dest_commune || ""}, ${s.dest_region || ""}`,
     `Modalidad: ${s.delivery_type === "punto_blue" ? "Retiro en Punto Blue / Copec / Locker" : "Entrega a Domicilio"} (Servicio estándar Blue Express)`,
     `Dirección / Punto: ${destino || "—"}`,
@@ -201,7 +209,7 @@ export function imprimirEtiquetaBlueExpress(s: Partial<BlueXShipment>) {
         <div><b>${s.sender_name || "Alpacachino Store"}</b></div>
         <div>${s.sender_rut ? `RUT: ${s.sender_rut}` : ""}</div>
         <div>${s.sender_phone || ""}</div>
-        <div>${s.origin_commune || ""}, ${s.origin_region || ""}</div>
+        <div>${s.sender_address || DEFAULT_ORIGIN_POINT}</div>
       </div>
       <div style="text-align:right;">
         <div class="lbl">Paquete</div>
@@ -278,7 +286,7 @@ export default function CotizadorBlueExpress({
   const [senderRut, setSenderRut] = useState("");
   const [senderPhone, setSenderPhone] = useState("");
   const [senderEmail, setSenderEmail] = useState("");
-  const [senderAddress, setSenderAddress] = useState("");
+  const [senderAddress, setSenderAddress] = useState(DEFAULT_ORIGIN_POINT);
   const [trackingNumber, setTrackingNumber] = useState("");
   const [notes, setNotes] = useState("");
 
@@ -560,32 +568,49 @@ export default function CotizadorBlueExpress({
             1. Origen, destino y tipo de entrega
           </legend>
 
+          {modo === "cliente" ? (
+            <div className="rounded-xl border border-[#1877F2]/25 bg-[#1877F2]/5 px-4 py-3 text-xs">
+              <p className="font-bold text-[#1877F2] uppercase tracking-wide text-[10px]">
+                📍 Punto Blue Express de despacho (origen fijo)
+              </p>
+              <p className="mt-1 font-semibold text-tinta">
+                {meta?.default_origin?.point_label || DEFAULT_ORIGIN_POINT}
+              </p>
+            </div>
+          ) : (
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label className="etiqueta-campo">Región de origen</label>
+                <select
+                  className="campo"
+                  value={originRegion}
+                  onChange={(e) => {
+                    const r = e.target.value;
+                    setOriginRegion(r);
+                    const first = regions.find((x) => x.name === r)?.communes[0];
+                    if (first) setOriginCommune(first);
+                  }}
+                >
+                  {regions.map((r) => (
+                    <option key={r.name} value={r.name}>{r.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="etiqueta-campo">Comuna de origen</label>
+                <select className="campo" value={originCommune} onChange={(e) => setOriginCommune(e.target.value)}>
+                  {originCommunes.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+              </div>
+              <p className="sm:col-span-2 text-[11px] text-tinta-suave">
+                📍 Punto Blue Express preconfigurado: <b>Av. Apoquindo 7068, Loc K, Las Condes</b> (los clientes no ven tu dirección personal).
+              </p>
+            </div>
+          )}
+
           <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label className="etiqueta-campo">Región de origen</label>
-              <select
-                className="campo"
-                value={originRegion}
-                onChange={(e) => {
-                  const r = e.target.value;
-                  setOriginRegion(r);
-                  const first = regions.find((x) => x.name === r)?.communes[0];
-                  if (first) setOriginCommune(first);
-                }}
-              >
-                {regions.map((r) => (
-                  <option key={r.name} value={r.name}>{r.name}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="etiqueta-campo">Comuna de origen</label>
-              <select className="campo" value={originCommune} onChange={(e) => setOriginCommune(e.target.value)}>
-                {originCommunes.map((c) => (
-                  <option key={c} value={c}>{c}</option>
-                ))}
-              </select>
-            </div>
 
             <div>
               <label className="etiqueta-campo">Región de destino *</label>
@@ -925,8 +950,11 @@ export default function CotizadorBlueExpress({
                 <input type="email" className="campo" value={senderEmail} onChange={(e) => setSenderEmail(e.target.value)} />
               </div>
               <div className="sm:col-span-2">
-                <label className="etiqueta-campo">Dirección de origen</label>
+                <label className="etiqueta-campo">Punto Blue Express de origen (remitente)</label>
                 <input className="campo" value={senderAddress} onChange={(e) => setSenderAddress(e.target.value)} />
+                <p className="mt-1 text-[11px] text-tinta-suave">
+                  Preconfigurado en <b>Av. Apoquindo 7068, Loc K, Las Condes</b> para proteger tu dirección personal.
+                </p>
               </div>
               <div>
                 <label className="etiqueta-campo">N° Seguimiento / OT Blue Express (opcional)</label>
