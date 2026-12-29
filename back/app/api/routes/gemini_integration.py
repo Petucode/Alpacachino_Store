@@ -1559,10 +1559,17 @@ class EnrichSeriesBody(BaseModel):
     model: Optional[str] = Field(default=None, max_length=100)
 
 
+class BuscalibreVolumeIn(BaseModel):
+    volume_label: str = Field(..., min_length=1, max_length=80)
+    publisher: Optional[str] = Field(default=None, max_length=120)
+    language: Optional[str] = Field(default="Español", max_length=30)
+
+
 class BuscalibreLookupBody(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     publisher: Optional[str] = Field(default=None, max_length=120)
     volume_labels: list[str] = Field(default_factory=list)
+    volumes: list[BuscalibreVolumeIn] = Field(default_factory=list)
     model: Optional[str] = Field(default=None, max_length=100)
 
 
@@ -1964,13 +1971,61 @@ def gemini_enrich_series(
     }
 
 
+def _discover_indexed_buscalibre_urls(series_title: str, publishers: list[str]) -> list[dict]:
+    """Busca (best-effort, máximo 2 consultas cortas) URLs reales /libro-.../p/... indexadas de buscalibre.cl."""
+    import urllib.parse
+
+    clean_series = (series_title or "").split("—")[0].split(" - ")[0]
+    clean_series = re.sub(r"\b(?:tomos?|vols?\.?|vol[uú]menes?)\s*\d+.*$", "", clean_series, flags=re.IGNORECASE).strip()
+    if not clean_series:
+        return []
+
+    queries: list[str] = []
+    uniq_pubs = []
+    for p in publishers:
+        pc = re.sub(r"\b(?:arg|esp|mex|comics|editorial)\b", "", (p or ""), flags=re.IGNORECASE).strip()
+        if pc and pc.lower() not in [x.lower() for x in uniq_pubs]:
+            uniq_pubs.append(pc)
+    if uniq_pubs:
+        for pc in uniq_pubs[:2]:
+            queries.append(f"buscalibre.cl {clean_series} {pc}")
+    else:
+        queries.append(f"buscalibre.cl {clean_series}")
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "es-CL,es;q=0.9",
+    }
+    found: list[dict] = []
+    seen: set[str] = set()
+    for q in queries:
+        try:
+            with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+                r = client.get("https://espanol.search.yahoo.com/search", params={"p": q}, headers=headers)
+            if r.status_code != 200 or not r.text:
+                continue
+            for m in re.finditer(r"buscalibre\.cl%2flibro-[^\"'\s<>&/]+%2fp%2f\d+|buscalibre\.cl/libro-[^\"'\s<>&/]+/p/\d+", r.text, flags=re.IGNORECASE):
+                raw_u = urllib.parse.unquote(m.group(0))
+                full_u = raw_u if raw_u.startswith("http") else f"https://www.{raw_u.lstrip('/')}"
+                full_u = full_u.split("?")[0]
+                if full_u not in seen and "/libro-" in full_u.lower() and "/p/" in full_u.lower():
+                    seen.add(full_u)
+                    found.append({"url": full_u, "slug": full_u.split("/libro-", 1)[-1].split("/p/")[0]})
+                    if len(found) >= 15:
+                        return found
+        except Exception:
+            continue
+    return found
+
+
 @router.post("/buscalibre-lookup")
 def gemini_buscalibre_lookup(
     body: BuscalibreLookupBody,
     db: Session = Depends(get_db),
     _=Depends(require_admin),
 ):
-    """Busca precios CLP y URLs reales de buscalibre.cl por tomo usando Google Search grounding e inyecta el código de afiliado."""
+    """Busca precios CLP, URLs directas verificadas /p/ y consultas precisas por tomo en Buscalibre Chile usando Gemini."""
+    import urllib.parse
     from app.api.routes.reference_pricing import (
         build_buscalibre_search_url,
         ensure_buscalibre_affiliate_url,
@@ -1979,32 +2034,70 @@ def gemini_buscalibre_lookup(
 
     cfg = get_ref_pricing_config(db)
     aff_id = cfg.get("affiliate_id") or "eca8fc2a1ffd96a20372"
-    vols = [v.strip() for v in body.volume_labels if v and v.strip()][:25]
-    if not vols:
-        vols = ["Tomo único"]
+
+    vol_specs: list[dict] = []
+    if body.volumes:
+        for v in body.volumes[:25]:
+            lbl = (v.volume_label or "").strip()
+            if lbl:
+                vol_specs.append(
+                    {
+                        "volume_label": lbl,
+                        "publisher": (v.publisher or body.publisher or "").strip(),
+                        "language": (v.language or "Español").strip(),
+                    }
+                )
+    else:
+        for vl in body.volume_labels[:25]:
+            lbl = (vl or "").strip()
+            if lbl:
+                vol_specs.append({"volume_label": lbl, "publisher": (body.publisher or "").strip(), "language": "Español"})
+
+    if not vol_specs:
+        vol_specs = [{"volume_label": "Tomo único", "publisher": (body.publisher or "").strip(), "language": "Español"}]
+
+    pubs_in = [vs["publisher"] for vs in vol_specs if vs.get("publisher")]
+    indexed_cands = _discover_indexed_buscalibre_urls(body.title, pubs_in)
+    cand_urls_set = {c["url"].rstrip("/").lower() for c in indexed_cands}
+
+    spec_lines = [
+        f"- {vs['volume_label']} (Editorial: {vs['publisher'] or 'desconocida'} · Idioma: {vs['language']})"
+        for vs in vol_specs
+    ]
+    cands_block = ""
+    if indexed_cands:
+        cands_block = (
+            "\nEnlaces directos REALES `/p/` encontrados en índice público (úsalos en `ref_url` SOLO si coinciden exactamente con el tomo y editorial):\n"
+            + "\n".join(f"- {c['url']}" for c in indexed_cands)
+            + "\n"
+        )
 
     prompt = (
-        f"Estima/busca el precio retail actual en pesos chilenos (CLP) en Buscalibre Chile (buscalibre.cl) "
-        f"y link directo (solo si lo confirmas vía búsqueda; si no, usa null en ref_url) "
-        f"para la serie '{body.title}' (editorial: '{body.publisher or ''}') en estos tomos: {', '.join(vols)}.\n"
-        "Referencia de mercado Chile: Ivrea Arg ~$11.990, Panini Mex ~$11.990, Norma/Planeta ~$14.990, VIZ/Kodansha ~$15.990-$16.990, Image/DC/Marvel ~$18.990-$19.990.\n"
-        "Responde EXCLUSIVAMENTE un JSON válido con esta forma:\n"
-        '{"items":[{"volume_label":"Tomo 1","ref_price":11990,"ref_url":null,"note":"estimado"}]}'
+        f"Serie: '{body.title}'\nTomos a buscar en Buscalibre Chile (buscalibre.cl):\n"
+        + "\n".join(spec_lines)
+        + cands_block
+        + "\nReferencia de mercado Chile: Ivrea Arg ~$11.990, Panini Mex ~$11.990, Norma/Planeta ~$14.990, VIZ/Kodansha ~$15.990-$16.990, Image/DC/Marvel ~$18.990-$19.990.\n"
+        "Para cada tomo devuelve:\n"
+        "- `ref_price`: precio CLP realista en Buscalibre Chile (entero).\n"
+        "- `ref_url`: link directo REAL `https://www.buscalibre.cl/libro-.../p/...` SOLO si apareció en Google Search o en la lista de arriba (si no, null).\n"
+        "- `search_query`: consulta óptima para `buscalibre.cl/libros/search?q=...` (sin palabras basura como 'Arg' o 'Mex', usa número de tomo y editorial limpia, o idioma si es inglés).\n"
+        "Responde EXCLUSIVAMENTE un JSON válido:\n"
+        '{"items":[{"volume_label":"Tomo 1","ref_price":11990,"ref_url":null,"search_query":"To Your Eternity 01 Ivrea","note":"ok"}]}'
     )
     res = call_gemini_core(
         db,
         parts=[{"text": prompt}],
         system_instruction=(
-            "Eres un investigador de precios retail en Buscalibre Chile. "
-            "Si cuentas con Google Search, verifica precios y URLs reales en buscalibre.cl; "
-            "si no, entrega tu mejor estimación CLP realista según editorial y formato (y usa null en ref_url). Solo JSON válido."
+            "Eres un investigador de precios y catálogo de Buscalibre Chile. "
+            "Si cuentas con Google Search, verifica precios y URLs reales /p/ en buscalibre.cl. "
+            "NUNCA inventes una URL /libro-.../p/... que no esté en los resultados reales o en los candidatos proporcionados. Solo JSON válido."
         ),
-        title=f"Buscalibre: {body.title[:45]} ({len(vols)} tomo/s)",
+        title=f"Buscalibre: {body.title[:45]} ({len(vol_specs)} tomo/s)",
         prompt_preview=prompt[:200],
         model=body.model,
         response_mime_type="application/json",
         use_google_search=True,
-        temperature=0.2,
+        temperature=0.15,
         max_output_tokens=3072,
         prefer_fast=True,
     )
@@ -2015,6 +2108,8 @@ def gemini_buscalibre_lookup(
         raw_items = []
 
     grounding_bl = [u for u in res.get("grounding_urls", []) if "buscalibre.cl" in u.lower()]
+    allowed_exact_urls = cand_urls_set | {u.split("?")[0].rstrip("/").lower() for u in grounding_bl if "/p/" in u.lower()}
+
     by_label: dict[str, dict] = {}
     for it in raw_items:
         if not isinstance(it, dict):
@@ -2024,7 +2119,10 @@ def gemini_buscalibre_lookup(
             by_label[vl.lower()] = it
 
     out_items: list[dict] = []
-    for vl in vols:
+    direct_matches = 0
+    for vs in vol_specs:
+        vl = vs["volume_label"]
+        tomo_pub = vs["publisher"] or body.publisher
         found = by_label.get(vl.lower())
         if not found:
             n_target = _num_from_label(vl)
@@ -2034,40 +2132,64 @@ def gemini_buscalibre_lookup(
                         found = cand
                         break
         ref_price: int | None = None
-        ref_url_raw: str | None = None
+        verified_direct_url: str | None = None
+        search_q = ""
         note = ""
         if found:
             try:
                 rp = int(round(float(found.get("ref_price")))) if found.get("ref_price") is not None else None
-                if rp and 1000 <= rp <= 500000:
+                if rp and 500 <= rp <= 500000:
                     ref_price = rp
             except Exception:
                 ref_price = None
-            ru = str(found.get("ref_url") or "").strip()
-            if ru.startswith("https://") and "buscalibre.cl" in ru.lower():
-                ref_url_raw = ru
+            ru = str(found.get("ref_url") or "").strip().split("?")[0]
+            if ru.startswith("https://") and "/libro-" in ru.lower() and "/p/" in ru.lower() and ru.rstrip("/").lower() in allowed_exact_urls:
+                verified_direct_url = ru
+            search_q = str(found.get("search_query") or "").strip()[:120]
             note = str(found.get("note") or "")[:120]
 
-        final_url = ensure_buscalibre_affiliate_url(ref_url_raw, aff_id) if ref_url_raw else build_buscalibre_search_url(body.title, vl, body.publisher, affiliate_id=aff_id)
+        if verified_direct_url:
+            direct_matches += 1
+            final_url = ensure_buscalibre_affiliate_url(verified_direct_url, aff_id)
+        elif search_q:
+            final_url = f"https://www.buscalibre.cl/libros/search?q={urllib.parse.quote(search_q)}&afiliado={urllib.parse.quote(aff_id)}"
+        else:
+            final_url = build_buscalibre_search_url(body.title, vl, tomo_pub, affiliate_id=aff_id)
+
         out_items.append(
             {
                 "volume_label": vl,
                 "ref_price": ref_price,
                 "ref_url": final_url,
-                "is_exact_url": bool(ref_url_raw),
-                "ref_source": "gemini_buscalibre",
+                "is_exact_url": bool(verified_direct_url),
+                "ref_source": "buscalibre_exact" if verified_direct_url else "gemini_buscalibre",
                 "note": note,
             }
         )
+
+    trace = list(res.get("trace", []))
+    trace.append(
+        {
+            "ts": datetime.now().strftime("%H:%M:%S"),
+            "stage": "buscalibre_links",
+            "status": "ok" if direct_matches > 0 else "info",
+            "message": (
+                f"Enlaces listos: {direct_matches} directo(s) /p/ verificados · "
+                f"{len(out_items) - direct_matches} búsqueda(s) optimizadas por Gemini con afiliado"
+                + (f" (índice público: {len(indexed_cands)} candidato/s)" if indexed_cands else "")
+            ),
+        }
+    )
 
     return {
         "ok": True,
         "affiliate_id": aff_id,
         "items": out_items,
+        "direct_matches": direct_matches,
         "grounding_buscalibre_urls": [ensure_buscalibre_affiliate_url(u, aff_id) for u in grounding_bl[:15]],
         "used_google_search": res.get("used_google_search", False),
         "model": res["model"],
-        "trace": res.get("trace", []),
+        "trace": trace,
         "usage": res["usage"],
         "remaining": res["remaining"],
     }

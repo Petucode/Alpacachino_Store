@@ -76,13 +76,35 @@ const EDITORIALES_INGLES = new Set([
 const OTRA_EDITORIAL_KEY = "__OTRA__";
 const BUSCALIBRE_AFILIADO = "eca8fc2a1ffd96a20372";
 
-function urlBusquedaBuscalibre(titulo: string, volumeLabel: string, publisher: string | null | undefined): string {
+function asegurarAfiliadoBuscalibre(rawUrl: string): string {
+  const s = (rawUrl || "").trim();
+  if (!s || !s.toLowerCase().includes("buscalibre")) return s;
+  try {
+    const u = new URL(s);
+    u.searchParams.set("afiliado", BUSCALIBRE_AFILIADO);
+    return u.toString();
+  } catch {
+    const sep = s.includes("?") ? "&" : "?";
+    return s.includes("afiliado=") ? s : `${s}${sep}afiliado=${BUSCALIBRE_AFILIADO}`;
+  }
+}
+
+function urlBusquedaBuscalibre(
+  titulo: string,
+  volumeLabel: string,
+  publisher: string | null | undefined,
+  language?: string | null
+): string {
   const base = (titulo || "").split("—")[0].split(" - ")[0].replace(/\b(?:tomos?|vols?\.?|vol[uú]menes?)\s*\d+.*$/i, "").trim();
   const numMatch = (volumeLabel || "").match(/(\d{1,3})/);
-  const pubClean = (publisher || "").split(" y ")[0].split(",")[0].replace(/\b(?:arg|esp|mex|comics)\b/gi, "").trim();
-  const q = [base, numMatch ? numMatch[1] : "", pubClean && pubClean.toLowerCase() !== "editorial" ? pubClean : ""]
+  const numRaw = numMatch ? numMatch[1] : "";
+  const pubFirst = (publisher || "").split(" y ")[0].split(",")[0].trim();
+  const pubClean = pubFirst.replace(/\b(?:arg|esp|mex|comics|manga|editorial)\b/gi, "").trim();
+  const langHint = (language || "").toLowerCase().includes("ingl") ? "ingles" : "";
+  const q = [base, numRaw, pubClean, langHint]
     .filter(Boolean)
     .join(" ")
+    .replace(/\s+/g, " ")
     .trim();
   return `https://www.buscalibre.cl/libros/search?q=${encodeURIComponent(q)}&afiliado=${BUSCALIBRE_AFILIADO}`;
 }
@@ -940,11 +962,17 @@ export default function EditorTomosLote({
     setGeminiProgress(25);
     setShowTrace(true);
     try {
-      const availLabels = items.filter((i) => !i.is_sold).map((i) => i.volume_label);
+      const availItems = items.filter((i) => !i.is_sold);
+      const availLabels = availItems.map((i) => i.volume_label);
       const res = await api.post("/admin/integrations/gemini/buscalibre-lookup", {
         title: baseTitle,
         publisher: editorialProducto.trim() || null,
         volume_labels: availLabels,
+        volumes: availItems.map((i) => ({
+          volume_label: i.volume_label,
+          publisher: i.publisher || editorialProducto.trim() || null,
+          language: i.language || "Español",
+        })),
       });
       const tr = (res.data?.trace ?? []) as GeminiTraceEvent[];
       if (tr.length > 0) setGeminiTrace(tr);
@@ -963,6 +991,7 @@ export default function EditorTomosLote({
 
       let updatedCount = 0;
       let priceCount = 0;
+      let directCount = 0;
       const byLbl = new Map<string, (typeof found)[0]>();
       for (const f of found) byLbl.set(f.volume_label.trim().toLowerCase(), f);
 
@@ -970,25 +999,29 @@ export default function EditorTomosLote({
         if (it.is_sold) return it;
         const match = byLbl.get(it.volume_label.trim().toLowerCase());
         if (!match) return it;
-        const keepExact = it.ref_source === "buscalibre_exact" && Boolean(it.ref_price) && Boolean(it.ref_url);
+        const keepExact =
+          it.ref_source === "buscalibre_exact" &&
+          Boolean(it.ref_price) &&
+          Boolean(it.ref_url && it.ref_url.includes("/p/"));
         if (keepExact) return it;
         const nextPrice = match.ref_price ?? it.ref_price ?? null;
         const nextUrl = match.ref_url ?? it.ref_url ?? null;
         if (match.ref_price) priceCount++;
+        if (match.is_exact_url) directCount++;
         if (nextPrice !== it.ref_price || nextUrl !== it.ref_url) updatedCount++;
         return {
           ...it,
           ref_price: nextPrice,
           ref_url: nextUrl,
-          ref_source: "gemini_buscalibre",
+          ref_source: match.is_exact_url ? "buscalibre_exact" : "gemini_buscalibre",
         };
       });
 
       onChange(next);
-      const searchModeTxt = res.data?.used_google_search ? "búsqueda en vivo" : "estimación retail Chile + links de afiliado";
+      const searchModeTxt = res.data?.used_google_search ? "búsqueda en vivo" : "optimizado por Gemini por editorial/idioma";
       setAvisoGemini({
         tono: "ok",
-        texto: `Buscalibre (${res.data?.model ?? "Gemini"} · ${searchModeTxt}): ${updatedCount} tomo(s) actualizados (${priceCount} con precio CLP · 0 créditos Antigravity).`,
+        texto: `Buscalibre (${res.data?.model ?? "Gemini"} · ${searchModeTxt}): ${updatedCount} tomo(s) actualizados · ${directCount} link(s) directo /p/ · ${priceCount} con precio CLP (0 créditos Antigravity).`,
       });
     } catch (err) {
       const msg = mensajeError(err, "No se pudo consultar Buscalibre con Gemini.");
@@ -1464,7 +1497,7 @@ export default function EditorTomosLote({
                       <input
                         type="number"
                         min={0}
-                        step={100}
+                        step={1}
                         className="campo !py-1.5 !text-xs"
                         value={it.unit_price}
                         onChange={(e) =>
@@ -1498,7 +1531,7 @@ export default function EditorTomosLote({
                       <input
                         type="number"
                         min={0}
-                        step={100}
+                        step={1}
                         className="campo !py-1 !text-xs"
                         placeholder="Ej: 11990"
                         value={it.ref_price ?? ""}
@@ -1511,9 +1544,22 @@ export default function EditorTomosLote({
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
-                        Link Buscalibre (afiliado automático)
-                      </label>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block text-[10px] font-semibold uppercase tracking-wide text-tinta-suave">
+                          Link Buscalibre (afiliado automático)
+                        </label>
+                        {it.ref_url?.trim() && (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                              it.ref_url.includes("/p/")
+                                ? "bg-exito-tenue text-exito"
+                                : "bg-nube-hondo text-tinta-suave"
+                            }`}
+                          >
+                            {it.ref_url.includes("/p/") ? "✅ Directo (/p/)" : "🔎 Búsqueda"}
+                          </span>
+                        )}
+                      </div>
                       <input
                         type="url"
                         className="campo !py-1 !text-xs font-mono"
@@ -1525,18 +1571,24 @@ export default function EditorTomosLote({
                             ref_source: "buscalibre_exact",
                           })
                         }
+                        onBlur={(e) => {
+                          const fixed = asegurarAfiliadoBuscalibre(e.target.value);
+                          if (fixed && fixed !== e.target.value) {
+                            actualizar(idx, { ref_url: fixed, ref_source: "buscalibre_exact" });
+                          }
+                        }}
                       />
                     </div>
                     <a
                       href={
                         it.ref_url?.trim() ||
-                        urlBusquedaBuscalibre(tituloProducto, it.volume_label, it.publisher || editorialProducto)
+                        urlBusquedaBuscalibre(tituloProducto, it.volume_label, it.publisher || editorialProducto, it.language)
                       }
                       target="_blank"
                       rel="noopener noreferrer"
                       className="btn btn-secundario !py-1.5 !px-2.5 text-[11px] font-semibold whitespace-nowrap"
                     >
-                      🔎 Buscar ↗
+                      {it.ref_url?.includes("/p/") ? "🔗 Abrir ↗" : "🔎 Buscar ↗"}
                     </a>
                   </div>
 

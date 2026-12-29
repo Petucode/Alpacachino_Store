@@ -1224,7 +1224,7 @@ function BuscalibreHubModal({
                       <input
                         type="number"
                         min={0}
-                        step={100}
+                        step={1}
                         className="campo !py-1 !text-xs"
                         value={defaultsMap[k] ?? 0}
                         onChange={(e) =>
