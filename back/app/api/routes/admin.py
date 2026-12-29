@@ -878,6 +878,7 @@ def send_marketplace_bot_remote_command(
         "INBOX_SYNC_ALL", "INBOX_SYNC_MESSENGER", "INBOX_SYNC_IG_DM", "INBOX_SYNC_COMMENTS",
         "INBOX_REPLY_MESSENGER", "INBOX_REPLY_IG_DM", "INBOX_REPLY_COMMENT", "INBOX_EDIT_COMMENT",
         "DRIVE_SYNC_PRODUCT", "DRIVE_SYNC_ALL", "DRIVE_BACKUP_CATALOG", "DRIVE_MOVE_SOLD",
+        "BX_OPEN_LOGIN", "BX_CHECK_SESSION", "BX_DRAFT_SHIPMENT", "BX_FINALIZE_APPROVED",
     }
     cmd_type = body.type.strip().upper()
     if cmd_type not in allowed:

@@ -15,6 +15,7 @@ import { PulgaIntegrationCard } from "./PulgaPanel";
 import { AmazonIntegrationCard } from "./AmazonPanel";
 import { PayPalIntegrationCard } from "./PayPalPanel";
 import { AdsIntegrationCard } from "./AdsPanel";
+import { BlueExpressIntegrationCard } from "./BlueExpressPanel";
 import { ExpressDeliveryIntegrationCard } from "./ExpressDeliveryPanel";
 import { WhakoomIntegrationCard } from "./WhakoomPermutaTab";
 import { GitHubIntegrationCard } from "./GitHubPanel";
@@ -506,6 +507,9 @@ export default function IntegracionesTab({
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <PayPalIntegrationCard
+          onNotify={(tono, texto) => setAviso({ tono, texto })}
+        />
+        <BlueExpressIntegrationCard
           onNotify={(tono, texto) => setAviso({ tono, texto })}
         />
         <ExpressDeliveryIntegrationCard

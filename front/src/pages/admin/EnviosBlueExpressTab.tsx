@@ -10,13 +10,25 @@ import CotizadorBlueExpress, {
 import { Aviso, Cargando } from "../../components/ui";
 import { clp, fechaHora } from "../../lib/format";
 
-const ESTADOS = ["cotizado", "generado", "despachado", "entregado", "cancelado"];
+const ESTADOS = [
+  "cotizado",
+  "borrador_bx",
+  "pendiente_aprobacion",
+  "generado",
+  "despachado",
+  "entregado",
+  "rechazado",
+  "cancelado",
+];
 
 const ESTADO_BADGE: Record<string, string> = {
   cotizado: "bg-durazno-tenue text-durazno-hondo",
+  borrador_bx: "bg-sky-500/15 text-sky-700",
+  pendiente_aprobacion: "bg-amber-500/20 text-amber-800",
   generado: "bg-[#1877F2]/15 text-[#1877F2]",
   despachado: "bg-morado-tenue text-morado-texto",
   entregado: "bg-exito-tenue text-exito",
+  rechazado: "bg-red-500/15 text-red-700",
   cancelado: "bg-nube-hondo text-tinta-suave",
 };
 
@@ -131,18 +143,176 @@ export default function EnviosBlueExpressTab() {
     onError: () => setAviso({ tono: "error", texto: "No se pudo eliminar el registro." }),
   });
 
+  const { data: bxInt } = useQuery({
+    queryKey: ["admin-bluex-integration-status"],
+    queryFn: async () =>
+      (await api.get("/shipping/bluex/admin/integration/status")).data as {
+        config: { session_status: string; account_email: string | null };
+        pc_online: boolean;
+        pending_approval: number;
+      },
+    refetchInterval: 15_000,
+  });
+
+  const prepararDraft = useMutation({
+    mutationFn: async (id: number) => {
+      return (await api.post(`/shipping/bluex/admin/shipments/${id}/prepare-draft`)).data;
+    },
+    onSuccess: (res) => {
+      setAviso({
+        tono: "ok",
+        texto: res?.pc_online
+          ? "Borrador enviado a Selenium en tu PC (SIN pagar). Refresca en unos segundos para revisarlo."
+          : "Orden encolada para cuando tu puente del PC esté encendido.",
+      });
+      void qc.invalidateQueries({ queryKey: ["admin-bluex-shipments"] });
+      void qc.invalidateQueries({ queryKey: ["admin-bluex-integration-status"] });
+    },
+    onError: () => setAviso({ tono: "error", texto: "No se pudo preparar el borrador en Blue Express." }),
+  });
+
+  const aprobarDraft = useMutation({
+    mutationFn: async (args: { id: number; open_portal: boolean }) => {
+      return (
+        await api.post(`/shipping/bluex/admin/shipments/${args.id}/approve-draft`, {
+          open_portal: args.open_portal,
+        })
+      ).data;
+    },
+    onSuccess: () => {
+      setAviso({
+        tono: "ok",
+        texto: "✅ Envío aprobado. Se abrió app.bluex.cl en Chrome para completar el pago y pegar el N° OT real.",
+      });
+      void qc.invalidateQueries({ queryKey: ["admin-bluex-shipments"] });
+      void qc.invalidateQueries({ queryKey: ["admin-bluex-integration-status"] });
+    },
+    onError: () => setAviso({ tono: "error", texto: "No se pudo aprobar el borrador." }),
+  });
+
+  const rechazarDraft = useMutation({
+    mutationFn: async (id: number) => {
+      return (await api.post(`/shipping/bluex/admin/shipments/${id}/reject-draft`, {})).data;
+    },
+    onSuccess: () => {
+      setAviso({ tono: "ok", texto: "Borrador rechazado (no se pagó ni se generó ningún ticket)." });
+      void qc.invalidateQueries({ queryKey: ["admin-bluex-shipments"] });
+      void qc.invalidateQueries({ queryKey: ["admin-bluex-integration-status"] });
+    },
+    onError: () => setAviso({ tono: "error", texto: "No se pudo rechazar el borrador." }),
+  });
+
   const items = data?.items ?? [];
+  const pendingDrafts = items.filter((s) => s.bx_draft_status === "draft_ready" || s.status === "pendiente_aprobacion");
 
   return (
     <div className="space-y-8">
-      <div className="space-y-2">
-        <h2 className="font-display text-2xl font-extrabold text-tinta">
-          Envíos y cotizador Blue Express
-        </h2>
-        <p className="text-sm text-tinta-suave">
-          Genera envíos con los mismos campos que Blue Express, copia la ficha para pegarla en <b>app.bluex.cl</b>, imprime la etiqueta y lleva el registro de cotizaciones de tus clientes y sus números de seguimiento (OT).
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="space-y-2 max-w-2xl">
+          <h2 className="font-display text-2xl font-extrabold text-tinta">
+            Envíos y cotizador Blue Express
+          </h2>
+          <p className="text-sm text-tinta-suave">
+            Simulador fiel a Blue Express (sin recargos inventados), mapa oficial de Puntos Blue / Copec / Lockers y borradores Selenium <b>sin pagar</b> con aprobación humana previa antes de generar cualquier orden real.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#1877F2]/30 bg-[#1877F2]/5 px-3 py-2 text-xs">
+          <span
+            className={`font-bold ${
+              bxInt?.config?.session_status === "connected" ? "text-emerald-700" : "text-amber-700"
+            }`}
+          >
+            {bxInt?.config?.session_status === "connected" ? "● Blue Express conectado" : "○ Sesión BX pendiente"}
+          </span>
+          <button
+            type="button"
+            className="btn btn-secundario !py-1 !px-2.5 text-[11px] font-bold"
+            onClick={async () => {
+              try {
+                await api.post("/shipping/bluex/admin/integration/open-login");
+                setAviso({ tono: "ok", texto: "Abriendo app.bluex.cl en tu PC para iniciar sesión." });
+              } catch {
+                setAviso({ tono: "error", texto: "No se pudo abrir app.bluex.cl en tu PC." });
+              }
+            }}
+          >
+            🔐 Iniciar sesión BX
+          </button>
+          <button
+            type="button"
+            className="btn !border !border-[#1877F2]/40 !bg-[#1877F2]/10 !py-1 !px-2.5 text-[11px] font-bold !text-[#1877F2]"
+            onClick={async () => {
+              try {
+                const res = await api.post("/shipping/bluex/admin/integration/test-draft");
+                setAviso({
+                  tono: "ok",
+                  texto: `🧪 Envío de prueba ${res.data?.shipment?.code ?? ""} enviado (SIN pagar).`,
+                });
+                void refetch();
+              } catch {
+                setAviso({ tono: "error", texto: "No se pudo crear el envío de prueba." });
+              }
+            }}
+          >
+            🧪 Prueba sin pagar
+          </button>
+        </div>
       </div>
+
+      {pendingDrafts.length > 0 && (
+        <div className="space-y-3 rounded-2xl border-2 border-amber-500/50 bg-amber-500/5 p-4">
+          <h3 className="font-display text-base font-extrabold text-amber-900">
+            ⏳ Borradores listos en app.bluex.cl pendientes de tu aprobación ({pendingDrafts.length})
+          </h3>
+          <div className="grid gap-3 md:grid-cols-2">
+            {pendingDrafts.map((d) => (
+              <div key={d.id} className="rounded-xl border border-humo bg-superficie p-3.5 space-y-2.5 shadow-sm">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="font-bold text-sm text-tinta">
+                      {d.code} {d.is_test_shipment && <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-700">PRUEBA</span>}
+                    </p>
+                    <p className="text-xs text-tinta-suave">
+                      {d.recipient_name || "Destinatario"} · {d.dest_commune} ({d.effective_size})
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-[10px] text-tinta-suave">Simulador: {clp(d.quoted_price)}</p>
+                    {d.bx_live_price != null && (
+                      <p className="text-sm font-extrabold text-[#1877F2]">Real BX: {clp(d.bx_live_price)}</p>
+                    )}
+                  </div>
+                </div>
+                {d.bx_draft_screenshot_url && (
+                  <a href={d.bx_draft_screenshot_url} target="_blank" rel="noopener noreferrer" className="block overflow-hidden rounded-lg border border-humo">
+                    <img src={d.bx_draft_screenshot_url} alt={`Captura ${d.code}`} className="w-full h-40 object-cover" />
+                  </a>
+                )}
+                {d.bx_draft_notes && <p className="text-[11px] text-tinta-suave">{d.bx_draft_notes}</p>}
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={aprobarDraft.isPending}
+                    onClick={() => aprobarDraft.mutate({ id: d.id, open_portal: true })}
+                    className="btn !border !border-emerald-600 !bg-emerald-600 !py-1.5 !px-3 text-xs font-bold text-white"
+                  >
+                    ✅ Es correcto — Generar orden
+                  </button>
+                  <button
+                    type="button"
+                    disabled={rechazarDraft.isPending}
+                    onClick={() => rechazarDraft.mutate(d.id)}
+                    className="btn !border !border-red-500/40 !bg-red-500/10 !py-1.5 !px-3 text-xs font-bold !text-red-700"
+                  >
+                    ❌ Rechazar (no pagar)
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <CotizadorBlueExpress modo="admin" onSaved={() => void refetch()} />
 
@@ -416,6 +586,15 @@ export default function EnviosBlueExpressTab() {
                       </td>
                       <td className="px-3 py-3">
                         <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            disabled={prepararDraft.isPending}
+                            className="btn !border !border-[#1877F2]/30 !bg-[#1877F2]/10 !py-1 !px-2 text-[11px] !text-[#1877F2]"
+                            title="Preparar borrador en app.bluex.cl con Selenium (SIN pagar)"
+                            onClick={() => prepararDraft.mutate(s.id)}
+                          >
+                            🤖 BX
+                          </button>
                           <button
                             type="button"
                             className="btn btn-secundario !py-1 !px-2 text-[11px]"

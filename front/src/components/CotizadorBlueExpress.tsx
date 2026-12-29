@@ -41,9 +41,11 @@ export interface BlueXCouponFeedback {
 
 export interface BlueXPointItem {
   name: string;
+  point_type?: string;
   address: string;
   lat: number;
   lon: number;
+  schedule?: string | null;
 }
 
 export interface BlueXQuoteResult {
@@ -55,7 +57,7 @@ export interface BlueXQuoteResult {
   weight_kg: number;
   volumetric_weight_kg: number;
   billable_weight_kg: number;
-  service_type: "estandar" | "priority";
+  service_type: "estandar";
   delivery_type: "domicilio" | "punto_blue";
   price_punto_blue: number;
   price_domicilio: number;
@@ -96,7 +98,7 @@ export interface BlueXShipment {
   width_cm: number;
   height_cm: number;
   volumetric_weight_kg: number;
-  service_type: "estandar" | "priority";
+  service_type: string;
   content_description: string | null;
   declared_value: number;
   order_reference: string | null;
@@ -109,6 +111,12 @@ export interface BlueXShipment {
   created_by_admin: boolean;
   notes: string | null;
   created_at: string | null;
+  bx_draft_status?: "none" | "queued" | "draft_ready" | "approved" | "rejected" | "error";
+  bx_live_price?: number | null;
+  bx_draft_screenshot_url?: string | null;
+  bx_draft_notes?: string | null;
+  bx_approved_at?: string | null;
+  is_test_shipment?: boolean;
 }
 
 export function formatearFichaBlueExpress(s: Partial<BlueXShipment> & { quoted_price?: number; estimated_days?: string | null }): string {
@@ -119,7 +127,7 @@ export function formatearFichaBlueExpress(s: Partial<BlueXShipment> & { quoted_p
     `=== ENVÍO BLUE EXPRESS (${s.code || "COTIZACIÓN"}) ===`,
     `Origen: ${s.origin_commune || ""}, ${s.origin_region || ""}`,
     `Destino: ${s.dest_commune || ""}, ${s.dest_region || ""}`,
-    `Modalidad: ${s.delivery_type === "punto_blue" ? "Retiro en Punto Blue / Copec" : "Entrega a Domicilio"} · Servicio: ${s.service_type === "priority" ? "Priority" : "Estándar"}`,
+    `Modalidad: ${s.delivery_type === "punto_blue" ? "Retiro en Punto Blue / Copec / Locker" : "Entrega a Domicilio"} (Servicio estándar Blue Express)`,
     `Dirección / Punto: ${destino || "—"}`,
     s.dest_reference ? `Referencia: ${s.dest_reference}` : "",
     `--- Destinatario ---`,
@@ -199,7 +207,7 @@ export function imprimirEtiquetaBlueExpress(s: Partial<BlueXShipment>) {
         <div class="lbl">Paquete</div>
         <div>Peso: <b>${s.weight_kg ?? 0} kg</b></div>
         <div>Medidas: <b>${s.length_cm ?? 0}×${s.width_cm ?? 0}×${s.height_cm ?? 0} cm</b></div>
-        <div>Servicio: <b>${s.service_type === "priority" ? "Priority" : "Estándar"}</b></div>
+        <div>Servicio: <b>Estándar Blue Express</b></div>
         <div>Valor decl.: <b>${clp(Number(s.declared_value || 0))}</b></div>
       </div>
     </div>
@@ -243,8 +251,10 @@ export default function CotizadorBlueExpress({
   const [destRegion, setDestRegion] = useState("Región Metropolitana");
   const [destCommune, setDestCommune] = useState("Santiago");
   const [deliveryType, setDeliveryType] = useState<"domicilio" | "punto_blue">("punto_blue");
-  const [serviceType, setServiceType] = useState<"estandar" | "priority">("estandar");
+  const serviceType = "estandar" as const;
   const [pickupPointName, setPickupPointName] = useState("");
+  const [mapMode, setMapMode] = useState<"oficial" | "google">("oficial");
+  const [preparandoDraft, setPreparandoDraft] = useState(false);
 
   const [sizeCode, setSizeCode] = useState<"XS" | "S" | "M" | "L">("S");
   const [weightKg, setWeightKg] = useState(0.8);
@@ -285,6 +295,34 @@ export default function CotizadorBlueExpress({
   const [guardando, setGuardando] = useState(false);
   const [ultimoEnvio, setUltimoEnvio] = useState<BlueXShipment | null>(null);
   const [aviso, setAviso] = useState<{ tono: "ok" | "error" | "atencion"; texto: string } | null>(null);
+
+  // En modo admin, precargar remitente desde la integración Blue Express
+  const { data: bxIntStatus } = useQuery({
+    queryKey: ["admin-bluex-integration-status"],
+    queryFn: async () => (await api.get("/shipping/bluex/admin/integration/status")).data as {
+      config: {
+        account_email?: string | null;
+        sender_name?: string | null;
+        sender_rut?: string | null;
+        sender_phone?: string | null;
+        sender_region?: string | null;
+        sender_commune?: string | null;
+        sender_address?: string | null;
+      };
+    },
+    enabled: modo === "admin",
+    staleTime: 60_000,
+  });
+
+  useEffect(() => {
+    const c = bxIntStatus?.config;
+    if (!c || modo !== "admin") return;
+    if (c.sender_name && senderName === "Alpacachino Store") setSenderName(c.sender_name);
+    if (c.sender_rut && !senderRut) setSenderRut(c.sender_rut);
+    if (c.sender_phone && !senderPhone) setSenderPhone(c.sender_phone);
+    if (c.account_email && !senderEmail) setSenderEmail(c.account_email);
+    if (c.sender_address && !senderAddress) setSenderAddress(c.sender_address);
+  }, [bxIntStatus, modo]);
 
   const originCommunes = useMemo(
     () => regions.find((r) => r.name === originRegion)?.communes ?? [],
@@ -603,43 +641,58 @@ export default function CotizadorBlueExpress({
             </button>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          {deliveryType === "punto_blue" && (
             <div>
-              <label className="etiqueta-campo">Tipo de servicio</label>
-              <select className="campo" value={serviceType} onChange={(e) => setServiceType(e.target.value as "estandar" | "priority")}>
-                <option value="estandar">Estándar (tarifa normal)</option>
-                <option value="priority">Priority (entrega prioritaria, +20% est.)</option>
-              </select>
+              <label className="etiqueta-campo">Nombre o dirección Punto Blue / Copec / Locker</label>
+              <input
+                className="campo"
+                placeholder="Ej. Copec Av. Apoquindo 4500 o Punto Blue seleccionado en el mapa"
+                value={pickupPointName}
+                onChange={(e) => setPickupPointName(e.target.value)}
+              />
             </div>
-            {deliveryType === "punto_blue" && (
-              <div>
-                <label className="etiqueta-campo">Nombre o dirección Punto Blue / Copec</label>
-                <input
-                  className="campo"
-                  placeholder="Ej. Copec Av. Apoquindo 4500"
-                  value={pickupPointName}
-                  onChange={(e) => setPickupPointName(e.target.value)}
-                />
-              </div>
-            )}
-          </div>
+          )}
 
-          {/* Mapa interactivo Blue Express / Dirección */}
+          {/* Mapa interactivo Oficial Blue Express / Google Maps */}
           <div className="rounded-xl border border-[#1877F2]/30 bg-[#1877F2]/5 p-3 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-bold text-tinta">
                 🗺️ {deliveryType === "punto_blue"
-                  ? `Mapa de Puntos Blue Express / Copec en ${destCommune}`
+                  ? `Puntos Blue Express / Copec / Lockers (${destCommune})`
                   : `Ubicación en mapa · ${destStreet.trim() ? `${destStreet} ${destNumber}, ` : ""}${destCommune}`}
               </p>
-              <a
-                href="https://www.blue.cl/puntos-blue-express/"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[11px] font-bold text-[#1877F2] hover:underline"
-              >
-                Abrir mapa oficial Blue Express ↗
-              </a>
+              <div className="flex flex-wrap items-center gap-2">
+                {deliveryType === "punto_blue" && (
+                  <div className="inline-flex rounded-full border border-[#1877F2]/30 bg-superficie p-0.5 text-[10px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setMapMode("oficial")}
+                      className={`rounded-full px-2.5 py-0.5 transition-colors ${
+                        mapMode === "oficial" ? "bg-[#1877F2] text-white" : "text-tinta-suave hover:text-tinta"
+                      }`}
+                    >
+                      🔵 Mapa oficial Blue Express
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMapMode("google")}
+                      className={`rounded-full px-2.5 py-0.5 transition-colors ${
+                        mapMode === "google" ? "bg-[#1877F2] text-white" : "text-tinta-suave hover:text-tinta"
+                      }`}
+                    >
+                      Google Maps
+                    </button>
+                  </div>
+                )}
+                <a
+                  href="https://www.blue.cl/lockers-puntos/encuentra-tu-punto"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[11px] font-bold text-[#1877F2] hover:underline"
+                >
+                  Abrir en Blue.cl ↗
+                </a>
+              </div>
             </div>
 
             {deliveryType === "punto_blue" && (
@@ -668,17 +721,27 @@ export default function CotizadorBlueExpress({
             )}
 
             <div className="overflow-hidden rounded-lg border border-humo bg-superficie">
-              <iframe
-                title="Mapa Blue Express"
-                src={`https://maps.google.com/maps?q=${encodeURIComponent(mapQuery)}&t=&z=14&ie=UTF8&iwloc=&output=embed`}
-                className="w-full h-64 border-0"
-                loading="lazy"
-                referrerPolicy="no-referrer-when-downgrade"
-              />
+              {deliveryType === "punto_blue" && mapMode === "oficial" ? (
+                <iframe
+                  title="Buscador Oficial Puntos Blue Express"
+                  src="https://mapa-pickup.blue.cl/"
+                  className="w-full h-[440px] border-0"
+                  loading="lazy"
+                  allow="geolocation"
+                />
+              ) : (
+                <iframe
+                  title="Mapa de ubicación"
+                  src={`https://maps.google.com/maps?q=${encodeURIComponent(mapQuery)}&t=&z=14&ie=UTF8&iwloc=&output=embed`}
+                  className="w-full h-72 border-0"
+                  loading="lazy"
+                  referrerPolicy="no-referrer-when-downgrade"
+                />
+              )}
             </div>
             <p className="text-[11px] text-tinta-suave">
               {deliveryType === "punto_blue"
-                ? "Haz clic en un punto sugerido para autocompletarlo o escribe la calle/comuna para buscar tu Punto Blue / Copec más cercano."
+                ? "Usa el buscador oficial de Blue Express arriba para encontrar cualquier Punto Blue, Copec o Locker real (con horarios y tipo de servicio), luego copia o elige su nombre/dirección."
                 : "Al escribir la calle y número en «Datos del destinatario», el mapa se actualiza automáticamente para verificar la ubicación."}
             </p>
           </div>
@@ -1006,6 +1069,35 @@ export default function CotizadorBlueExpress({
 
           {modo === "admin" ? (
             <>
+              <button
+                type="button"
+                disabled={preparandoDraft}
+                onClick={async () => {
+                  setAviso(null);
+                  setPreparandoDraft(true);
+                  try {
+                    const res = await api.post("/shipping/bluex/admin/integration/test-draft", {
+                      ...payloadActual(),
+                    });
+                    const sh = res.data?.shipment as BlueXShipment | undefined;
+                    if (sh) setUltimoEnvio(sh);
+                    setAviso({
+                      tono: res.data?.pc_online ? "ok" : "atencion",
+                      texto: res.data?.pc_online
+                        ? `🧪 Borrador ${sh?.code ?? ""} enviado a Selenium en tu PC (SIN pagar). Revísalo en la lista abajo para aprobar o rechazar.`
+                        : `🧪 Borrador ${sh?.code ?? ""} creado (SIN pagar). Prende el puente del PC para que Selenium lo prepare en app.bluex.cl.`,
+                    });
+                    onSaved?.();
+                  } catch {
+                    setAviso({ tono: "error", texto: "No se pudo encolar el borrador en app.bluex.cl." });
+                  } finally {
+                    setPreparandoDraft(false);
+                  }
+                }}
+                className="btn w-full text-xs !border !border-[#1877F2]/40 !bg-[#1877F2]/10 !text-[#1877F2] hover:!bg-[#1877F2]/20 font-bold"
+              >
+                {preparandoDraft ? "⏳ Enviando a Chrome PC…" : "🧪 Preparar borrador en app.bluex.cl (sin pagar)"}
+              </button>
               <button type="button" onClick={() => void copiarFicha()} className="btn btn-secundario w-full text-xs">
                 📋 Copiar ficha para Blue Express
               </button>
