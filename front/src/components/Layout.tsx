@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import Alpaca from "./Alpaca";
+import ResenasEntregasStrip from "./ResenasEntregasStrip";
 import WebChatWidget from "./WebChatWidget";
 import WhatsAppButton from "./WhatsAppButton";
 import { formatearTelefono, urlBotonWhatsApp, urlTelefono, urlWhatsApp } from "../lib/whatsapp";
@@ -198,7 +199,12 @@ export default function Layout() {
         <Outlet />
       </main>
 
-      <footer className="mt-20 border-t border-humo bg-nocturno text-nocturno-texto">
+      {!location.pathname.startsWith("/admin") &&
+        !location.pathname.startsWith("/app-movil") &&
+        location.pathname !== "/login" &&
+        location.pathname !== "/register" && <ResenasEntregasStrip />}
+
+      <footer className="border-t border-humo bg-nocturno text-nocturno-texto">
         <div className="contenedor grid gap-10 py-14 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <div className="flex items-center gap-2.5">
