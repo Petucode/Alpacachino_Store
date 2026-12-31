@@ -432,6 +432,28 @@ def permuta_create_offer(body: PublicTradeOfferBody = Body(...), db: Session = D
         },
     ).scalar()
     db.commit()
+
+    try:
+        from app.api.routes.n8n_integration import emit_n8n_event
+
+        emit_n8n_event(
+            "permuta.offer_created",
+            {
+                "id": oid,
+                "code": code,
+                "customer_name": body.customer_name.strip(),
+                "customer_contact": body.customer_contact.strip(),
+                "offered_summary": body.offered_summary.strip(),
+                "offered_estimated_clp": int(body.offered_estimated_clp),
+                "cash_difference_clp": int(body.cash_difference_clp),
+                "target_product_sku": (body.target_product_sku or "").strip() or None,
+                "target_title": target_title,
+                "target_price": target_price,
+            },
+        )
+    except Exception:
+        pass
+
     return {"ok": True, "id": oid, "code": code, "target_title": target_title, "target_price": target_price}
 
 

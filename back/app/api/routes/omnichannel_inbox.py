@@ -289,6 +289,24 @@ def web_chat_send_message(
         {"title": notif_title, "body": body_txt[:220], "sku": conv[2], "ref": conv[0]},
     )
     db.commit()
+
+    try:
+        from app.api.routes.n8n_integration import emit_n8n_event
+
+        emit_n8n_event(
+            "inbox.message_received",
+            {
+                "channel": "web_chat",
+                "conversation_id": conv[0],
+                "customer_name": conv[1],
+                "product_sku": conv[2],
+                "product_title": conv[3],
+                "message": body_txt,
+            },
+        )
+    except Exception:
+        pass
+
     return {
         "ok": True,
         "id": msg_row[0],
@@ -529,6 +547,7 @@ def admin_reply_conversation(
         )
 
     db.commit()
+
     return {
         "ok": True,
         "id": msg_row[0],

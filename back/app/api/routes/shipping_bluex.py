@@ -719,7 +719,16 @@ def _insert_shipment(db: Session, payload: BlueXShipmentCreate, *, is_admin: boo
             {"c": applied_coupon_code},
         )
     db.commit()
-    return {"shipment": _row_to_dict(row), "quote": q}
+    sh_dict = _row_to_dict(row)
+
+    try:
+        from app.api.routes.n8n_integration import emit_n8n_event
+
+        emit_n8n_event("shipment.quoted", {"shipment": sh_dict, "is_admin": is_admin})
+    except Exception:
+        pass
+
+    return {"shipment": sh_dict, "quote": q}
 
 
 # ── Endpoints públicos ───────────────────────────────────────────────────────

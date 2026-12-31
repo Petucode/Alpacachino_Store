@@ -231,6 +231,27 @@ def checkout(
         except Exception:  # pragma: no cover - defensivo
             logger.exception("No se pudo programar el aviso de pedido nuevo")
 
+    try:
+        from app.api.routes.n8n_integration import emit_n8n_event
+
+        emit_n8n_event(
+            "order.created",
+            {
+                "order_id": order.id,
+                "total": int(order.total),
+                "subtotal": int(order.subtotal),
+                "shipping": int(order.shipping),
+                "payment_provider": provider,
+                "shipping_name": order.shipping_name,
+                "shipping_phone": order.shipping_phone,
+                "shipping_region": order.shipping_region,
+                "shipping_comuna": order.shipping_comuna,
+                "items_count": sum(item.quantity for item in payload.items),
+            },
+        )
+    except Exception:  # pragma: no cover - defensivo
+        pass
+
     return {
         "order_id": order.id,
         "payment_provider": provider,

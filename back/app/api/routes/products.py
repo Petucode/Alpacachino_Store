@@ -1142,6 +1142,24 @@ def create_product(
         except Exception:  # noqa: BLE001
             pass
 
+    try:
+        from app.api.routes.n8n_integration import emit_n8n_event
+
+        emit_n8n_event(
+            "product.created",
+            {
+                "id": str(product.id),
+                "sku": product.sku,
+                "title": product.title,
+                "price": int(round(float(product.price or 0))),
+                "publisher": product.publisher,
+                "sale_mode": product.sale_mode,
+                "cover_url": product.cover_url,
+            },
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
     extra_orig_out = _gallery_originals_map_for(db, [product.id]).get(product.id, [])
     return _product_out(product, extra_images=extra_clean, original_extra_images=extra_orig_out, lot_items=saved_lot, original_cover_url=orig_url, series_info=saved_si)
 
@@ -1438,6 +1456,25 @@ def mark_product_sold(
         from app.api.routes.google_drive import trigger_realtime_drive_sold
 
         trigger_realtime_drive_sold(db, [sku_sold])
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        from app.api.routes.n8n_integration import emit_n8n_event
+
+        emit_n8n_event(
+            "product.sold",
+            {
+                "id": str(product.id),
+                "sku": sku_sold,
+                "title": title_sold,
+                "price": int(round(float(product.price or 0))),
+                "rate_buyer": rate_buyer,
+                "buyer_name": buyer_name,
+                "rating_stars": rating_stars,
+                "channels": ch_res,
+            },
+        )
     except Exception:  # noqa: BLE001
         pass
 

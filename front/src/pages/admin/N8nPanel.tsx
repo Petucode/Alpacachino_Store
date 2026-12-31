@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { Aviso } from "../../components/ui";
@@ -32,17 +32,42 @@ interface N8nLog {
   created_at: string | null;
 }
 
+interface N8nAgentStep {
+  id: string;
+  label: string;
+  kind: "trigger" | "context" | "ai" | "condition" | "action";
+  integration: string;
+  action_or_endpoint: string;
+}
+
 interface N8nTemplateMeta {
   id: string;
+  code: string;
   name: string;
+  role: string;
+  trigger_event: string;
+  trigger_label: string;
+  webhook_path: string;
+  json_filename: string;
   description: string;
   integrations: string[];
+  steps: N8nAgentStep[];
+  mermaid: string;
 }
 
 interface N8nActionDoc {
   action: string;
+  category?: string;
   description: string;
   example: Record<string, unknown>;
+}
+
+interface IntegrationHealthItem {
+  id: string;
+  name: string;
+  category: string;
+  connected: boolean;
+  detail: string;
 }
 
 interface N8nStatus {
@@ -61,6 +86,12 @@ interface N8nStatus {
     context_url: string;
     actions_url: string;
     secret_header: string;
+    context_scopes?: string[];
+  };
+  integrations_matrix?: {
+    connected_count: number;
+    total_count: number;
+    integrations: IntegrationHealthItem[];
   };
   event_routes: N8nEventRoute[];
   recent_logs: N8nLog[];
@@ -72,8 +103,22 @@ interface N8nStatus {
 interface N8nWorkflowsResponse {
   connected: boolean;
   error?: string | null;
-  workflows: Array<{ id: string; name: string; active: boolean; updatedAt?: string; nodes_count: number }>;
-  executions: Array<{ id: string; workflowId: string; status: string; startedAt?: string; stoppedAt?: string; mode?: string }>;
+  workflows: Array<{
+    id: string;
+    name: string;
+    active: boolean;
+    updatedAt?: string;
+    nodes_count: number;
+    editor_url?: string;
+  }>;
+  executions: Array<{
+    id: string;
+    workflowId: string;
+    status: string;
+    startedAt?: string;
+    stoppedAt?: string;
+    mode?: string;
+  }>;
 }
 
 function N8nIcon({ className = "h-6 w-6" }: { className?: string }) {
@@ -88,6 +133,42 @@ function N8nIcon({ className = "h-6 w-6" }: { className?: string }) {
   );
 }
 
+const STEP_STYLE: Record<
+  N8nAgentStep["kind"],
+  { bg: string; border: string; badge: string; label: string }
+> = {
+  trigger: {
+    bg: "bg-[#EA4B71]/10",
+    border: "border-[#EA4B71]/40",
+    badge: "bg-[#EA4B71] text-white",
+    label: "TRIGGER",
+  },
+  context: {
+    bg: "bg-blue-50",
+    border: "border-blue-200",
+    badge: "bg-blue-600 text-white",
+    label: "DATOS",
+  },
+  ai: {
+    bg: "bg-morado-tenue/70",
+    border: "border-morado/40",
+    badge: "bg-morado text-white",
+    label: "IA",
+  },
+  condition: {
+    bg: "bg-amber-50",
+    border: "border-amber-300",
+    badge: "bg-amber-600 text-white",
+    label: "REGLA",
+  },
+  action: {
+    bg: "bg-exito-tenue/70",
+    border: "border-exito/40",
+    badge: "bg-exito text-white",
+    label: "ACCIÓN",
+  },
+};
+
 /* ── Tarjeta para IntegracionesTab ─────────────────────────── */
 
 export function N8nIntegrationCard({ onOpenTab }: { onOpenTab?: () => void }) {
@@ -99,6 +180,7 @@ export function N8nIntegrationCard({ onOpenTab }: { onOpenTab?: () => void }) {
 
   const cfg = data?.config;
   const activeRoutes = (data?.event_routes ?? []).filter((r) => r.is_active).length;
+  const intMatrix = data?.integrations_matrix;
 
   return (
     <div className="panel p-6 flex flex-col justify-between gap-4 border border-humo">
@@ -109,7 +191,7 @@ export function N8nIntegrationCard({ onOpenTab }: { onOpenTab?: () => void }) {
               <N8nIcon className="h-6 w-6" />
             </div>
             <div>
-              <h3 className="font-display text-base font-extrabold text-tinta">n8n — Agentes y Orquestador</h3>
+              <h3 className="font-display text-base font-extrabold text-tinta">n8n — Hub de Agentes IA</h3>
               <p className="text-[11px] text-tinta-suave truncate max-w-[200px]">
                 {cfg?.base_url || "Cloud o Self-Hosted"}
               </p>
@@ -120,26 +202,28 @@ export function N8nIntegrationCard({ onOpenTab }: { onOpenTab?: () => void }) {
               cfg?.has_api_key ? "bg-exito-tenue text-exito" : "bg-morado-tenue text-morado-texto"
             }`}
           >
-            {cfg?.has_api_key ? "• API Conectada" : "• Bridge Listo"}
+            {cfg?.has_api_key ? "• API Conectada" : "• Bridge Activo"}
           </span>
         </div>
 
         <p className="text-xs text-tinta-suave leading-relaxed">
-          Orquesta agentes IA y conecta <b>Gemini, Antigravity, WhatsApp, Telegram, Catálogo e Infra</b> entre sí con workflows visuales y 4 plantillas listas.
+          Conecta <b>{intMatrix?.total_count ?? 25}+ integraciones</b> ({data?.supported_actions?.length ?? 27} acciones) con <b>6 Agentes IA</b> y diagramas visuales en vivo.
         </p>
 
         <div className="grid grid-cols-3 gap-2 text-center text-xs">
           <div className="rounded-lg border border-humo/60 bg-nube/50 p-2">
-            <p className="font-bold text-tinta text-base">{activeRoutes}</p>
+            <p className="font-bold text-tinta text-base">{data?.templates?.length ?? 6}</p>
+            <p className="text-[11px] text-tinta-suave">Agentes</p>
+          </div>
+          <div className="rounded-lg border border-humo/60 bg-nube/50 p-2">
+            <p className="font-bold text-exito text-base">
+              {intMatrix ? `${intMatrix.connected_count}/${intMatrix.total_count}` : "—"}
+            </p>
+            <p className="text-[11px] text-tinta-suave">Integraciones</p>
+          </div>
+          <div className="rounded-lg border border-humo/60 bg-nube/50 p-2">
+            <p className="font-bold text-[#EA4B71] text-base">{activeRoutes}</p>
             <p className="text-[11px] text-tinta-suave">Webhooks</p>
-          </div>
-          <div className="rounded-lg border border-humo/60 bg-nube/50 p-2">
-            <p className="font-bold text-tinta text-base">{data?.templates?.length ?? 4}</p>
-            <p className="text-[11px] text-tinta-suave">Plantillas</p>
-          </div>
-          <div className="rounded-lg border border-humo/60 bg-nube/50 p-2">
-            <p className="font-bold text-[#EA4B71] text-base">{data?.recent_logs?.length ?? 0}</p>
-            <p className="text-[11px] text-tinta-suave">Logs</p>
           </div>
         </div>
       </div>
@@ -147,7 +231,7 @@ export function N8nIntegrationCard({ onOpenTab }: { onOpenTab?: () => void }) {
       <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-humo/60">
         {onOpenTab && (
           <button type="button" onClick={onOpenTab} className="btn btn-primario !py-2 !px-4 text-xs flex-1">
-            ⚡ Abrir Orquestador n8n
+            🗺️ Abrir Hub & Diagramas n8n
           </button>
         )}
         <a
@@ -167,10 +251,12 @@ export function N8nIntegrationCard({ onOpenTab }: { onOpenTab?: () => void }) {
 
 export default function N8nTab() {
   const qc = useQueryClient();
-  const [subTab, setSubTab] = useState<"workflows" | "bridges" | "config" | "logs">("workflows");
+  const [subTab, setSubTab] = useState<"diagrams" | "workflows" | "bridges" | "config" | "logs">("diagrams");
   const [aviso, setAviso] = useState<{ tono: "ok" | "error"; texto: string } | null>(null);
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
   const [expandedLogId, setExpandedLogId] = useState<number | null>(null);
+  const [actionFilterCat, setActionFilterCat] = useState<string>("Todas");
+  const [actionSearch, setActionSearch] = useState<string>("");
 
   // Config form
   const [baseUrl, setBaseUrl] = useState("");
@@ -209,6 +295,40 @@ export default function N8nTab() {
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["admin-n8n-status"] });
     if (data?.config?.has_api_key) refetchWf();
+  };
+
+  const integrationsByCategory = useMemo(() => {
+    const map = new Map<string, IntegrationHealthItem[]>();
+    for (const item of data?.integrations_matrix?.integrations ?? []) {
+      const list = map.get(item.category) ?? [];
+      list.push(item);
+      map.set(item.category, list);
+    }
+    return Array.from(map.entries());
+  }, [data?.integrations_matrix]);
+
+  const actionCategories = useMemo(() => {
+    const s = new Set<string>();
+    for (const a of data?.supported_actions ?? []) {
+      if (a.category) s.add(a.category);
+    }
+    return ["Todas", ...Array.from(s)];
+  }, [data?.supported_actions]);
+
+  const filteredActions = useMemo(() => {
+    const q = actionSearch.trim().toLowerCase();
+    return (data?.supported_actions ?? []).filter((a) => {
+      if (actionFilterCat !== "Todas" && a.category !== actionFilterCat) return false;
+      if (!q) return true;
+      return a.action.toLowerCase().includes(q) || a.description.toLowerCase().includes(q);
+    });
+  }, [data?.supported_actions, actionFilterCat, actionSearch]);
+
+  const findLiveEditorUrl = (tpl: N8nTemplateMeta): string | null => {
+    const code = tpl.code.toLowerCase();
+    const match = (wfData?.workflows ?? []).find((w) => w.name.toLowerCase().includes(code));
+    if (match?.editor_url) return match.editor_url;
+    return data?.config?.base_url || null;
   };
 
   const saveCfgMut = useMutation({
@@ -256,12 +376,35 @@ export default function N8nTab() {
 
   const pushTemplateMut = useMutation({
     mutationFn: async (templateId: string) =>
-      (await api.post(`/admin/integrations/n8n/templates/${templateId}/push`)).data as { ok: boolean; name: string },
+      (await api.post(`/admin/integrations/n8n/templates/${templateId}/push`)).data as {
+        ok: boolean;
+        name: string;
+        editor_url?: string;
+      },
     onSuccess: (r) => {
       setAviso({ tono: "ok", texto: `🚀 Workflow «${r.name}» enviado a tu n8n (inactivo hasta que lo revises y actives).` });
       refetchWf();
     },
     onError: (err) => setAviso({ tono: "error", texto: mensajeError(err, "No se pudo enviar la plantilla a n8n.") }),
+  });
+
+  const pushAllMut = useMutation({
+    mutationFn: async () =>
+      (await api.post("/admin/integrations/n8n/templates/push-all")).data as {
+        ok: boolean;
+        created: Array<{ code: string; name: string }>;
+        skipped: string[];
+        routes_created: number;
+        errors: Array<{ code: string; error: string }>;
+      },
+    onSuccess: (r) => {
+      setAviso({
+        tono: r.errors.length === 0 ? "ok" : "error",
+        texto: `🚀 Instalados ${r.created.length} agente(s) · omitidos ${r.skipped.length} existente(s) · ${r.routes_created} webhook(s) auto-registrado(s).` + (r.errors.length ? ` Errores: ${r.errors.map((e) => `${e.code}: ${e.error}`).join("; ")}` : ""),
+      });
+      refresh();
+    },
+    onError: (err) => setAviso({ tono: "error", texto: mensajeError(err, "No se pudo instalar el paquete de agentes.") }),
   });
 
   const createRouteMut = useMutation({
@@ -340,19 +483,28 @@ export default function N8nTab() {
     }
   };
 
-  const handleDownloadTemplate = async (id: string) => {
+  const handleDownloadTemplate = async (tpl: N8nTemplateMeta) => {
     try {
-      const res = await api.get(`/admin/integrations/n8n/templates/${id}`);
+      const res = await api.get(`/admin/integrations/n8n/templates/${tpl.id}`);
       const blob = new Blob([JSON.stringify(res.data, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `alpacachino-n8n-${id}.json`;
+      a.download = tpl.json_filename || `alpacachino-n8n-${tpl.id}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      setAviso({ tono: "ok", texto: `Plantilla ${id}.json descargada. Impórtala en n8n y reemplaza PEGAR_TU_BRIDGE_SECRET.` });
+      setAviso({ tono: "ok", texto: `Plantilla ${tpl.json_filename} descargada. Impórtala en n8n y reemplaza PEGAR_TU_BRIDGE_SECRET.` });
     } catch (err) {
       setAviso({ tono: "error", texto: mensajeError(err, "No se pudo descargar la plantilla.") });
+    }
+  };
+
+  const handleCopyMermaid = async (tpl: N8nTemplateMeta) => {
+    try {
+      await navigator.clipboard.writeText(tpl.mermaid);
+      setAviso({ tono: "ok", texto: `Diagrama Mermaid de ${tpl.code} copiado al portapapeles.` });
+    } catch {
+      setAviso({ tono: "error", texto: "No se pudo copiar al portapapeles." });
     }
   };
 
@@ -368,28 +520,40 @@ export default function N8nTab() {
           </div>
           <div>
             <h2 className="font-display text-xl font-extrabold text-tinta sm:text-2xl">
-              n8n — Orquestador de Agentes e Integraciones
+              n8n — Hub Total de Agentes IA e Integraciones
             </h2>
             <p className="text-xs sm:text-sm text-tinta-suave">
-              Conecta Gemini, Antigravity, WhatsApp, Telegram, Catálogo e Infraestructura en flujos automáticos visuales.
+              {data.integrations_matrix?.total_count ?? 25} integraciones conectables · {data.supported_actions.length} acciones · {data.templates.length} modelos de agentes con diagramas visuales.
             </p>
           </div>
         </div>
-        <span
-          className={`rounded-full px-3 py-1 text-xs font-bold ${
-            data.config.has_api_key ? "bg-exito-tenue text-exito" : "bg-morado-tenue text-morado-texto"
-          }`}
-        >
-          {data.config.has_api_key ? "● n8n API conectada" : "● Bridge bidireccional activo"}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!data.config.has_api_key || pushAllMut.isPending}
+            onClick={() => pushAllMut.mutate()}
+            className="btn btn-primario !py-1.5 !px-3 text-xs"
+            title={data.config.has_api_key ? "Instala los 6 agentes y webhooks sin duplicar" : "Conecta tu API Key de n8n primero"}
+          >
+            {pushAllMut.isPending ? "Instalando…" : "🚀 Instalar los 6 Agentes (1 clic)"}
+          </button>
+          <span
+            className={`rounded-full px-3 py-1 text-xs font-bold ${
+              data.config.has_api_key ? "bg-exito-tenue text-exito" : "bg-morado-tenue text-morado-texto"
+            }`}
+          >
+            {data.config.has_api_key ? "● n8n API conectada" : "● Bridge bidireccional activo"}
+          </span>
+        </div>
       </div>
 
       {aviso && <Aviso tono={aviso.tono}>{aviso.texto}</Aviso>}
 
       <div className="flex flex-wrap gap-2 border-b border-humo">
         {[
+          { id: "diagrams" as const, label: `🗺️ Diagramas de Agentes (${data.templates.length})` },
           { id: "workflows" as const, label: "🧩 Workflows y Plantillas" },
-          { id: "bridges" as const, label: `🔗 Puentes entre Integraciones (${data.event_routes.length})` },
+          { id: "bridges" as const, label: `🔗 Puentes & ${data.supported_actions.length} Acciones` },
           { id: "config" as const, label: "⚙️ Conexión n8n" },
           { id: "logs" as const, label: `📜 Historial (${data.recent_logs.length})` },
         ].map((t) => (
@@ -406,18 +570,186 @@ export default function N8nTab() {
         ))}
       </div>
 
+      {/* ── DIAGRAMAS DE AGENTES & TOPOLOGÍA GLOBAL ─────────── */}
+      {subTab === "diagrams" && (
+        <div className="space-y-6">
+          {/* Mapa Global del Hub */}
+          <div className="panel p-5 border border-humo space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display text-base font-extrabold text-tinta">
+                  Arquitectura Global · Alpacachino Store ↔ n8n Hub
+                </h3>
+                <p className="text-xs text-tinta-suave">
+                  Estado en vivo de todas las integraciones conectadas al Bridge seguro (<code>/api/n8n/context</code> + <code>/api/n8n/actions</code> + eventos automáticos).
+                </p>
+              </div>
+              <span className="rounded-full bg-exito-tenue text-exito px-3 py-1 text-xs font-bold">
+                {data.integrations_matrix?.connected_count ?? 0}/{data.integrations_matrix?.total_count ?? 0} integraciones listas
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {integrationsByCategory.map(([cat, list]) => (
+                <div key={cat} className="rounded-xl border border-humo bg-nube/40 p-3 space-y-2">
+                  <p className="text-[11px] font-extrabold uppercase tracking-wider text-tinta-suave">{cat}</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {list.map((it) => (
+                      <span
+                        key={it.id}
+                        title={it.detail}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold border ${
+                          it.connected
+                            ? "bg-exito-tenue/80 text-exito border-exito/30"
+                            : "bg-superficie text-tinta-suave border-humo"
+                        }`}
+                      >
+                        <span className={`h-1.5 w-1.5 rounded-full ${it.connected ? "bg-exito" : "bg-tinta-suave/50"}`} />
+                        {it.name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-dashed border-[#EA4B71]/50 bg-[#EA4B71]/5 p-3 text-xs font-semibold text-tinta">
+              <span className="rounded-lg bg-superficie border border-humo px-2.5 py-1">Eventos Tienda (emit_n8n_event)</span>
+              <span className="text-[#EA4B71]">⟶</span>
+              <span className="rounded-lg bg-[#EA4B71] text-white px-3 py-1">n8n Orchestrator (6 Agentes IA)</span>
+              <span className="text-[#EA4B71]">⟶</span>
+              <span className="rounded-lg bg-superficie border border-humo px-2.5 py-1">Bridge API (/api/n8n/actions)</span>
+              <span className="text-[#EA4B71]">⟶</span>
+              <span className="rounded-lg bg-morado text-white px-2.5 py-1">Gemini IA (0 créditos Antigravity)</span>
+            </div>
+          </div>
+
+          {/* Diagramas individuales por agente */}
+          <div className="space-y-4">
+            <h3 className="font-display text-base font-extrabold text-tinta">
+              Diagramas de los 6 Modelos de Agentes IA
+            </h3>
+            {data.templates.map((tpl) => {
+              const editorUrl = findLiveEditorUrl(tpl);
+              return (
+                <div key={tpl.id} className="panel p-5 border border-humo space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1 max-w-2xl">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-md bg-[#EA4B71] text-white px-2 py-0.5 text-[10px] font-black tracking-wide">
+                          {tpl.code}
+                        </span>
+                        <h4 className="font-display text-sm sm:text-base font-extrabold text-tinta">{tpl.name}</h4>
+                      </div>
+                      <p className="text-xs text-tinta-suave leading-relaxed">{tpl.role}</p>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-tinta-suave pt-0.5">
+                        <span className="rounded bg-nube border border-humo px-2 py-0.5 font-mono">
+                          {tpl.trigger_label}
+                        </span>
+                        <span className="rounded bg-nube border border-humo px-2 py-0.5 font-mono">
+                          /webhook/{tpl.webhook_path}
+                        </span>
+                        <span className="rounded bg-nube border border-humo px-2 py-0.5 font-mono">
+                          {tpl.json_filename}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!data.config.has_api_key || pushTemplateMut.isPending}
+                        onClick={() => pushTemplateMut.mutate(tpl.id)}
+                        className="btn btn-primario !py-1.5 !px-3 text-xs"
+                      >
+                        🚀 Enviar a n8n
+                      </button>
+                      {editorUrl && (
+                        <a
+                          href={editorUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-secundario !py-1.5 !px-3 text-xs"
+                        >
+                          🔗 Abrir en n8n ↗
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadTemplate(tpl)}
+                        className="btn btn-secundario !py-1.5 !px-3 text-xs"
+                      >
+                        📥 JSON
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyMermaid(tpl)}
+                        className="btn btn-secundario !py-1.5 !px-3 text-xs"
+                      >
+                        📋 Mermaid
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Pipeline visual de nodos */}
+                  <div className="overflow-x-auto pb-1">
+                    <div className="flex items-stretch gap-2 min-w-max">
+                      {(tpl.steps ?? []).map((step, idx) => {
+                        const st = STEP_STYLE[step.kind] ?? STEP_STYLE.action;
+                        return (
+                          <div key={step.id} className="flex items-center gap-2">
+                            <div className={`w-44 rounded-xl border p-3 flex flex-col justify-between gap-1.5 ${st.bg} ${st.border}`}>
+                              <div className="flex items-center justify-between gap-1">
+                                <span className={`rounded px-1.5 py-0.5 text-[9px] font-black tracking-wide ${st.badge}`}>
+                                  {st.label}
+                                </span>
+                                <span className="text-[10px] font-semibold text-tinta-suave truncate">{step.integration}</span>
+                              </div>
+                              <p className="text-xs font-extrabold text-tinta leading-snug">{step.label}</p>
+                              <code className="text-[10px] font-mono text-tinta-suave break-all leading-tight">
+                                {step.action_or_endpoint}
+                              </code>
+                            </div>
+                            {idx < tpl.steps.length - 1 && (
+                              <span className="text-lg font-bold text-[#EA4B71] select-none" aria-hidden="true">→</span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* ── WORKFLOWS Y PLANTILLAS ─────────────────────────── */}
       {subTab === "workflows" && (
         <div className="space-y-6">
           <div className="space-y-3">
-            <h3 className="font-display text-base font-extrabold text-tinta">
-              Plantillas listas para Alpacachino Store
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-base font-extrabold text-tinta">
+                6 Agentes listos para Alpacachino Store
+              </h3>
+              <button
+                type="button"
+                disabled={!data.config.has_api_key || pushAllMut.isPending}
+                onClick={() => pushAllMut.mutate()}
+                className="btn btn-primario !py-1.5 !px-3 text-xs"
+              >
+                {pushAllMut.isPending ? "Instalando…" : "🚀 Instalar los 6 Agentes + Webhooks (1 clic)"}
+              </button>
+            </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {data.templates.map((tpl) => (
                 <div key={tpl.id} className="panel p-4 border border-humo flex flex-col justify-between gap-3">
                   <div className="space-y-2">
-                    <h4 className="font-bold text-sm text-tinta">{tpl.name}</h4>
+                    <div className="flex items-center gap-2">
+                      <span className="rounded bg-[#EA4B71] text-white px-1.5 py-0.5 text-[10px] font-black">{tpl.code}</span>
+                      <h4 className="font-bold text-sm text-tinta">{tpl.name}</h4>
+                    </div>
                     <p className="text-xs text-tinta-suave leading-relaxed">{tpl.description}</p>
                     <div className="flex flex-wrap gap-1.5">
                       {tpl.integrations.map((tag) => (
@@ -438,7 +770,7 @@ export default function N8nTab() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleDownloadTemplate(tpl.id)}
+                      onClick={() => void handleDownloadTemplate(tpl)}
                       className="btn btn-secundario !py-1.5 !px-3 text-xs"
                     >
                       📥 Descargar JSON
@@ -460,12 +792,12 @@ export default function N8nTab() {
             </div>
             {!data.config.has_api_key ? (
               <p className="text-xs text-tinta-suave">
-                Conecta tu URL y API Key en <b>Conexión n8n</b> para listar, activar/desactivar workflows y enviar plantillas en 1 clic.
+                Conecta tu URL y API Key en <b>Conexión n8n</b> para listar, activar/desactivar workflows y enviar los 6 agentes en 1 clic.
               </p>
             ) : wfData?.error ? (
               <p className="text-xs text-alerta">{wfData.error}</p>
             ) : (wfData?.workflows?.length ?? 0) === 0 ? (
-              <p className="text-xs text-tinta-suave">No se encontraron workflows aún. Envía una plantilla arriba para empezar.</p>
+              <p className="text-xs text-tinta-suave">No se encontraron workflows aún. Usa «Instalar los 6 Agentes (1 clic)» arriba.</p>
             ) : (
               <div className="overflow-x-auto rounded-xl border border-humo">
                 <table className="w-full text-xs">
@@ -474,7 +806,7 @@ export default function N8nTab() {
                       <th className="p-2.5 text-left">Workflow</th>
                       <th className="p-2.5 text-center">Nodos</th>
                       <th className="p-2.5 text-center">Estado</th>
-                      <th className="p-2.5 text-right">Acción</th>
+                      <th className="p-2.5 text-right">Acciones</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-humo">
@@ -487,7 +819,17 @@ export default function N8nTab() {
                             {w.active ? "Activo" : "Inactivo"}
                           </span>
                         </td>
-                        <td className="p-2.5 text-right">
+                        <td className="p-2.5 text-right whitespace-nowrap space-x-2">
+                          {w.editor_url && (
+                            <a
+                              href={w.editor_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="btn btn-secundario !py-1 !px-2.5 text-[11px] inline-block"
+                            >
+                              Abrir ↗
+                            </a>
+                          )}
                           <button
                             type="button"
                             className="btn btn-secundario !py-1 !px-2.5 text-[11px]"
@@ -520,13 +862,23 @@ export default function N8nTab() {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div className="rounded-xl border border-humo bg-nube/60 p-3 space-y-1">
-                <p className="font-bold text-tinta">GET · Leer contexto real</p>
+              <div className="rounded-xl border border-humo bg-nube/60 p-3 space-y-1.5">
+                <p className="font-bold text-tinta">GET · Leer contexto real (10 scopes)</p>
                 <code className="block font-mono text-[11px] break-all text-morado-texto">{data.bridge_urls.context_url}?scope=products</code>
+                <div className="flex flex-wrap gap-1 pt-1">
+                  {(data.bridge_urls.context_scopes ?? ["summary", "products", "permuta", "orders", "reviews", "shipments", "channels", "buscalibre", "inbox", "integrations_health"]).map((sc) => (
+                    <span key={sc} className="rounded bg-superficie border border-humo px-1.5 py-0.5 font-mono text-[10px] text-tinta-suave">
+                      {sc}
+                    </span>
+                  ))}
+                </div>
               </div>
-              <div className="rounded-xl border border-humo bg-nube/60 p-3 space-y-1">
-                <p className="font-bold text-tinta">POST · Ejecutar acción en integraciones</p>
+              <div className="rounded-xl border border-humo bg-nube/60 p-3 space-y-1.5">
+                <p className="font-bold text-tinta">POST · Ejecutar acción en integraciones ({data.supported_actions.length})</p>
                 <code className="block font-mono text-[11px] break-all text-morado-texto">{data.bridge_urls.actions_url}</code>
+                <p className="text-[11px] text-tinta-suave">
+                  Todas las integraciones expuestas de forma segura. Blue Express mantiene <code>never_pay=True</code> fijo.
+                </p>
               </div>
             </div>
 
@@ -543,22 +895,53 @@ export default function N8nTab() {
               </button>
             </div>
 
-            <div className="space-y-2">
-              <p className="font-bold text-tinta">Acciones disponibles para tus agentes en n8n</p>
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-bold text-tinta">Acciones disponibles para tus agentes ({filteredActions.length}/{data.supported_actions.length})</p>
+                <input
+                  className="campo !py-1 !px-2.5 !text-xs max-w-[220px]"
+                  placeholder="Buscar acción…"
+                  value={actionSearch}
+                  onChange={(e) => setActionSearch(e.target.value)}
+                />
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {actionCategories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setActionFilterCat(cat)}
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-semibold border transition-colors ${
+                      actionFilterCat === cat
+                        ? "bg-morado text-white border-morado"
+                        : "bg-nube text-tinta-suave border-humo hover:text-tinta"
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                {data.supported_actions.map((a) => (
+                {filteredActions.map((a) => (
                   <div key={a.action} className="rounded-xl border border-humo p-3 space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <code className="font-mono font-bold text-morado-texto">{a.action}</code>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <code className="font-mono font-bold text-morado-texto truncate">{a.action}</code>
+                        {a.category && (
+                          <span className="rounded bg-nube border border-humo px-1.5 py-0.5 text-[9px] font-semibold text-tinta-suave shrink-0">
+                            {a.category}
+                          </span>
+                        )}
+                      </div>
                       <button
                         type="button"
-                        className="text-[11px] text-morado-texto font-semibold hover:underline"
+                        className="text-[11px] text-morado-texto font-semibold hover:underline shrink-0"
                         onClick={() => {
                           navigator.clipboard.writeText(JSON.stringify(a.example, null, 2));
                           setAviso({ tono: "ok", texto: `JSON de ejemplo para ${a.action} copiado.` });
                         }}
                       >
-                        📋 Copiar JSON
+                        📋 JSON
                       </button>
                     </div>
                     <p className="text-[11px] text-tinta-suave">{a.description}</p>
@@ -570,7 +953,7 @@ export default function N8nTab() {
 
           <div className="panel p-5 border border-humo space-y-4 text-xs">
             <h3 className="font-display text-base font-extrabold text-tinta">
-              2. Salida (Alpacachino Store → Webhooks n8n)
+              2. Salida automática (Alpacachino Store → Webhooks n8n)
             </h3>
 
             <form
@@ -602,7 +985,7 @@ export default function N8nTab() {
             </form>
 
             {data.event_routes.length === 0 ? (
-              <p className="text-tinta-suave">Aún no hay webhooks salientes configurados.</p>
+              <p className="text-tinta-suave">Aún no hay webhooks salientes configurados. Conecta n8n y usa «Instalar los 6 Agentes» para crearlos automáticamente.</p>
             ) : (
               <div className="overflow-x-auto rounded-xl border border-humo">
                 <table className="w-full text-xs">
@@ -665,7 +1048,7 @@ export default function N8nTab() {
 
             <div>
               <label className="font-semibold text-tinta-suave">URL base de tu instancia n8n</label>
-              <input className="campo mt-1 font-mono text-sm" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://tu-instancia.app.n8n.cloud" />
+              <input className="campo mt-1 font-mono text-sm" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://n8n.alpacachino.com o https://tu-instancia.app.n8n.cloud" />
             </div>
 
             <div>
@@ -706,15 +1089,15 @@ export default function N8nTab() {
             <h4 className="font-display text-sm font-extrabold text-tinta">2 formas de usar n8n</h4>
             <div className="space-y-1">
               <p className="font-bold text-tinta">Opción A · n8n Cloud / VPS (24/7)</p>
-              <p>Crea una API Key en <b>n8n → Settings → n8n API</b>, pégala aquí con tu URL pública HTTPS y listo.</p>
+              <p>Crea una API Key en <b>n8n → Settings → n8n API</b>, pégala aquí con tu URL pública HTTPS y pulsa <b>Instalar los 6 Agentes (1 clic)</b>.</p>
             </div>
             <div className="space-y-1 pt-2 border-t border-humo/60">
-              <p className="font-bold text-tinta">Opción B · n8n Gratis en tu PC</p>
+              <p className="font-bold text-tinta">Opción B · n8n Gratis en tu PC + Cloudflare</p>
               <p>
                 Ejecuta <code className="font-mono">Automatizacion\Iniciar_n8n_Local.bat</code> (abre <code className="font-mono">localhost:5678</code>).
               </p>
               <p>
-                Para conectar webhooks desde Render hacia tu PC, expón el puerto 5678 con Cloudflare Tunnel y pega esa URL HTTPS aquí.
+                Como <b>alpacachino.com</b> ya está en Cloudflare, puedes exponer el puerto 5678 con Cloudflare Tunnel como <code className="font-mono">https://n8n.alpacachino.com</code> y pegarlo aquí.
               </p>
             </div>
           </div>

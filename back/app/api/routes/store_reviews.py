@@ -333,10 +333,18 @@ def create_store_review(
         },
     ).fetchone()
     db.commit()
+    serialized = _serialize_review(row)
+
+    try:
+        from app.api.routes.n8n_integration import emit_n8n_event
+
+        emit_n8n_event("review.created", serialized)
+    except Exception:
+        pass
 
     return {
         "ok": True,
-        "review": _serialize_review(row),
+        "review": serialized,
         "summary": _compute_summary(db),
     }
 
