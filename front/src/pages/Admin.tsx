@@ -22,6 +22,7 @@ import AntigravityTab from "./admin/AntigravityPanel";
 import GeminiTab from "./admin/GeminiPanel";
 import N8nTab from "./admin/N8nPanel";
 import TestingLabTab from "./admin/TestingLabTab";
+import DataScienceTab from "./admin/DataScienceTab";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -115,7 +116,8 @@ type Tab =
   | "correo"
   | "integraciones"
   | "monitoreo"
-  | "testeos";
+  | "testeos"
+  | "datascience";
 
 const ORDER_STATUSES = [
   "pending",
@@ -233,6 +235,7 @@ export default function Admin() {
     { id: "integraciones", label: "Integraciones" },
     { id: "monitoreo", label: "Monitoreo" },
     { id: "testeos", label: "🧪 Testeos" },
+    { id: "datascience", label: "📊 Data Science" },
   ];
 
   return (
@@ -346,6 +349,7 @@ export default function Admin() {
         )}
         {tab === "monitoreo" && <MonitoreoTab />}
         {tab === "testeos" && <TestingLabTab />}
+        {tab === "datascience" && <DataScienceTab />}
       </div>
     </div>
   );

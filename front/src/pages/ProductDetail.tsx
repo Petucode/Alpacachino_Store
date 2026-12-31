@@ -124,6 +124,23 @@ export default function ProductDetail() {
     enabled: !!producto?.id,
   });
 
+  const { data: recomendaciones } = useQuery({
+    queryKey: ["product-recs", sku],
+    queryFn: async () => {
+      const res = await api.get(`/products/${sku}/recommendations`, { params: { limit: 4 } });
+      return (res.data?.items ?? []) as Array<{
+        sku: string;
+        title: string;
+        publisher: string | null;
+        price: number;
+        cover_url: string | null;
+        score_pct: number;
+        reason: string;
+      }>;
+    },
+    enabled: !!sku,
+  });
+
   if (isLoading) return <Cargando texto="Cargando el título" />;
   if (error || !producto)
     return (
@@ -523,6 +540,41 @@ export default function ProductDetail() {
           )}
         </div>
       </div>
+
+      {recomendaciones && recomendaciones.length > 0 && (
+        <section className="mt-14">
+          <h2 className="titulo-seccion mb-4">También te puede interesar</h2>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+            {recomendaciones.map((rec) => (
+              <Link
+                key={rec.sku}
+                to={`/producto/${rec.sku}`}
+                className="panel overflow-hidden border border-humo hover:border-morado transition-colors flex flex-col"
+              >
+                <div className="aspect-[3/4] bg-nube overflow-hidden">
+                  {rec.cover_url ? (
+                    <img src={rec.cover_url} alt={rec.title} className="h-full w-full object-cover" loading="lazy" />
+                  ) : (
+                    <div className="h-full w-full flex items-center justify-center text-xs text-tinta-suave">Sin portada</div>
+                  )}
+                </div>
+                <div className="p-3 space-y-1 flex-1 flex flex-col justify-between">
+                  <div>
+                    <p className="font-bold text-xs text-tinta line-clamp-2">{rec.title}</p>
+                    <p className="text-[10px] text-tinta-suave mt-0.5 truncate">{rec.reason}</p>
+                  </div>
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="font-extrabold text-sm text-morado-texto">{clp(rec.price)}</span>
+                    <span className="rounded-full bg-morado-tenue text-morado-texto px-1.5 py-0.5 text-[9px] font-bold">
+                      {rec.score_pct}% afín
+                    </span>
+                  </div>
+                </div>
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
 
       <section id="resenas" className="mt-16 scroll-mt-24">
         <div className="mb-6 flex flex-wrap items-end justify-between gap-3">

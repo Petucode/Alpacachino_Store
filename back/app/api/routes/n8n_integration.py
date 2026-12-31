@@ -253,6 +253,12 @@ SUPPORTED_ACTIONS = [
         "description": "Registra una nota de auditoría de un agente en el historial de n8n.",
         "example": {"action": "log.note", "params": {"event": "agent.decision", "note": "Decisión registrada por agente"}},
     },
+    {
+        "action": "datascience.insights",
+        "category": "Respaldo y Datos",
+        "description": "Devuelve outliers de precio (Z-Score/IQR), productos estancados (Bayesiano) y consenso Multi-Agente MAS.",
+        "example": {"action": "datascience.insights", "params": {}},
+    },
 ]
 
 _DDL_STATEMENTS = [
@@ -2704,6 +2710,10 @@ def _dispatch_action(db: Session, action: str, params: dict) -> dict:
 
     if action == "log.note":
         return {"event": str(params.get("event") or "agent.note"), "note": str(params.get("note") or "")}
+
+    if action == "datascience.insights":
+        from app.api.routes.data_science import ds_overview
+        return ds_overview(db=db, _=None)
 
     raise HTTPException(
         status_code=400,
