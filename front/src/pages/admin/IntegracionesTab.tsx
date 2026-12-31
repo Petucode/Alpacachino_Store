@@ -29,6 +29,7 @@ import {
 } from "./InfraPanels";
 import { AntigravityIntegrationCard } from "./AntigravityPanel";
 import { GeminiIntegrationCard } from "./GeminiPanel";
+import { OllamaIntegrationCard } from "./OllamaPanel";
 import { GoogleAiStudioIntegrationCard } from "./GoogleAiStudioPanel";
 import { N8nIntegrationCard } from "./N8nPanel";
 
@@ -240,6 +241,7 @@ export default function IntegracionesTab({
   onGoToPermuta,
   onGoToAntigravity,
   onGoToGemini,
+  onGoToOllama,
   onGoToN8n,
   onGoToMonitoreo,
 }: {
@@ -249,6 +251,7 @@ export default function IntegracionesTab({
   onGoToPermuta?: () => void;
   onGoToAntigravity?: () => void;
   onGoToGemini?: () => void;
+  onGoToOllama?: () => void;
   onGoToN8n?: () => void;
   onGoToMonitoreo?: () => void;
 } = {}) {
@@ -542,6 +545,7 @@ export default function IntegracionesTab({
         />
         <AntigravityIntegrationCard onOpenTab={onGoToAntigravity} />
         <GeminiIntegrationCard onOpenTab={onGoToGemini} />
+        <OllamaIntegrationCard onOpenTab={onGoToOllama} />
         <GoogleAiStudioIntegrationCard onOpenTab={onGoToGemini} />
         <N8nIntegrationCard onOpenTab={onGoToN8n} />
         {PLATFORMS.map((platform) => {

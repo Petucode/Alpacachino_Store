@@ -20,6 +20,7 @@ import TelegramTab from "./admin/TelegramTab";
 import WhakoomPermutaTab from "./admin/WhakoomPermutaTab";
 import AntigravityTab from "./admin/AntigravityPanel";
 import GeminiTab from "./admin/GeminiPanel";
+import OllamaTab from "./admin/OllamaPanel";
 import N8nTab from "./admin/N8nPanel";
 import TestingLabTab from "./admin/TestingLabTab";
 import DataScienceTab from "./admin/DataScienceTab";
@@ -112,6 +113,7 @@ type Tab =
   | "permuta"
   | "antigravity"
   | "gemini"
+  | "ollama"
   | "n8n"
   | "correo"
   | "integraciones"
@@ -225,6 +227,7 @@ export default function Admin() {
     { id: "permuta", label: "Permuta / Whakoom", badge: permutaBadge },
     { id: "antigravity", label: "Antigravity", badge: agBadge },
     { id: "gemini", label: "Gemini IA" },
+    { id: "ollama", label: "🦙 Ollama Local" },
     { id: "n8n", label: "n8n Agentes" },
     { id: "moderacion", label: "Moderación" },
     { id: "usuarios", label: "Usuarios" },
@@ -330,6 +333,7 @@ export default function Admin() {
         {tab === "permuta" && <WhakoomPermutaTab />}
         {tab === "antigravity" && <AntigravityTab />}
         {tab === "gemini" && <GeminiTab />}
+        {tab === "ollama" && <OllamaTab />}
         {tab === "n8n" && <N8nTab />}
         {tab === "correo" && <CorreoTab initialSubTab={emailSubTab} />}
         {tab === "integraciones" && (
@@ -343,6 +347,7 @@ export default function Admin() {
             onGoToPermuta={() => setTab("permuta")}
             onGoToAntigravity={() => setTab("antigravity")}
             onGoToGemini={() => setTab("gemini")}
+            onGoToOllama={() => setTab("ollama")}
             onGoToN8n={() => setTab("n8n")}
             onGoToMonitoreo={() => setTab("monitoreo")}
           />

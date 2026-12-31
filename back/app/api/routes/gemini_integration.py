@@ -928,6 +928,29 @@ def call_gemini_core(
                 "remaining": _compute_usage_summary(db, row),
             }
 
+    if allow_fallback:
+        try:
+            from app.api.routes.ollama_integration import try_ollama_fallback
+
+            ollama_res = try_ollama_fallback(
+                db,
+                parts=parts,
+                system_instruction=system_instruction,
+                title=title,
+                prompt_preview=preview,
+                response_mime_type=response_mime_type,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                last_status=last_status,
+                trace=trace,
+                emit_fn=_emit,
+                remaining_summary=_compute_usage_summary(db, row),
+            )
+            if ollama_res is not None:
+                return ollama_res
+        except Exception:
+            pass
+
     detail_full = f"{last_error} | Intentos: {', '.join(attempts_summary)}"
     _emit("model_error", "error", detail_full)
     raise HTTPException(status_code=last_status, detail=detail_full)

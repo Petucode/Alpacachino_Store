@@ -75,6 +75,12 @@ SUPPORTED_ACTIONS = [
         "example": {"action": "gemini.prompt", "params": {"prompt": "Redacta un copy corto para Dragon Ball Super Tomo 9", "include_store_context": True}},
     },
     {
+        "action": "ollama.prompt",
+        "category": "IA",
+        "description": "Envía un prompt directamente a Ollama local en tu PC (0 créditos, privado y sin límite de cuota).",
+        "example": {"action": "ollama.prompt", "params": {"prompt": "Redacta un copy corto para Dragon Ball Super Tomo 9", "model": "mistral:7b"}},
+    },
+    {
         "action": "gemini.generate_description",
         "category": "IA",
         "description": "Genera descripción comercial manteniendo la plantilla oficial de Alpacachino Store y sus links.",
@@ -594,6 +600,14 @@ def _collect_integrations_health(db: Session) -> dict:
         add("gemini", "Gemini IA Studio", "IA", cnt > 0, f"{cnt} perfil(es) con API Key" if cnt > 0 else "Sin API Key activa")
     else:
         add("gemini", "Gemini IA Studio", "IA", False, "Tabla no creada")
+
+    if "ollama_integration_config" in tables:
+        conn = bool(_safe_scalar(db, "SELECT is_connected FROM ollama_integration_config WHERE id = 1", default=False))
+        mdl = str(_safe_scalar(db, "SELECT default_model FROM ollama_integration_config WHERE id = 1", default="mistral:7b") or "mistral:7b")
+        fb = bool(_safe_scalar(db, "SELECT fallback_on_gemini_error FROM ollama_integration_config WHERE id = 1", default=True))
+        add("ollama", "Ollama Local (PC)", "IA", conn, f"Modelo {mdl} · respaldo Gemini {'ON' if fb else 'OFF'}" if conn else "Puente local sin verificar")
+    else:
+        add("ollama", "Ollama Local (PC)", "IA", False, "Sin inicializar")
 
     if "antigravity_bridge_state" in tables:
         ls = bool(_safe_scalar(db, "SELECT ls_connected FROM antigravity_bridge_state WHERE id = 1", default=False))
@@ -2725,6 +2739,26 @@ def _dispatch_action(db: Session, action: str, params: dict) -> dict:
         from app.api.routes.vision_dl import vision_audit_covers
         lim = max(4, min(int(params.get("limit") or 12), 24))
         return vision_audit_covers(limit=lim, db=db, _=None)
+
+    if action == "ollama.prompt":
+        from app.api.routes.ollama_integration import call_ollama_chat
+        prompt_text = str(params.get("prompt") or "").strip()
+        if not prompt_text:
+            raise HTTPException(status_code=400, detail="Falta parámetro 'prompt' para ollama.prompt.")
+        try:
+            return call_ollama_chat(
+                db,
+                prompt=prompt_text,
+                system_instruction=str(params.get("system_instruction") or ""),
+                model=str(params.get("model")).strip() if params.get("model") else None,
+                response_mime_type="application/json" if params.get("response_json") else None,
+                temperature=float(params.get("temperature", 0.3)),
+                max_output_tokens=int(params.get("max_output_tokens", 1024)),
+                title=str(params.get("title") or "n8n ollama.prompt"),
+                source="n8n",
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
 
     raise HTTPException(
         status_code=400,
