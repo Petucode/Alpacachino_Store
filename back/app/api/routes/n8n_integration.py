@@ -117,6 +117,24 @@ SUPPORTED_ACTIONS = [
         "description": "Envía un correo HTML con plantilla de Alpacachino Store usando la cuenta principal configurada.",
         "example": {"action": "email.send", "params": {"to": "cliente@ejemplo.cl", "subject": "Gracias por tu compra en Alpacachino Store", "body_text": "Tu pedido ya está registrado.", "cta_label": "Ver tienda", "cta_url": "https://alpacachino.com"}},
     },
+    {
+        "action": "inbox.reply_conversation",
+        "category": "Mensajería",
+        "description": "Responde una conversación en Chat Web, Facebook Marketplace/Messenger o Instagram DM.",
+        "example": {"action": "inbox.reply_conversation", "params": {"conversation_id": 1, "body": "Hola! Sí está disponible. Hacemos envíos por Blue Express y Starken."}},
+    },
+    {
+        "action": "inbox.reply_comment",
+        "category": "Mensajería",
+        "description": "Encola respuesta a un comentario en una publicación de Facebook o Instagram.",
+        "example": {"action": "inbox.reply_comment", "params": {"comment_id": 1, "body": "Hola! Te escribimos por interno con los detalles."}},
+    },
+    {
+        "action": "inbox.sync",
+        "category": "Mensajería",
+        "description": "Encola sincronización de conversaciones y comentarios desde Messenger e Instagram DM.",
+        "example": {"action": "inbox.sync", "params": {"scope": "all"}},
+    },
     # ── Catálogo & Canales Multicanal ──
     {
         "action": "product.update_stock_price",
@@ -713,28 +731,33 @@ TEMPLATE_META = [
         "id": "agent_sales_omnichannel",
         "code": "AG-01",
         "name": "🤖 Agente Ventas & Atención Omnicanal 24/7",
-        "role": "Atiende consultas de Web Chat/WhatsApp leyendo catálogo real, cotizando Blue Express y Starken, y respondiendo con Gemini IA.",
+        "role": "Atiende consultas de TODOS los canales (Chat Web, FB Marketplace/Messenger, Instagram DM, WhatsApp, Telegram y Correo) leyendo catálogo real, cotizando envíos y respondiendo con Gemini IA.",
         "trigger_event": "inbox.message_received",
         "trigger_label": "Webhook · inbox.message_received",
         "webhook_path": "alpacachino-ventas-agente",
         "json_filename": "01_agente_ventas_omnicanal.json",
-        "description": "Recibe consultas de clientes, consulta stock y precios reales, cotiza envíos Blue Express (Las Condes) y Starken, genera una respuesta con Gemini IA y la envía por WhatsApp.",
-        "integrations": ["n8n", "Inbox Web", "Catálogo", "Blue Express", "Starken", "Gemini IA", "WhatsApp"],
+        "description": "Recibe consultas de cualquier canal, lee stock/precios reales, cotiza Blue Express y Starken, redacta respuesta con Gemini IA y la envía de vuelta al mismo canal mediante un Switch automático.",
+        "integrations": ["n8n", "Chat Web", "FB Marketplace", "Instagram DM", "WhatsApp", "Telegram", "Correo", "Blue Express", "Starken", "Gemini IA"],
         "steps": [
-            {"id": "wh1", "label": "Consulta entrante", "kind": "trigger", "integration": "Inbox / WA", "action_or_endpoint": "POST /webhook/alpacachino-ventas-agente"},
+            {"id": "wh1", "label": "Consulta entrante", "kind": "trigger", "integration": "Todos los canales", "action_or_endpoint": "POST /webhook/alpacachino-ventas-agente"},
             {"id": "ctx1", "label": "Leer catálogo", "kind": "context", "integration": "Catálogo", "action_or_endpoint": "GET /api/n8n/context?scope=products"},
             {"id": "bx1", "label": "Cotizar Blue Express", "kind": "action", "integration": "Blue Express", "action_or_endpoint": "bluex.quote"},
             {"id": "st1", "label": "Cotizar Starken", "kind": "action", "integration": "Starken", "action_or_endpoint": "starken.quote"},
             {"id": "gem1", "label": "Redactar respuesta", "kind": "ai", "integration": "Gemini IA", "action_or_endpoint": "gemini.suggest_reply"},
-            {"id": "wa1", "label": "Responder cliente", "kind": "action", "integration": "WhatsApp", "action_or_endpoint": "whatsapp.send_message"},
+            {"id": "sw1", "label": "Switch por canal", "kind": "condition", "integration": "Router", "action_or_endpoint": "web / messenger / ig / wa / tg / email"},
+            {"id": "out1", "label": "Responder en canal", "kind": "action", "integration": "Omnicanal", "action_or_endpoint": "inbox.reply_conversation / wa / tg / email"},
         ],
         "mermaid": "\n".join([
             "flowchart LR",
             '  A["Webhook: inbox.message_received"] --> B["GET Catálogo real"]',
-            '  B --> C["Blue Express (Las Condes)"]',
-            '  C --> D["Starken Quote"]',
-            '  D --> E["Gemini IA: suggest_reply"]',
-            '  E --> F["WhatsApp: send_message"]',
+            '  B --> C["Blue Express + Starken Quote"]',
+            '  C --> D["Gemini IA: suggest_reply"]',
+            '  D --> E{"Switch por canal"}',
+            '  E -->|Web / FB MP / IG DM| F["inbox.reply_conversation"]',
+            '  E -->|WhatsApp| G["whatsapp.send_message"]',
+            '  E -->|Telegram| H["telegram.send_message"]',
+            '  E -->|Correo| I["email.send"]',
+            '  E -->|Otro| J["log.note"]',
         ]),
     },
     {
@@ -925,6 +948,24 @@ def _build_template_workflow(template_id: str, api_base: str, secret_value: str)
         }
 
     if tid == "agent_sales_omnichannel":
+        def _bool_rule(rid: str, expr: str, out_key: str) -> dict:
+            return {
+                "conditions": {
+                    "options": {"caseSensitive": True, "leftValue": "", "typeValidation": "loose", "version": 2},
+                    "conditions": [
+                        {
+                            "id": rid,
+                            "leftValue": expr,
+                            "rightValue": True,
+                            "operator": {"type": "boolean", "operation": "true", "singleValue": True},
+                        }
+                    ],
+                    "combinator": "and",
+                },
+                "renameOutput": True,
+                "outputKey": out_key,
+            }
+
         return {
             "name": "Alpacachino - AG-01 Agente Ventas y Atencion Omnicanal",
             "nodes": [
@@ -933,33 +974,75 @@ def _build_template_workflow(template_id: str, api_base: str, secret_value: str)
                     "name": "Webhook Consulta",
                     "type": "n8n-nodes-base.webhook",
                     "typeVersion": 2,
-                    "position": [180, 300],
+                    "position": [160, 320],
                     "parameters": {"httpMethod": "POST", "path": "alpacachino-ventas-agente", "responseMode": "onReceived"},
                 },
-                http_get("ctx1", "Leer Catalogo", [400, 300], f"{ctx_url}?scope=products&limit=20"),
+                http_get("ctx1", "Leer Catalogo", [360, 320], f"{ctx_url}?scope=products&limit=20"),
                 http_post(
                     "bx1",
                     "Cotizar Blue Express",
-                    [620, 300],
+                    [560, 320],
                     "={{ JSON.stringify({ action: 'bluex.quote', params: { dest_region: $('Webhook Consulta').item.json.body?.data?.dest_region || 'Región Metropolitana', dest_commune: $('Webhook Consulta').item.json.body?.data?.dest_commune || 'Providencia', delivery_type: 'punto_blue', size_code: 'S', weight_kg: 0.8 } }) }}",
                 ),
                 http_post(
                     "st1",
                     "Cotizar Starken",
-                    [840, 300],
+                    [760, 320],
                     "={{ JSON.stringify({ action: 'starken.quote', params: { dest_region: $('Webhook Consulta').item.json.body?.data?.dest_region || 'Región Metropolitana', dest_commune: $('Webhook Consulta').item.json.body?.data?.dest_commune || 'Providencia', delivery_type: 'sucursal', size_code: 'S', weight_kg: 0.8 } }) }}",
                 ),
                 http_post(
                     "gem1",
                     "Gemini Sugerir Respuesta",
-                    [1060, 300],
-                    "={{ JSON.stringify({ action: 'gemini.suggest_reply', params: { channel: $('Webhook Consulta').item.json.body?.data?.channel || 'whatsapp', customer_name: $('Webhook Consulta').item.json.body?.data?.customer_name || 'Cliente', product_sku: $('Webhook Consulta').item.json.body?.data?.product_sku || '', product_title: $('Webhook Consulta').item.json.body?.data?.product_title || '', messages: [{ sender: 'cliente', body: $('Webhook Consulta').item.json.body?.data?.message || 'Hola, consulta de disponibilidad y envío' }] } }) }}",
+                    [960, 320],
+                    "={{ JSON.stringify({ action: 'gemini.suggest_reply', params: { channel: $('Webhook Consulta').item.json.body?.data?.channel || 'web_chat', customer_name: $('Webhook Consulta').item.json.body?.data?.customer_name || 'Cliente', product_sku: $('Webhook Consulta').item.json.body?.data?.product_sku || '', product_title: $('Webhook Consulta').item.json.body?.data?.product_title || '', messages: [{ sender: 'cliente', body: $('Webhook Consulta').item.json.body?.data?.message || 'Hola, consulta de disponibilidad y envío' }] } }) }}",
+                ),
+                {
+                    "id": "sw1",
+                    "name": "Switch Canal",
+                    "type": "n8n-nodes-base.switch",
+                    "typeVersion": 3.2,
+                    "position": [1180, 320],
+                    "parameters": {
+                        "rules": {
+                            "values": [
+                                _bool_rule("r_inbox", "={{ ['web_chat','messenger','instagram_dm'].includes($('Webhook Consulta').item.json.body?.data?.channel || '') }}", "Web_FB_IG"),
+                                _bool_rule("r_wa", "={{ ($('Webhook Consulta').item.json.body?.data?.channel || '') === 'whatsapp' }}", "WhatsApp"),
+                                _bool_rule("r_tg", "={{ ($('Webhook Consulta').item.json.body?.data?.channel || '') === 'telegram' }}", "Telegram"),
+                                _bool_rule("r_em", "={{ ($('Webhook Consulta').item.json.body?.data?.channel || '') === 'email' }}", "Email"),
+                            ]
+                        },
+                        "options": {"fallbackOutput": "extra"},
+                    },
+                },
+                http_post(
+                    "ib1",
+                    "Responder Inbox Web FB IG",
+                    [1440, 80],
+                    "={{ JSON.stringify({ action: 'inbox.reply_conversation', params: { conversation_id: $('Webhook Consulta').item.json.body?.data?.conversation_id, body: $('Gemini Sugerir Respuesta').item.json.result?.reply || 'Hola! Ya revisamos tu consulta.' } }) }}",
                 ),
                 http_post(
                     "wa1",
                     "Enviar WhatsApp",
-                    [1280, 300],
-                    "={{ JSON.stringify({ action: 'whatsapp.send_message', params: { jid_or_phone: $('Webhook Consulta').item.json.body?.data?.phone || '+56900000000', text: $json.result?.reply || 'Hola! Ya revisamos tu consulta.' } }) }}",
+                    [1440, 220],
+                    "={{ JSON.stringify({ action: 'whatsapp.send_message', params: { jid_or_phone: $('Webhook Consulta').item.json.body?.data?.jid_or_phone || $('Webhook Consulta').item.json.body?.data?.phone || '+56959055916', text: $('Gemini Sugerir Respuesta').item.json.result?.reply || 'Hola! Ya revisamos tu consulta.' } }) }}",
+                ),
+                http_post(
+                    "tg1",
+                    "Enviar Telegram",
+                    [1440, 360],
+                    "={{ JSON.stringify({ action: 'telegram.send_message', params: { target: String($('Webhook Consulta').item.json.body?.data?.chat_id || $('Webhook Consulta').item.json.body?.data?.target || 'REEMPLAZAR_TU_CHAT_ID'), text: $('Gemini Sugerir Respuesta').item.json.result?.reply || 'Hola! Ya revisamos tu consulta.' } }) }}",
+                ),
+                http_post(
+                    "em1",
+                    "Enviar Correo",
+                    [1440, 500],
+                    "={{ JSON.stringify({ action: 'email.send', params: { to: $('Webhook Consulta').item.json.body?.data?.to || $('Webhook Consulta').item.json.body?.data?.email || '', subject: 'Respuesta de Alpacachino Store', body_text: $('Gemini Sugerir Respuesta').item.json.result?.reply || 'Hola! Ya revisamos tu consulta.' } }) }}",
+                ),
+                http_post(
+                    "lg1",
+                    "Registrar Log",
+                    [1440, 640],
+                    "={{ JSON.stringify({ action: 'log.note', params: { event: 'ag01.unrouted_channel', note: JSON.stringify($('Webhook Consulta').item.json.body?.data || {}) } }) }}",
                 ),
             ],
             "connections": {
@@ -967,7 +1050,16 @@ def _build_template_workflow(template_id: str, api_base: str, secret_value: str)
                 "Leer Catalogo": {"main": [[{"node": "Cotizar Blue Express", "type": "main", "index": 0}]]},
                 "Cotizar Blue Express": {"main": [[{"node": "Cotizar Starken", "type": "main", "index": 0}]]},
                 "Cotizar Starken": {"main": [[{"node": "Gemini Sugerir Respuesta", "type": "main", "index": 0}]]},
-                "Gemini Sugerir Respuesta": {"main": [[{"node": "Enviar WhatsApp", "type": "main", "index": 0}]]},
+                "Gemini Sugerir Respuesta": {"main": [[{"node": "Switch Canal", "type": "main", "index": 0}]]},
+                "Switch Canal": {
+                    "main": [
+                        [{"node": "Responder Inbox Web FB IG", "type": "main", "index": 0}],
+                        [{"node": "Enviar WhatsApp", "type": "main", "index": 0}],
+                        [{"node": "Enviar Telegram", "type": "main", "index": 0}],
+                        [{"node": "Enviar Correo", "type": "main", "index": 0}],
+                        [{"node": "Registrar Log", "type": "main", "index": 0}],
+                    ]
+                },
             },
             "settings": {"executionOrder": "v1"},
         }
@@ -1026,8 +1118,14 @@ def _build_template_workflow(template_id: str, api_base: str, secret_value: str)
                 http_post(
                     "tg2",
                     "Notificar Telegram",
-                    [1280, 300],
+                    [1280, 220],
                     "={{ JSON.stringify({ action: 'telegram.send_message', params: { target: 'REEMPLAZAR_TU_CHAT_ID', text: '🏷️ Vendido: ' + ($('Webhook Producto Vendido').item.json.body?.data?.title || 'Producto') + ' (' + ($('Webhook Producto Vendido').item.json.body?.data?.sku || '') + ') · Sync canales + Drive Vendidos OK.' } }) }}",
+                ),
+                http_post(
+                    "wa2",
+                    "Notificar WhatsApp Admin",
+                    [1280, 400],
+                    "={{ JSON.stringify({ action: 'whatsapp.send_message', params: { jid_or_phone: '+56959055916', text: '🏷️ Vendido: ' + ($('Webhook Producto Vendido').item.json.body?.data?.title || 'Producto') + ' (' + ($('Webhook Producto Vendido').item.json.body?.data?.sku || '') + ') · Sync canales + Drive Vendidos OK.' } }) }}",
                 ),
                 http_post(
                     "log2",
@@ -1043,10 +1141,18 @@ def _build_template_workflow(template_id: str, api_base: str, secret_value: str)
                 "Tiene Envio BlueX?": {
                     "main": [
                         [{"node": "Preparar Borrador BX Sin Pagar", "type": "main", "index": 0}],
-                        [{"node": "Notificar Telegram", "type": "main", "index": 0}],
+                        [
+                            {"node": "Notificar Telegram", "type": "main", "index": 0},
+                            {"node": "Notificar WhatsApp Admin", "type": "main", "index": 0},
+                        ],
                     ]
                 },
-                "Preparar Borrador BX Sin Pagar": {"main": [[{"node": "Notificar Telegram", "type": "main", "index": 0}]]},
+                "Preparar Borrador BX Sin Pagar": {
+                    "main": [[
+                        {"node": "Notificar Telegram", "type": "main", "index": 0},
+                        {"node": "Notificar WhatsApp Admin", "type": "main", "index": 0},
+                    ]]
+                },
                 "Notificar Telegram": {"main": [[{"node": "Registrar Log", "type": "main", "index": 0}]]},
             },
             "settings": {"executionOrder": "v1"},
@@ -1258,8 +1364,14 @@ def _build_template_workflow(template_id: str, api_base: str, secret_value: str)
                 http_post(
                     "tg6",
                     "Alerta Telegram",
-                    [1280, 220],
+                    [1280, 180],
                     "={{ JSON.stringify({ action: 'telegram.send_message', params: { target: 'REEMPLAZAR_TU_CHAT_ID', text: '⚠️ Alerta Stack Alpacachino: ' + JSON.stringify($('Verificar Stack Infra').item.json.result?.results || {}) } }) }}",
+                ),
+                http_post(
+                    "wa6",
+                    "Alerta WhatsApp Admin",
+                    [1280, 340],
+                    "={{ JSON.stringify({ action: 'whatsapp.send_message', params: { jid_or_phone: '+56959055916', text: '⚠️ Alerta Stack Alpacachino: ' + JSON.stringify($('Verificar Stack Infra').item.json.result?.results || {}) } }) }}",
                 ),
                 http_post(
                     "ag6",
@@ -1273,7 +1385,12 @@ def _build_template_workflow(template_id: str, api_base: str, secret_value: str)
                 "Verificar Stack Infra": {"main": [[{"node": "Salud Integraciones", "type": "main", "index": 0}]]},
                 "Salud Integraciones": {"main": [[{"node": "Hay algun fallo?", "type": "main", "index": 0}]]},
                 "Hay algun fallo?": {"main": [[{"node": "Purgar Cache Cloudflare", "type": "main", "index": 0}], []]},
-                "Purgar Cache Cloudflare": {"main": [[{"node": "Alerta Telegram", "type": "main", "index": 0}]]},
+                "Purgar Cache Cloudflare": {
+                    "main": [[
+                        {"node": "Alerta Telegram", "type": "main", "index": 0},
+                        {"node": "Alerta WhatsApp Admin", "type": "main", "index": 0},
+                    ]]
+                },
                 "Alerta Telegram": {"main": [[{"node": "Encolar Diagnostico Antigravity", "type": "main", "index": 0}]]},
             },
             "settings": {"executionOrder": "v1"},
@@ -2286,6 +2403,29 @@ def _dispatch_action(db: Session, action: str, params: dict) -> dict:
         )
         sent = send_via_primary_integration(to=to_addr, subject=subject, body_text=body_text, html_body=html_body)
         return {"ok": bool(sent), "to": to_addr, "subject": subject}
+
+    if action == "inbox.reply_conversation":
+        from app.api.routes.omnichannel_inbox import AdminReplyBody, admin_reply_conversation
+        conv_id = params.get("conversation_id")
+        body_txt = str(params.get("body") or "").strip()
+        if not conv_id or not body_txt:
+            raise HTTPException(status_code=422, detail="Faltan params.conversation_id o params.body")
+        return admin_reply_conversation(int(conv_id), AdminReplyBody(body=body_txt), db=db, _=None)
+
+    if action == "inbox.reply_comment":
+        from app.api.routes.omnichannel_inbox import AdminReplyBody, admin_reply_comment
+        comment_id = params.get("comment_id")
+        body_txt = str(params.get("body") or "").strip()
+        if not comment_id or not body_txt:
+            raise HTTPException(status_code=422, detail="Faltan params.comment_id o params.body")
+        return admin_reply_comment(int(comment_id), AdminReplyBody(body=body_txt), db=db, _=None)
+
+    if action == "inbox.sync":
+        from app.api.routes.omnichannel_inbox import AdminSyncBody, admin_trigger_inbox_sync
+        scope_val = str(params.get("scope") or "all")
+        if scope_val not in ("all", "messenger", "instagram_dm", "comments"):
+            scope_val = "all"
+        return admin_trigger_inbox_sync(AdminSyncBody(scope=scope_val), db=db, _=None)
 
     # ── Catálogo & Canales ───────────────────────────────────────────────────
     if action == "product.update_stock_price":
