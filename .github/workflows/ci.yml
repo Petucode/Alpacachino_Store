@@ -19,7 +19,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r back/requirements.txt pytest
       - name: Run unit tests (pytest)
-        run: pytest --noconftest -v back/tests/test_store_and_n8n.py back/tests/test_data_science.py
+        run: pytest --noconftest -v back/tests/test_store_and_n8n.py back/tests/test_data_science.py back/tests/test_vision_dl.py
 
   frontend-build:
     runs-on: ubuntu-latest

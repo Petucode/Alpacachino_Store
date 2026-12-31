@@ -259,6 +259,12 @@ SUPPORTED_ACTIONS = [
         "description": "Devuelve outliers de precio (Z-Score/IQR), productos estancados (Bayesiano) y consenso Multi-Agente MAS.",
         "example": {"action": "datascience.insights", "params": {}},
     },
+    {
+        "action": "vision.audit_covers",
+        "category": "Respaldo y Datos",
+        "description": "Audita portadas reales (Luminancia PDI, nitidez Laplaciana, paleta Median-Cut y duplicados dHash).",
+        "example": {"action": "vision.audit_covers", "params": {"limit": 12}},
+    },
 ]
 
 _DDL_STATEMENTS = [
@@ -2714,6 +2720,11 @@ def _dispatch_action(db: Session, action: str, params: dict) -> dict:
     if action == "datascience.insights":
         from app.api.routes.data_science import ds_overview
         return ds_overview(db=db, _=None)
+
+    if action == "vision.audit_covers":
+        from app.api.routes.vision_dl import vision_audit_covers
+        lim = max(4, min(int(params.get("limit") or 12), 24))
+        return vision_audit_covers(limit=lim, db=db, _=None)
 
     raise HTTPException(
         status_code=400,

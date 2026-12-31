@@ -4,6 +4,7 @@ import { api } from "../../api/client";
 import { clp } from "../../lib/format";
 import { Aviso } from "../../components/ui";
 import { mensajeError } from "./comun";
+import { DeepLearningRlPanel, VisionPdiPanel } from "./VisionDlPanels";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -180,7 +181,7 @@ interface ForecastResponse {
 const CLUSTER_COLORS = ["#6D28D9", "#059669", "#EA4B71", "#D97706", "#2563EB", "#0D9488"];
 
 export default function DataScienceTab() {
-  const [subTab, setSubTab] = useState<"eda" | "pricing" | "velocity" | "clustering" | "recommender" | "forecast">("eda");
+  const [subTab, setSubTab] = useState<"eda" | "pricing" | "velocity" | "clustering" | "recommender" | "forecast" | "vision" | "dl">("eda");
   const [velFilter, setVelFilter] = useState<"all" | "alta_rotacion" | "media" | "estancado">("all");
   const [clusterK, setClusterK] = useState(0);
   const [recSku, setRecSku] = useState("");
@@ -282,6 +283,8 @@ export default function DataScienceTab() {
           { id: "clustering" as const, label: "🎯 K-Means Clustering" },
           { id: "recommender" as const, label: "🛒 Recomendador & Apriori" },
           { id: "forecast" as const, label: "📈 Series de Tiempo & MAS" },
+          { id: "vision" as const, label: "👁️ Visión PDI (Portadas)" },
+          { id: "dl" as const, label: "🧬 Deep Learning & RL" },
         ].map((t) => (
           <button
             key={t.id}
@@ -916,6 +919,15 @@ export default function DataScienceTab() {
           )}
         </div>
       )}
+      {/* ── 7. VISIÓN PDI (PDI + USM ELO328) ────────────────── */}
+      {subTab === "vision" && (
+        <VisionPdiPanel
+          sampleSkus={ov.eda.outliers.map((o) => ({ sku: o.sku, title: o.title }))}
+        />
+      )}
+
+      {/* ── 8. DEEP LEARNING & RL (DL Clases 2-15) ──────────── */}
+      {subTab === "dl" && <DeepLearningRlPanel />}
     </div>
   );
 }
