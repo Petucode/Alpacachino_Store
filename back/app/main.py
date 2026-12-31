@@ -45,6 +45,7 @@ from app.api.routes import (
     infra_integrations,
     n8n_integration,
     store_reviews,
+    testing_lab,
 )
 
 
@@ -103,7 +104,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 app.add_middleware(SecurityHeadersMiddleware)
 
 # Register all routers with /api prefix
-for router in (auth, products, orders, payments, google_drive, email_integration, reference_pricing, mercado_libre, series_info, whatsapp, telegram, tiktok, yapo, pulga, amazon, paypal, ads, whakoom_permuta, github_integration, supabase_integration, antigravity_integration, gemini_integration, google_ai_studio, infra_integrations, n8n_integration, shipping_express, admin, forum, webhooks, health, config, shipping_bluex, shipping_starken, omnichannel_inbox, store_reviews):
+for router in (auth, products, orders, payments, google_drive, email_integration, reference_pricing, mercado_libre, series_info, whatsapp, telegram, tiktok, yapo, pulga, amazon, paypal, ads, whakoom_permuta, github_integration, supabase_integration, antigravity_integration, gemini_integration, google_ai_studio, infra_integrations, n8n_integration, shipping_express, admin, forum, webhooks, health, config, shipping_bluex, shipping_starken, omnichannel_inbox, store_reviews, testing_lab):
     app.include_router(router.router, prefix="/api")
 
 

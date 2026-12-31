@@ -21,6 +21,7 @@ import WhakoomPermutaTab from "./admin/WhakoomPermutaTab";
 import AntigravityTab from "./admin/AntigravityPanel";
 import GeminiTab from "./admin/GeminiPanel";
 import N8nTab from "./admin/N8nPanel";
+import TestingLabTab from "./admin/TestingLabTab";
 
 /* ── Tipos ─────────────────────────────────────────────────── */
 
@@ -113,7 +114,8 @@ type Tab =
   | "n8n"
   | "correo"
   | "integraciones"
-  | "monitoreo";
+  | "monitoreo"
+  | "testeos";
 
 const ORDER_STATUSES = [
   "pending",
@@ -230,6 +232,7 @@ export default function Admin() {
     { id: "correo", label: "Correo", badge: emailBadge },
     { id: "integraciones", label: "Integraciones" },
     { id: "monitoreo", label: "Monitoreo" },
+    { id: "testeos", label: "🧪 Testeos" },
   ];
 
   return (
@@ -342,6 +345,7 @@ export default function Admin() {
           />
         )}
         {tab === "monitoreo" && <MonitoreoTab />}
+        {tab === "testeos" && <TestingLabTab />}
       </div>
     </div>
   );
