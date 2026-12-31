@@ -2221,6 +2221,52 @@ function NamecheapModal({
             saveMut.mutate();
           }}
         >
+          <div className="rounded-xl border border-sky-300 bg-sky-50 p-3 space-y-2 text-sky-900">
+            <p className="font-bold">Automatización local vía Selenium (si tu cuenta no tiene API Access):</p>
+            <p className="text-[11px]">
+              Si Namecheap te pide &ge;20 dominios o saldo para la API, usa tu sesión de Chrome local para leer o cambiar nameservers de <b>{domainName || "alpacachino.com"}</b> a Cloudflare (<code>blair.ns.cloudflare.com</code>, <code>rohin.ns.cloudflare.com</code>).
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="btn btn-secundario !py-1 !px-2.5 text-[11px] font-bold"
+                onClick={async () => {
+                  try {
+                    await api.post("/admin/integrations/marketplace-bot/command", {
+                      type: "NC_OPEN_LOGIN",
+                      payload: { domain: domainName || "alpacachino.com" },
+                    });
+                    onNotify?.("ok", "Abriendo Namecheap en tu Chrome local para iniciar sesión.");
+                  } catch (err) {
+                    onNotify?.("error", mensajeError(err, "No se pudo encolar NC_OPEN_LOGIN."));
+                  }
+                }}
+              >
+                🔐 Iniciar sesión Namecheap (PC)
+              </button>
+              <button
+                type="button"
+                className="btn btn-primario !py-1 !px-2.5 text-[11px] font-bold"
+                onClick={async () => {
+                  try {
+                    await api.post("/admin/integrations/marketplace-bot/command", {
+                      type: "NC_SET_NS",
+                      payload: {
+                        domain: domainName || "alpacachino.com",
+                        nameservers: [ns1 || "blair.ns.cloudflare.com", ns2 || "rohin.ns.cloudflare.com"].filter(Boolean),
+                      },
+                    });
+                    onNotify?.("ok", "Orden enviada a tu PC para cambiar nameservers en Namecheap vía Selenium.");
+                  } catch (err) {
+                    onNotify?.("error", mensajeError(err, "No se pudo encolar NC_SET_NS."));
+                  }
+                }}
+              >
+                🚀 Cambiar NS a Cloudflare (Selenium PC)
+              </button>
+            </div>
+          </div>
+
           <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-1.5 text-amber-900">
             <p className="font-bold">Requisito único de Namecheap (IP en lista blanca):</p>
             <p>
