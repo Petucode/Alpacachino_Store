@@ -670,7 +670,7 @@ def _collect_integrations_health(db: Session) -> dict:
         "fastapi": "FastAPI Backend",
     }
     if "infra_integration_configs" in tables:
-        rows = db.execute(text("SELECT provider, last_ok, api_token, public_url FROM infra_integration_configs")).fetchall()
+        rows = db.execute(text("SELECT provider, last_check_ok, api_token, public_url FROM infra_integration_configs")).fetchall()
         seen = set()
         for prov, last_ok, tok, purl in rows:
             seen.add(prov)
@@ -2054,7 +2054,7 @@ def n8n_bridge_context(
         if "omnichannel_conversations" in tables:
             rows = db.execute(
                 text(
-                    "SELECT id, channel, customer_name, product_sku, last_message_preview, unread_count, updated_at "
+                    "SELECT id, channel, customer_name, product_sku, last_message, unread_count, updated_at "
                     "FROM omnichannel_conversations ORDER BY updated_at DESC NULLS LAST LIMIT :lim"
                 ),
                 {"lim": limit},
